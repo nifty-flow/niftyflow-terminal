@@ -57,3 +57,9 @@ backups/
 # Research outputs (source scripts remain tracked)
 benchmarks/
 reports/generated/
+
+# Default offline research output directories
+/phase9_inventory/
+/phase9_research/
+/replay_runs/
+/replay_comparisons/

@@ -8,4 +8,5 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
   PYTHON_BIN="python3"
 fi
 
-"${PYTHON_BIN}" "${ROOT_DIR}/replay_engine_v1.py" "$@"
+cd "${ROOT_DIR}"
+exec "${PYTHON_BIN}" -m tools.replay.replay_engine_v1 "$@"
