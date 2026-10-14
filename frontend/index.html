@@ -1,0 +1,1174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NIFTYFlow Terminal</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080b10;
+      --panel: #0d1219;
+      --panel-2: #101720;
+      --panel-3: #141c25;
+      --line: #26303b;
+      --line-soft: #1c242d;
+      --text: #e7edf4;
+      --muted: #84909d;
+      --muted-2: #5e6874;
+      --green: #3ddc84;
+      --red: #ff6b6b;
+      --amber: #e3b341;
+      --blue: #58a6ff;
+      --purple: #bc8cff;
+      --cyan: #39c5cf;
+      --shadow: 0 12px 30px rgba(0,0,0,.22);
+      --radius: 8px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { margin: 0; background: var(--bg); color: var(--text); overflow-x: hidden; }
+    button { font: inherit; }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 30;
+      display: flex; align-items: center; gap: 12px;
+      min-height: 58px; padding: 8px 12px;
+      background: rgba(8,11,16,.94); backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { min-width: 185px; }
+    .brand-main { font-size: 14px; font-weight: 760; letter-spacing: .2px; }
+    .brand-sub { margin-top: 2px; font-size: 10px; color: var(--muted); }
+
+    .ticker {
+      display:flex; align-items:baseline; gap:8px; min-width: 190px;
+      padding-left: 4px;
+    }
+    .ticker-price { font-size: 23px; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .ticker-change { font-size: 11px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .ticker-change.up { color: var(--green); }
+    .ticker-change.down { color: var(--red); }
+
+    .metrics { display:flex; gap:6px; flex: 1; min-width: 0; overflow-x:auto; scrollbar-width:none; }
+    .metrics::-webkit-scrollbar { display:none; }
+    .metric {
+      min-width: 82px; padding: 6px 8px;
+      background: rgba(255,255,255,.025); border: 1px solid var(--line-soft); border-radius: 6px;
+    }
+    .metric span { display:block; color:var(--muted); font-size:9px; text-transform:uppercase; letter-spacing:.55px; }
+    .metric b { display:block; margin-top:2px; font-size:13px; font-variant-numeric:tabular-nums; }
+
+    .statusbar { display:flex; align-items:center; gap:8px; white-space:nowrap; font-size:10px; color:var(--muted); }
+    .status-chip { display:inline-flex; align-items:center; gap:6px; padding:5px 8px; border:1px solid var(--line); border-radius:5px; background:var(--panel); }
+    .status-chip.open { color:var(--green); }
+    .status-dot { width:7px; height:7px; border-radius:50%; background:#59636f; box-shadow:0 0 0 2px rgba(255,255,255,.02); }
+    .status-dot.ok { background:var(--green); box-shadow:0 0 7px rgba(61,220,132,.45); }
+    .status-dot.warn { background:var(--amber); box-shadow:0 0 7px rgba(227,179,65,.35); }
+    .status-dot.bad { background:var(--red); box-shadow:0 0 7px rgba(255,107,107,.35); }
+
+    .layout { display:grid; grid-template-columns:minmax(0,1fr) 350px; gap:10px; padding:10px; }
+    .card { background: linear-gradient(180deg, rgba(255,255,255,.012), rgba(255,255,255,.006)), var(--panel); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; box-shadow:var(--shadow); }
+    .card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:38px; padding:8px 10px; border-bottom:1px solid var(--line-soft); }
+    .card-title { font-size:11px; font-weight:750; color:#c9d2dd; letter-spacing:.42px; text-transform:uppercase; }
+    .card-meta { display:flex; gap:7px; align-items:center; color:var(--muted); font-size:10px; font-variant-numeric:tabular-nums; }
+    .tiny-pill { padding:3px 6px; border:1px solid var(--line); border-radius:4px; background:#0a0f15; }
+
+    .heatmap-wrap { position:relative; height:700px; background:#080b10; }
+    #heatmap { position:absolute; inset:0; width:100%; height:100%; display:block; }
+    .heatmap-overlay { position:absolute; inset:0; pointer-events:none; }
+    .heatmap-axis { position:absolute; left:0; top:0; bottom:22px; width:62px; pointer-events:none; }
+    .hm-axis-label { position:absolute; right:5px; transform:translateY(-50%); color:#8b96a3; font-size:9px; font-variant-numeric:tabular-nums; text-shadow:0 1px 3px #000; }
+    .hm-time-axis { position:absolute; left:62px; right:8px; bottom:3px; height:16px; pointer-events:none; }
+    .hm-time-label { position:absolute; transform:translateX(-50%); color:#6d7783; font-size:8px; font-variant-numeric:tabular-nums; }
+    .heatmap-label { position:absolute; top:8px; left:9px; padding:4px 6px; border:1px solid rgba(255,255,255,.06); border-radius:4px; background:rgba(7,10,14,.72); color:#7d8996; font-size:9px; }
+    .heatmap-legend { position:absolute; right:8px; top:8px; display:flex; gap:6px; pointer-events:none; }
+    .legend-chip { padding:4px 6px; border:1px solid rgba(255,255,255,.06); border-radius:4px; background:rgba(7,10,14,.72); font-size:9px; color:#88939f; }
+    .heatmap-empty { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); text-align:center; color:var(--muted); font-size:11px; line-height:1.6; pointer-events:none; }
+    .heatmap-empty b { display:block; color:#b1bac5; margin-bottom:3px; }
+
+    .heatmap-tooltip { position:absolute; display:none; z-index:8; width:196px; padding:8px; border:1px solid var(--line); border-radius:6px; background:rgba(9,13,18,.96); box-shadow:var(--shadow); font-size:10px; pointer-events:none; }
+    .zone-line-label { position:absolute; right:10px; transform:translateY(-50%); padding:2px 5px; border-radius:4px; font-size:8px; font-weight:800; letter-spacing:.25px; background:rgba(7,10,14,.88); border:1px solid currentColor; pointer-events:none; white-space:nowrap; }
+    .zone-line-label.bid { color:var(--green); }
+    .zone-line-label.ask { color:var(--red); }
+    .zones-card { margin:0 10px 10px; }
+    .zones-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; padding:8px; min-height:74px; }
+    .zone-card { padding:7px 8px; border:1px solid var(--line-soft); border-radius:5px; background:#0a0f15; min-width:0; }
+    .zone-card.strong { box-shadow:inset 2px 0 0 currentColor; }
+    .zone-card.bid { color:var(--green); }
+    .zone-card.ask { color:var(--red); }
+    .zone-card-head { display:flex; justify-content:space-between; gap:6px; align-items:center; }
+    .zone-side { font-size:8px; font-weight:800; letter-spacing:.45px; }
+    .zone-price { color:#e0e7ee; font-size:13px; font-weight:800; font-variant-numeric:tabular-nums; }
+    .zone-score { font-size:9px; font-variant-numeric:tabular-nums; }
+    .zone-state { color:#8d99a5; font-size:8px; font-weight:700; letter-spacing:.35px; }
+    .zone-facts { display:flex; gap:8px; margin-top:5px; color:#77838f; font-size:8px; white-space:nowrap; overflow:hidden; }
+    .zone-facts b { color:#cbd4dd; font-variant-numeric:tabular-nums; }
+    .zone-empty { padding:12px; color:#687482; font-size:9px; }
+    .tooltip-row { display:flex; justify-content:space-between; gap:8px; margin-top:3px; color:#909ba7; }
+    .tooltip-row b { color:#d9e0e7; font-variant-numeric:tabular-nums; }
+
+    .event-bubble {
+      position:absolute; transform:translate(-50%,-50%); min-width:18px; height:18px; padding:0 5px;
+      display:flex; align-items:center; justify-content:center; border-radius:999px;
+      border:1px solid currentColor; background:rgba(10,14,19,.92); font-size:8px; font-weight:800; letter-spacing:.2px;
+      box-shadow:0 0 12px rgba(255,255,255,.08); pointer-events:auto; cursor:pointer; user-select:none;
+    }
+    .event-bubble.absorb { color:var(--red); box-shadow:0 0 11px rgba(255,107,107,.22); }
+    .event-bubble.exhaust { color:var(--amber); box-shadow:0 0 11px rgba(227,179,65,.20); }
+    .event-bubble.cont { color:var(--blue); box-shadow:0 0 11px rgba(88,166,255,.20); }
+    .event-bubble.mix { color:var(--purple); box-shadow:0 0 11px rgba(188,140,255,.20); }
+    .event-bubble.selected { transform:translate(-50%,-50%) scale(1.22); border-width:2px; }
+
+    .dom-panel { display:flex; flex-direction:column; min-height:700px; }
+    .dom-summary { display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; padding:8px; border-bottom:1px solid var(--line-soft); }
+    .dom-stat { padding:6px; border:1px solid var(--line-soft); background:#0a0f15; border-radius:5px; }
+    .dom-stat span { display:block; font-size:8px; text-transform:uppercase; letter-spacing:.5px; color:var(--muted-2); }
+    .dom-stat b { display:block; margin-top:2px; font-size:12px; font-variant-numeric:tabular-nums; }
+    .dom-scroll { flex:1; overflow:auto; min-height:0; }
+    table { width:100%; border-collapse:collapse; table-layout:fixed; font-variant-numeric:tabular-nums; }
+    th,td { padding:4px 6px; border-bottom:1px solid #171e26; font-size:10px; }
+    th { position:sticky; top:0; z-index:2; background:#101720; color:#788390; text-transform:uppercase; letter-spacing:.4px; font-size:8px; }
+    td:nth-child(1) { width:42px; text-align:center; }
+    td:nth-child(2) { width:82px; text-align:right; color:#cbd4de; }
+    td:nth-child(3) { width:100px; text-align:right; }
+    td:nth-child(4) { width:62px; text-align:right; color:#8b96a3; }
+    .dom-row { position:relative; }
+    .dom-row.ask { background:rgba(255,107,107,.035); }
+    .dom-row.bid { background:rgba(61,220,132,.035); }
+    .dom-row.touch { background:rgba(255,255,255,.045); }
+    .dom-side { font-size:8px; font-weight:800; letter-spacing:.4px; }
+    .dom-side.ask { color:var(--red); }
+    .dom-side.bid { color:var(--green); }
+    .qty-cell { position:relative; overflow:hidden; }
+    .qty-bar { position:absolute; top:2px; bottom:2px; right:3px; border-radius:3px; opacity:.14; }
+    .qty-text { position:relative; z-index:1; }
+    .mid-row td { border-top:1px solid #48535f; border-bottom:1px solid #48535f; }
+    .mid-tag { margin-left:5px; padding:1px 3px; font-size:7px; border:1px solid #4c5865; border-radius:3px; color:#a7b1bc; }
+
+    .stat-strip { display:grid; grid-template-columns:repeat(8,1fr); gap:8px; padding:0 10px 10px; }
+    .strip-card { padding:8px 10px; border:1px solid var(--line); background:var(--panel); border-radius:6px; }
+    .strip-card span { display:block; font-size:8px; color:var(--muted-2); text-transform:uppercase; letter-spacing:.52px; }
+    .strip-card b { display:block; margin-top:3px; font-size:13px; font-variant-numeric:tabular-nums; }
+    .up { color:var(--green); }
+    .down { color:var(--red); }
+
+    .events-card { margin:0 10px 10px; }
+    .events-tools { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+    .filter-btn { padding:4px 7px; border:1px solid var(--line); background:#0b1016; color:#84909d; border-radius:4px; font-size:9px; cursor:pointer; }
+    .filter-btn.active { color:#dbe2ea; border-color:#46515d; background:#151d26; }
+    .events-body { display:grid; grid-template-columns:minmax(0,1fr) 300px; min-height:280px; }
+    .event-list { max-height:360px; overflow:auto; }
+    .event-row {
+      display:grid; grid-template-columns:72px 150px 55px 75px minmax(0,1fr);
+      gap:7px; align-items:center; padding:7px 9px;
+      border-bottom:1px solid var(--line-soft); font-size:9px; cursor:pointer;
+    }
+    .event-row:hover { background:#111821; }
+    .event-row.selected { background:#17202a; box-shadow: inset 2px 0 0 #7f8b98; }
+    .ev-time { color:#727e8a; font-variant-numeric:tabular-nums; }
+    .badge { display:inline-flex; align-items:center; justify-content:center; width:max-content; max-width:100%; min-height:19px; padding:2px 6px; border-radius:4px; border:1px solid currentColor; font-size:8px; font-weight:800; letter-spacing:.15px; white-space:nowrap; }
+    .badge.absorb { color:var(--red); }
+    .badge.exhaust { color:var(--amber); }
+    .badge.cont { color:var(--blue); }
+    .badge.mixed { color:var(--purple); }
+    .badge.neutral { color:#7d8995; }
+    .event-flow.buy { color:var(--green); }
+    .event-flow.sell { color:var(--red); }
+    .event-detail { border-left:1px solid var(--line-soft); background:#0a0f15; padding:10px; min-height:280px; }
+    .detail-empty { color:#687482; font-size:10px; line-height:1.6; }
+    .detail-title { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .detail-price { font-size:20px; font-weight:800; font-variant-numeric:tabular-nums; }
+    .detail-time { margin-top:2px; color:#6f7a86; font-size:9px; font-variant-numeric:tabular-nums; }
+    .detail-grid { display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:12px; }
+    .detail-box { padding:6px; border:1px solid var(--line-soft); border-radius:5px; background:#0d131b; }
+    .detail-box span { display:block; color:#65717d; font-size:8px; text-transform:uppercase; letter-spacing:.45px; }
+    .detail-box b { display:block; margin-top:2px; color:#cdd6df; font-size:10px; font-variant-numeric:tabular-nums; }
+    .detail-section { margin-top:12px; }
+    .detail-section h4 { margin:0 0 5px; color:#808b97; font-size:8px; text-transform:uppercase; letter-spacing:.45px; }
+    .meter { height:7px; border-radius:99px; overflow:hidden; background:#121921; border:1px solid #202933; }
+    .meter > span { display:block; height:100%; border-radius:99px; }
+    .evidence-line { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:5px; font-size:9px; color:#87929e; }
+    .evidence-line b { color:#d6dee7; font-variant-numeric:tabular-nums; }
+    .micro-note { margin-top:10px; color:#596572; font-size:8px; line-height:1.5; }
+
+    .legend { display:flex; gap:8px; flex-wrap:wrap; padding:7px 9px; border-top:1px solid var(--line-soft); color:#67727e; font-size:8px; }
+    .major-card { margin:0 10px 10px; }
+    .major-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px; padding:8px; }
+    .major-item { border:1px solid var(--line-soft); background:#0a0f15; border-radius:5px; padding:9px; min-width:0; }
+    .major-item.bid { border-left:3px solid var(--green); }
+    .major-item.ask { border-left:3px solid var(--red); }
+    .major-item .major-head { display:flex; justify-content:space-between; color:#b6c3d0; font-size:9px; font-weight:800; gap:5px; }
+    .major-item .major-range { margin-top:6px; color:#e7edf4; font-size:13px; font-weight:850; font-variant-numeric:tabular-nums; }
+    .major-item .major-detail { color:#798795; font-size:9px; margin-top:5px; line-height:1.55; }
+    .major-note { padding:7px 9px; color:#697583; border-top:1px solid var(--line-soft); font-size:9px; }
+    @media(max-width:950px) { .major-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+    .features-card { margin:0 10px 10px; }
+    .features-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px; padding:8px; }
+    .feature-box { min-width:0; padding:8px; border:1px solid var(--line-soft); border-radius:5px; background:#0a0f15; }
+    .feature-label { color:#788492; font-size:8px; font-weight:800; text-transform:uppercase; letter-spacing:.42px; }
+    .feature-value { display:block; margin-top:4px; color:#dce4ec; font-size:13px; font-weight:800; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+    .feature-value.warn { color:var(--amber); }
+    .feature-value.bad { color:var(--red); }
+    .feature-meta { margin-top:4px; color:#66727f; font-size:8px; line-height:1.45; overflow-wrap:anywhere; }
+    .feature-note { padding:7px 9px; border-top:1px solid var(--line-soft); color:#697583; font-size:8px; line-height:1.55; }
+    .feature-status { display:inline-flex; align-items:center; gap:4px; padding:3px 5px; margin-left:5px; border:1px solid var(--line); border-radius:4px; font-size:8px; color:#93a0ad; }
+    @media (max-width: 950px) { .features-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+
+    @media (max-width: 1250px) {
+      .layout { grid-template-columns:minmax(0,1fr) 310px; }
+      .metrics { display:none; }
+      .stat-strip { grid-template-columns:repeat(4,1fr); }
+    }
+    @media (max-width: 950px) {
+      .layout { grid-template-columns:1fr; }
+      .dom-panel { min-height:430px; }
+      .heatmap-wrap { height:560px; }
+      .events-body { grid-template-columns:1fr; }
+      .event-detail { border-left:0; border-top:1px solid var(--line-soft); }
+      .stat-strip { grid-template-columns:repeat(2,1fr); }
+      .zones-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .brand { min-width:145px; }
+    }
+    @media (max-width: 650px) {
+      .topbar { flex-wrap:wrap; }
+      .brand { min-width:0; flex:1; }
+      .ticker { order:3; width:100%; }
+      .statusbar { margin-left:auto; }
+      .event-row { grid-template-columns:62px 1fr 48px 66px; }
+      .event-row .event-summary { display:none; }
+      .zones-grid { grid-template-columns:1fr; }
+    }
+  
+    .zone-audit{display:flex;gap:10px;flex-wrap:wrap;padding:6px 9px;border-top:1px solid var(--soft);background:#090e14;color:#67737f;font-size:8px}.zone-audit span{white-space:nowrap}.zone-audit b{color:#8e9aa5;font-weight:700;margin-right:3px}.zone-audit em{color:#cbd4dc;font-style:normal;font-variant-numeric:tabular-nums}
+</style>
+<link rel="stylesheet" href="/analyst-ui.css?v=10.4.3" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-main">NIFTYFlow Terminal <span style="color:#6d7885">v0.15.2 · PHASE 10.1 ANALYST UI</span></div>
+      <div class="brand-sub">LIVE analyst chart · order flow · DOM · AMT · candidate events</div>
+    </div>
+
+    <div class="ticker">
+      <div class="ticker-price" id="ltp">—</div>
+      <div class="ticker-change" id="ltpChange">—</div>
+      <div style="margin-left:8px;color:#71808d;font-size:9px;text-transform:uppercase;letter-spacing:.45px">Spot <b id="spotLtp" style="color:#cbd4de;font-size:11px">—</b></div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric"><span>LTQ</span><b id="ltq">—</b></div>
+      <div class="metric"><span>Volume</span><b id="volume">—</b></div>
+      <div class="metric"><span>Packet Δ</span><b id="delta">—</b></div>
+      <div class="metric"><span>CVD (cum.)</span><b id="cvd">—</b></div>
+      <div class="metric"><span>Events</span><b id="eventCount">0</b></div>
+      <div class="metric"><span>Zones</span><b id="zoneCount">0</b></div>
+      <div class="metric"><span>Pending</span><b id="pendingEvents">0</b></div>
+    </div>
+
+    <div class="statusbar">
+      <a href="/replay" class="status-chip" style="text-decoration:none;color:#b8c3cd;border-color:#2a3440">↻ REPLAY</a>
+      <div class="status-chip"><span class="status-dot" id="engineDot"></span>ENGINE V1</div>
+      <div class="status-chip" id="sessionChip"><span class="status-dot" id="sessionDot"></span><span id="sessionStatus">MARKET CLOSED</span></div>
+      <div class="status-chip"><span class="status-dot" id="depthDot"></span>200D</div>
+      <div class="status-chip"><span class="status-dot" id="futDot"></span>FUT+SPOT</div>
+    </div>
+  </header>
+
+  <main>
+    <div id="liveAnalystMount"></div>
+    <details id="legacyHeatmapDetails" class="nf-legacy-diagnostics">
+      <summary>Legacy diagnostic heatmap + DOM (expand when needed)</summary>
+    <section class="layout">
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title">Liquidity Heatmap</div>
+          <div class="card-meta">
+            <span class="tiny-pill">ROLLING <b id="bookCount">0</b> BOOKS</span>
+            <span class="tiny-pill">LATEST <b id="bookAge">—</b></span>
+          </div>
+        </div>
+        <div class="heatmap-wrap" id="heatmapWrap">
+          <canvas id="heatmap"></canvas>
+          <div class="heatmap-axis" id="hmAxis"></div>
+          <div class="hm-time-axis" id="hmTimeAxis"></div>
+          <div class="heatmap-label">displayed resting liquidity · brighter = larger relative quantity</div>
+          <div class="heatmap-legend">
+            <div class="legend-chip"><span style="color:var(--green)">BID</span> resting</div>
+            <div class="legend-chip"><span style="color:var(--red)">ASK</span> resting</div>
+            <div class="legend-chip"><span style="color:var(--green)">━━</span> strong bid zone</div>
+            <div class="legend-chip"><span style="color:var(--red)">━━</span> strong ask zone</div>
+            <div class="legend-chip">● event bubble</div>
+          </div>
+          <div class="heatmap-empty" id="heatmapEmpty"><b>Waiting for live 200-level data</b>Market is closed — combined Futures Full + Spot Ticker and 200-level depth will populate on the next session.</div>
+          <div class="heatmap-tooltip" id="heatmapTooltip"></div>
+        </div>
+      </section>
+
+      <aside class="card dom-panel">
+        <div class="card-head">
+          <div class="card-title">DOM — Current Visible Depth</div>
+          <div class="card-meta"><span id="domSpread">spread —</span></div>
+        </div>
+        <div class="dom-summary">
+          <div class="dom-stat"><span>Best Bid</span><b id="bestBid">—</b></div>
+          <div class="dom-stat"><span>Best Ask</span><b id="bestAsk">—</b></div>
+          <div class="dom-stat"><span>Top DOM Imbalance</span><b id="domImbalance">—</b></div>
+        </div>
+        <div class="dom-scroll">
+          <table>
+            <thead><tr><th>Side</th><th>Price</th><th>Qty</th><th>Orders</th></tr></thead>
+            <tbody id="domBody"></tbody>
+          </table>
+        </div>
+      </aside>
+    </section>
+    </details>
+
+    <section class="card zones-card">
+      <div class="card-head">
+        <div class="card-title">Liquidity Zone Engine V1 — Persistent Displayed Liquidity</div>
+        <div class="card-meta"><span id="zoneMeta">0 active · 0 strong</span></div>
+      </div>
+      <div class="zones-grid" id="zonesGrid"><div class="empty">Waiting for enough DOM history to identify persistent zones.</div></div>
+      <div class="zone-audit" id="zoneAudit">
+        <span><b>Created</b> <em id="zaCreated">0</em></span>
+        <span><b>Removed</b> <em id="zaRemoved">0</em></span>
+        <span><b>Missing</b> <em id="zaMissing">0</em></span>
+        <span><b>Crossed</b> <em id="zaCrossed">0</em></span>
+        <span><b>Stale</b> <em id="zaStale">0</em></span>
+        <span><b>Cap pruned</b> <em id="zaCap">0</em></span>
+        <span><b>Reappeared</b> <em id="zaReappear">0</em></span>
+      </div>
+    </section>
+
+    <section class="card major-card">
+      <div class="card-head">
+        <div class="card-title">Phase 6 — Major Displayed Liquidity Regions</div>
+        <div class="card-meta" id="majorMeta">Awaiting active zones</div>
+      </div>
+      <div class="major-grid" id="majorGrid"><div class="zone-empty">Waiting for complete DOM-derived zone lifecycles.</div></div>
+      <div class="major-note" id="majorNote">Regions aggregate nearby active displayed levels on the same side. Candidates are not guaranteed support/resistance or trading signals.</div>
+    </section>
+
+    <section class="card features-card" id="setupPanel">
+      <div class="card-head"><div class="card-title">Phase 7 — Setup Engine V1 · Evidence Only</div><div class="card-meta" id="setupMeta">NO_SESSION_DATA</div></div>
+      <div class="features-grid" id="setupGrid"><div class="zone-empty">NO_SETUP · waiting for closed 1-minute confirmation and qualifying evidence.</div></div>
+      <div class="feature-note" id="setupNote">Candidate ≠ signal. No order placement, entries, targets or trade recommendations.</div>
+    </section>
+    <section class="card features-card" id="signalPanel">
+      <div class="card-head"><div class="card-title">Phase 8 — Paper Signal Engine V1 · Research Only</div><div class="card-meta" id="signalMeta">NO_TRADE</div></div>
+      <div class="features-grid" id="signalGrid"><div class="zone-empty">NO_TRADE · no qualified paper observation.</div></div>
+      <div class="feature-note" id="signalNote">Paper-only research observation. No broker orders, position sizing, assumed fills, or validated trading edge.</div>
+    </section>
+    <section class="card features-card">
+      <div class="card-head">
+        <div class="card-title">Unified Feature Engine V1 — MarketState</div>
+        <div class="card-meta"><span id="featureStateStatus" class="feature-status">WAITING FOR INPUTS</span></div>
+      </div>
+      <div class="features-grid" id="featuresGrid"><div class="zone-empty">Waiting for book, flow and liquidity engine updates.</div></div>
+      <div class="feature-note" id="featureNote">Features are standardized observations, not trade signals. Phase 4 5-minute auction context is developing from futures LTP and cumulative-volume increments; Phase 5 execution, Phase 6 liquidity, Phase 7 setup and Phase 8 paper signal contexts are available subject to source-quality gates.</div>
+    </section>
+
+    <section class="stat-strip">
+      <div class="strip-card"><span>Est. Buy Vol</span><b id="buyVol">—</b></div>
+      <div class="strip-card"><span>Est. Sell Vol</span><b id="sellVol">—</b></div>
+      <div class="strip-card"><span>Unknown Vol</span><b id="unknownVol">—</b></div>
+      <div class="strip-card"><span>Flow Bias</span><b id="flowBias">—</b></div>
+      <div class="strip-card"><span>Last Flow</span><b id="lastFlow">—</b></div>
+      <div class="strip-card"><span>Book Updates</span><b id="depthUpdates">0</b></div>
+      <div class="strip-card"><span>Futures Updates</span><b id="futuresUpdates">0</b></div>
+      <div class="strip-card"><span>Spot Updates</span><b id="spotUpdates">0</b></div>
+    </section>
+
+    <section class="card events-card">
+      <div class="card-head">
+        <div class="card-title">Event Engine V1 — Causal 2s Evidence Stream</div>
+        <div class="events-tools">
+          <button class="filter-btn active" data-filter="ALL">ALL</button>
+          <button class="filter-btn" data-filter="ABSORPTION_CANDIDATE">ABSORPTION</button>
+          <button class="filter-btn" data-filter="EXHAUSTION_CANDIDATE">EXHAUSTION</button>
+          <button class="filter-btn" data-filter="CONTINUATION_CANDIDATE">CONTINUATION</button>
+          <button class="filter-btn" data-filter="MIXED_OR_CONFLICTING">MIXED</button>
+        </div>
+      </div>
+      <div class="events-body">
+        <div class="event-list" id="eventList"><div class="empty">No candidate evidence events yet.</div></div>
+        <aside class="event-detail" id="eventDetail"><div class="detail-empty">Select an event to inspect the exact observable evidence that produced the live classification.</div></aside>
+      </div>
+      <div class="legend">
+        <span style="color:var(--red)">ABSORPTION</span> opposing liquidity persists/replenishes while price progress stalls.
+        <span style="color:var(--amber)">EXHAUSTION</span> early extension + deceleration + liquidity deterioration.
+        <span style="color:var(--blue)">CONTINUATION</span> favorable progress + liquidity deterioration without exhaustion.
+        <span>These are observable evidence classes, not truth or probabilities.</span>
+      </div>
+    </section>
+  </main>
+
+<script src="/analyst-ui.js?v=10.4.3"></script>
+<script>
+const analyst = new NIFTYAnalyst.AnalystChart("liveAnalystMount", "live");
+const state = {
+  orderbook: null,
+  trade: null,
+  health: null,
+  events: [],
+  selectedEventId: null,
+  filter: 'ALL',
+  latestLtp: null,
+  prevLtp: null,
+  spot: null,
+  liquidityZones: null,
+  marketState: null,
+  majorLiquidity: null,
+};
+
+const canvas = document.getElementById('heatmap');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('heatmapWrap');
+
+function fmt(n, digits = 0) {
+  if (n == null || Number.isNaN(Number(n))) return '—';
+  return Number(n).toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+function price(n) { return n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toFixed(2); }
+function num(n, digits = 1) { return n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toFixed(digits); }
+function timeOf(ts) {
+  if (!ts) return '—';
+  return new Date(Number(ts)).toLocaleTimeString('en-IN', { hour12:false, hour:'2-digit', minute:'2-digit', second:'2-digit' });
+}
+function fullTime(ts) {
+  if (!ts) return '—';
+  return new Date(Number(ts)).toLocaleTimeString('en-IN', { hour12:false, hour:'2-digit', minute:'2-digit', second:'2-digit', fractionalSecondDigits:3 });
+}
+function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+}
+
+function setDot(id, stateName) {
+  const el = document.getElementById(id);
+  el.className = 'status-dot ' + (stateName === 'ok' ? 'ok' : stateName === 'warn' ? 'warn' : stateName === 'bad' ? 'bad' : '');
+}
+
+function resizeCanvas() {
+  const r = wrap.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.floor(r.width * dpr));
+  canvas.height = Math.max(1, Math.floor(r.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawHeatmap();
+}
+window.addEventListener('resize', resizeCanvas);
+
+function heatmapData() {
+  const ob = state.orderbook;
+  if (!ob || !Array.isArray(ob.history) || !ob.history.length) return null;
+  const hist = ob.history;
+  const ts = Array.isArray(ob.history_ts) && ob.history_ts.length === hist.length
+    ? ob.history_ts
+    : hist.map((_, i) => i);
+  const prices = [...new Set(hist.flatMap(f => Array.isArray(f) ? f.map(x => Number(x.price)) : []))]
+    .filter(Number.isFinite).sort((a,b) => a-b);
+  if (!prices.length) return null;
+  const rows = hist.map((frame, i) => {
+    const m = new Map((Array.isArray(frame) ? frame : []).map(x => [Number(x.price), x]));
+    return { ts: Number(ts[i] || i), map: m };
+  });
+  let maxQty = 1;
+  for (const r of rows) for (const x of r.map.values()) maxQty = Math.max(maxQty, Number(x.bid||0), Number(x.ask||0));
+  return { rows, prices, minP: prices[0], maxP: prices[prices.length-1], maxQty };
+}
+
+function cellColor(bid, ask, intensity) {
+  if (bid > 0 && ask <= 0) return `rgba(61,220,132,${0.055 + 0.82 * intensity})`;
+  if (ask > 0 && bid <= 0) return `rgba(255,107,107,${0.055 + 0.82 * intensity})`;
+  if (bid > 0 || ask > 0) return `rgba(139,148,158,${0.04 + 0.42 * intensity})`;
+  return null;
+}
+
+function drawHeatmap() {
+  if(!document.getElementById('legacyHeatmapDetails')?.open)return;
+  const rect = wrap.getBoundingClientRect();
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle = '#080b10';
+  ctx.fillRect(0,0,W,H);
+
+  const data = heatmapData();
+  const empty = document.getElementById('heatmapEmpty');
+  const axis = document.getElementById('hmAxis');
+  const timeAxis = document.getElementById('hmTimeAxis');
+  axis.innerHTML = '';
+  timeAxis.innerHTML = '';
+  document.querySelectorAll('#heatmapWrap .event-bubble, #heatmapWrap .zone-line-label').forEach(x => x.remove());
+
+  if (!data) {
+    empty.style.display = 'block';
+    document.getElementById('bookCount').textContent = '0';
+    document.getElementById('bookAge').textContent = '—';
+    return;
+  }
+  empty.style.display = 'none';
+  document.getElementById('bookCount').textContent = fmt(data.rows.length);
+  const latestTs = data.rows[data.rows.length - 1].ts;
+  const age = Date.now() - latestTs;
+  document.getElementById('bookAge').textContent = latestTs > 1e11 ? (age >= 0 ? `${fmt(age,0)}ms` : 'live') : '—';
+
+  const left = 62, right = 8, top = 0, bottom = 22;
+  const plotW = Math.max(1, W-left-right), plotH = Math.max(1, H-top-bottom);
+  const xStep = plotW / Math.max(data.rows.length, 1);
+  const yStep = plotH / Math.max(data.prices.length, 1);
+  const span = Math.max(data.maxP-data.minP, .01);
+
+  // Background separators around the spread.
+  ctx.strokeStyle = 'rgba(255,255,255,.035)';
+  ctx.lineWidth = 1;
+  for (let i=0; i<6; i++) {
+    const y = top + plotH * (i/5);
+    ctx.beginPath(); ctx.moveTo(left,y+.5); ctx.lineTo(W-right,y+.5); ctx.stroke();
+  }
+
+  for (let xi=0; xi<data.rows.length; xi++) {
+    const row = data.rows[xi];
+    const x = left + xi*xStep;
+    for (let pi=0; pi<data.prices.length; pi++) {
+      const p = data.prices[pi];
+      const rec = row.map.get(p);
+      if (!rec) continue;
+      const bid = Number(rec.bid||0), ask = Number(rec.ask||0);
+      const q = Math.max(bid, ask);
+      if (q <= 0) continue;
+      const intensity = clamp(Math.log1p(q) / Math.log1p(data.maxQty), 0, 1);
+      const c = cellColor(bid, ask, intensity);
+      if (!c) continue;
+      const y = top + plotH - ((p-data.minP)/span)*plotH;
+      ctx.fillStyle = c;
+      ctx.fillRect(x, Math.max(top, y-yStep), Math.max(1,xStep+.4), Math.max(1,yStep+.4));
+    }
+  }
+
+  // Current mid and BBO.
+  const mid = state.orderbook.mid;
+  if (mid != null && data.maxP > data.minP) {
+    const y = top + plotH - ((Number(mid)-data.minP)/span)*plotH;
+    ctx.strokeStyle = 'rgba(235,241,247,.9)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5,4]);
+    ctx.beginPath(); ctx.moveTo(left,y+.5); ctx.lineTo(W-right,y+.5); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Persistent liquidity zones. Strong zones are drawn prominently; developing
+  // zones remain visible but lighter so the heatmap does not become unreadable.
+  const zoneRows = state.liquidityZones && Array.isArray(state.liquidityZones.zones)
+    ? state.liquidityZones.zones
+    : [];
+  const visibleZoneRows = zoneRows.filter(z => z.current_qty > 0 && z.state !== 'REMOVED' && z.state !== 'CROSSED')
+    .filter(z => Number(z.price) >= data.minP && Number(z.price) <= data.maxP);
+  const strongVisible = visibleZoneRows.filter(z => z.state === 'STRONG').slice(0, 12);
+  const developingVisible = visibleZoneRows.filter(z => z.state !== 'STRONG').slice(0, 12);
+  [...strongVisible, ...developingVisible].forEach((z) => {
+      const yRatio = (Number(z.price)-data.minP)/(data.maxP-data.minP);
+      const y = top + plotH - clamp(yRatio,0,1)*plotH;
+      const strong = z.state === 'STRONG';
+      ctx.strokeStyle = z.side === 'BID'
+        ? `rgba(61,220,132,${strong ? .92 : .34})`
+        : `rgba(255,107,107,${strong ? .92 : .34})`;
+      ctx.lineWidth = strong ? 2 : 1;
+      ctx.setLineDash(strong ? [7,4] : [3,5]);
+      ctx.beginPath(); ctx.moveTo(left,y+.5); ctx.lineTo(W-right,y+.5); ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (strong) {
+        const label = document.createElement('div');
+        label.className = `zone-line-label ${z.side === 'BID' ? 'bid' : 'ask'}`;
+        label.style.top = `${clamp(y,12,plotH-8)}px`;
+        label.textContent = `${z.side} ${price(z.price)} · ${fmt(z.score,0)}`;
+        label.title = `${z.state} · qty ${fmt(z.current_qty)} · ${num(z.size_percentile,0)}th pct · ${fmt(z.replenishment_cycles)} repl · ${fmt(z.interactions)} interactions`;
+        wrap.appendChild(label);
+      }
+    });
+
+  // Mark recent events inside the visible time window.
+  const visibleStart = data.rows[0].ts;
+  const visibleEnd = data.rows[data.rows.length-1].ts;
+  const selected = state.selectedEventId;
+  state.events.filter(e => Number(e.ts) >= Number(visibleStart) && Number(e.ts) <= Number(visibleEnd) && e.classification !== 'NO_CLEAR_EVIDENCE')
+    .slice(0, 60)
+    .forEach((e, idx) => {
+      const xRatio = visibleEnd === visibleStart ? 1 : (Number(e.ts)-visibleStart)/(visibleEnd-visibleStart);
+      const yRatio = data.maxP === data.minP ? .5 : (Number(e.price)-data.minP)/(data.maxP-data.minP);
+      if (!Number.isFinite(xRatio) || !Number.isFinite(yRatio)) return;
+      const x = left + clamp(xRatio,0,1)*plotW;
+      const y = top + plotH - clamp(yRatio,0,1)*plotH;
+      const bubble = document.createElement('button');
+      const cls = eventCss(e.classification);
+      bubble.className = `event-bubble ${cls} ${selected === e.event_id ? 'selected' : ''}`;
+      bubble.style.left = `${x}px`;
+      bubble.style.top = `${clamp(y + (idx%3-1)*12, 15, plotH-5)}px`;
+      bubble.textContent = eventShort(e.classification);
+      bubble.title = `${eventLabel(e.classification)} · ${e.direction||''} ${price(e.price)}`;
+      bubble.onclick = (ev) => { ev.stopPropagation(); selectEvent(e.event_id); };
+      wrap.appendChild(bubble);
+    });
+
+  // Price axis labels.
+  const axisCount = 9;
+  for (let i=0; i<axisCount; i++) {
+    const ratio = i/(axisCount-1);
+    const p = data.maxP - ratio*(data.maxP-data.minP);
+    const label = document.createElement('div');
+    label.className = 'hm-axis-label';
+    label.style.top = `${top + ratio*plotH}px`;
+    label.textContent = price(p);
+    axis.appendChild(label);
+  }
+
+  const timeCount = Math.min(6, data.rows.length);
+  for (let i=0; i<timeCount; i++) {
+    const ratio = timeCount === 1 ? 1 : i/(timeCount-1);
+    const row = data.rows[Math.round(ratio*(data.rows.length-1))];
+    const label = document.createElement('div');
+    label.className = 'hm-time-label';
+    label.style.left = `${62 + ratio*plotW}px`;
+    label.textContent = timeOf(row.ts);
+    timeAxis.appendChild(label);
+  }
+}
+
+function eventCss(c) {
+  if (c === 'ABSORPTION_CANDIDATE') return 'absorb';
+  if (c === 'EXHAUSTION_CANDIDATE') return 'exhaust';
+  if (c === 'CONTINUATION_CANDIDATE') return 'cont';
+  if (c === 'MIXED_OR_CONFLICTING') return 'mix';
+  return 'mix';
+}
+function eventShort(c) {
+  if (c === 'ABSORPTION_CANDIDATE') return 'A';
+  if (c === 'EXHAUSTION_CANDIDATE') return 'E';
+  if (c === 'CONTINUATION_CANDIDATE') return 'C';
+  return 'M';
+}
+function eventLabel(c) { return String(c||'').replaceAll('_',' '); }
+
+function renderDom() {
+  const body = document.getElementById('domBody');
+  body.innerHTML = '';
+  if (!state.orderbook) return;
+  const dom = state.orderbook.dom || [];
+  const mid = Number(state.orderbook.mid);
+  const asks = dom.filter(x=>x.side==='ask').sort((a,b)=>a.price-b.price);
+  const bids = dom.filter(x=>x.side==='bid').sort((a,b)=>b.price-a.price);
+  const maxQty = Math.max(1, ...dom.map(x=>Number(x.qty||0)));
+  const topBidQty = bids.slice(0,10).reduce((s,x)=>s+Number(x.qty||0),0);
+  const topAskQty = asks.slice(0,10).reduce((s,x)=>s+Number(x.qty||0),0);
+  const imbalance = topBidQty + topAskQty ? 100*(topBidQty-topAskQty)/(topBidQty+topAskQty) : null;
+  document.getElementById('domImbalance').textContent = imbalance == null ? '—' : `${imbalance >= 0 ? '+' : ''}${num(imbalance,1)}%`;
+  document.getElementById('domImbalance').className = imbalance > 5 ? 'up' : imbalance < -5 ? 'down' : '';
+  const spread = Number(state.orderbook.best_ask) - Number(state.orderbook.best_bid);
+  document.getElementById('domSpread').textContent = Number.isFinite(spread) ? `spread ${spread.toFixed(2)}` : 'spread —';
+
+  for (const x of [...asks,...bids]) {
+    const tr = document.createElement('tr');
+    const side = x.side === 'ask' ? 'ask' : 'bid';
+    const touch = (side==='ask' && Number(x.price) === Number(state.orderbook.best_ask)) || (side==='bid' && Number(x.price) === Number(state.orderbook.best_bid));
+    tr.className = `dom-row ${side} ${touch ? 'touch' : ''} ${Math.abs(Number(x.price)-mid) < 0.001 ? 'mid-row' : ''}`;
+    const w = clamp(Number(x.qty||0)/maxQty,0,1)*100;
+    tr.innerHTML = `<td><span class="dom-side ${side}">${side.toUpperCase()}</span>${touch?'<span class="mid-tag">TOP</span>':''}</td>
+                    <td>${price(x.price)}</td>
+                    <td class="qty-cell"><span class="qty-bar" style="width:${w}%;background:${side==='ask'?'var(--red)':'var(--green)'}"></span><span class="qty-text">${fmt(x.qty)}</span></td>
+                    <td>${fmt(x.orders)}</td>`;
+    body.appendChild(tr);
+  }
+
+  document.getElementById('bestBid').textContent = price(state.orderbook.best_bid);
+  document.getElementById('bestAsk').textContent = price(state.orderbook.best_ask);
+}
+
+function renderTrade() {
+  const t = state.trade;
+  if (!t) return;
+  state.prevLtp = state.latestLtp;
+  state.latestLtp = t.ltp;
+  document.getElementById('ltp').textContent = price(t.ltp);
+  document.getElementById('ltq').textContent = fmt(t.ltq);
+  document.getElementById('volume').textContent = fmt(t.volume);
+  const deltaEl = document.getElementById('delta');
+  const packetQty = Number(t.volume_delta);
+  const packetSide = String(t.classification || '').toLowerCase();
+  const packetDelta = packetQty > 0 && (packetSide === 'buy' || packetSide === 'sell') ? (packetSide === 'buy' ? packetQty : -packetQty) : null;
+  deltaEl.textContent = packetDelta == null ? '—' : `${packetDelta > 0 ? '+' : ''}${fmt(packetDelta)}`;
+  deltaEl.className = packetDelta > 0 ? 'up' : packetDelta < 0 ? 'down' : '';
+  const cvdEl = document.getElementById('cvd');
+  cvdEl.textContent = fmt(t.cvd);
+  cvdEl.className = t.cvd > 0 ? 'up' : t.cvd < 0 ? 'down' : '';
+  document.getElementById('buyVol').textContent = fmt(t.estimated_buy);
+  document.getElementById('sellVol').textContent = fmt(t.estimated_sell);
+  document.getElementById('unknownVol').textContent = fmt(t.unknown_volume);
+  const bias = Number(t.estimated_buy||0)+Number(t.estimated_sell||0) ? (Number(t.estimated_buy)-Number(t.estimated_sell))/(Number(t.estimated_buy)+Number(t.estimated_sell))*100 : null;
+  const biasEl = document.getElementById('flowBias');
+  biasEl.textContent = bias == null ? '—' : `${bias >= 0 ? '+' : ''}${num(bias,1)}%`;
+  biasEl.className = bias > 5 ? 'up' : bias < -5 ? 'down' : '';
+
+  const flow = t.classification === 'buy' ? 'BUY' : t.classification === 'sell' ? 'SELL' : '—';
+  const lf = document.getElementById('lastFlow');
+  lf.textContent = flow === '—' ? '—' : `${flow} ${price(t.ltp)}`;
+  lf.className = flow === 'BUY' ? 'up' : flow === 'SELL' ? 'down' : '';
+
+  if (state.prevLtp != null && t.ltp != null) {
+    const d = Number(t.ltp)-Number(state.prevLtp);
+    const ch = document.getElementById('ltpChange');
+    ch.textContent = `${d >= 0 ? '+' : ''}${d.toFixed(2)}`;
+    ch.className = `ticker-change ${d>0?'up':d<0?'down':''}`;
+  }
+}
+
+function renderFeatureState() {
+  const s = state.marketState;
+  const grid = document.getElementById('featuresGrid');
+  const status = document.getElementById('featureStateStatus');
+  const note = document.getElementById('featureNote');
+  if (!s) {
+    status.textContent = 'WAITING FOR INPUTS';
+    return;
+  }
+  const q = s.data_quality || {};
+  const sourceStatus = q.source_status || {};
+  const sourceWord = k => sourceStatus[k] || 'MISSING';
+  const imbalance = s.book_features?.imbalance_top_n;
+  const flowImbalance = s.flow_imbalance;
+  const displacement = s.displacement || {};
+  const amt = s.amt_5m || {};
+  const prevAmt = amt.previous_session || null;
+  const currentBar = amt.current_bar || null;
+  const bid = s.nearest_bid_zone;
+  const ask = s.nearest_ask_zone;
+  const evidence = [
+    ['Absorption evidence', s.absorption],
+    ['Exhaustion evidence', s.exhaustion],
+    ['Continuation evidence', s.continuation],
+  ];
+  const box = (label, value, meta = '', cls = '') => `<div class="feature-box"><div class="feature-label">${escapeHtml(label)}</div><b class="feature-value ${cls}">${escapeHtml(value)}</b><div class="feature-meta">${escapeHtml(meta)}</div></div>`;
+  const signedPct = n => n == null ? '—' : `${Number(n) >= 0 ? '+' : ''}${num(Number(n) * 100,1)}%`;
+  const zoneText = z => z ? price(z.price) : '—';
+  const zoneMeta = z => z ? `${z.state || 'UNKNOWN'} · ${num(z.distance_ticks,1)} ticks · score ${num(z.score,1)} · persistence ${fmt(z.persistence_ms/1000,1)}s` : 'No active zone on this side';
+  const disp = h => { const v = displacement[h]; return v && v.ticks != null ? `${Number(v.ticks) > 0 ? '+' : ''}${num(v.ticks,1)} ticks` : '—'; };
+  const evidenceText = v => v && v.score != null ? `score ${num(v.score,0)} · component ${v.component_strength || 'UNRATED'} · ${v.evidence_status || v.classification || 'UNCONFIRMED'} · ${v.direction || 'direction unknown'}` : 'No recent event evidence';
+  const flowClass = s.delta == null ? '' : (Number(s.delta)>0?'up':Number(s.delta)<0?'down':'');
+  const bookClass = imbalance == null ? '' : (Number(imbalance)>0?'up':Number(imbalance)<0?'down':'');
+  const flowClass2 = flowImbalance == null ? '' : (Number(flowImbalance)>0?'up':Number(flowImbalance)<0?'down':'');
+  grid.innerHTML = [
+    box('5M auction state', s.auction_state || amt.auction_state || 'DEVELOPING', `${amt.status || s.context_status?.amt_5m || 'NO_SESSION_DATA'} · ${amt.completed_bar_count ?? 0} completed bars · ${amt.auction_reason || 'Waiting for auction evidence'}`, s.auction_state && !['DEVELOPING','BALANCE','ROTATION'].includes(s.auction_state) ? 'warn' : ''),
+    box('Developing VPOC', price(amt.vpoc ?? s.vpoc), `Profile volume ${fmt(amt.profile_volume)} · ${amt.profile_price_levels ?? 0} price bins`),
+    box('Developing value area', `${price(amt.val ?? s.val)} – ${price(amt.vah ?? s.vah)}`, `${num(Number(amt.value_area_fraction ?? 0.7)*100,0)}% value area · width ${amt.value_area_width == null ? '—' : `${num(amt.value_area_width,2)} pts`}`),
+    box('5M VWAP', price(amt.vwap ?? s.vwap), `Futures session VWAP · price ${price(amt.session_last_price)}`),
+    box('Initial balance', `${price(amt.ib_low ?? s.ib_low)} / ${price(amt.ib_high ?? s.ib_high)}`, `Low / High · first ${amt.initial_balance_minutes ?? 60} min · ${amt.ib_complete ? 'COMPLETE' : 'DEVELOPING'}`),
+    box('Opening location', amt.opening_location || 'UNKNOWN', prevAmt ? `Open ${price(amt.session_open)} vs prior VAH ${price(prevAmt.vah)} / VAL ${price(prevAmt.val)}` : 'Previous session reference not available'),
+    box('Value migration', amt.value_migration || 'UNKNOWN', `Developing VPOC vs prior VPOC ${amt.value_migration_points == null ? '—' : `${Number(amt.value_migration_points)>0?'+':''}${num(amt.value_migration_points,2)} pts`}`),
+    box('Previous session', prevAmt ? `VPOC ${price(prevAmt.vpoc)}` : '—', prevAmt ? `VAH ${price(prevAmt.vah)} · VAL ${price(prevAmt.val)} · H/L ${price(prevAmt.session_high)} / ${price(prevAmt.session_low)}` : 'Will populate after a prior live session is recorded'),
+    box('Current 5M bar', currentBar ? `${currentBar.start_time_ist || '—'}–${currentBar.end_time_ist || '—'}` : '—', currentBar ? `O ${price(currentBar.open)} · H ${price(currentBar.high)} · L ${price(currentBar.low)} · C ${price(currentBar.close)} · ${currentBar.closed ? 'CLOSED' : 'INCOMPLETE'}` : 'Waiting for in-session futures packets'),
+    box('Futures / Spot', `${price(s.futures)} / ${price(s.spot)}`, `Book mid ${price(s.mid)} · flow ${sourceWord('flow')} · spot ${sourceWord('spot')}`),
+    box('Spread', s.spread_ticks == null ? '—' : `${num(s.spread_ticks,1)} ticks`, `${s.spread_status || 'UNKNOWN'} · Bid ${price(s.best_bid)} · ask ${price(s.best_ask)} · book ${sourceWord('book')}`, ['CROSSED','VERY_WIDE'].includes(s.spread_status) ? 'bad' : s.spread_status === 'WIDE' ? 'warn' : ''),
+    box(`Top-${s.book_features?.top_depth_levels || 10} depth imbalance`, signedPct(imbalance), `Bid qty ${fmt(s.book_features?.bid_qty_top_n)} · ask qty ${fmt(s.book_features?.ask_qty_top_n)}`, bookClass),
+    box('10-second flow imbalance', signedPct(flowImbalance), `${s.flow_imbalance_status || 'UNKNOWN'} · ${s.flow_features?.directional_observations ?? 0}/${s.flow_features?.minimum_directional_observations ?? 5} distinct directional timestamps · raw ${signedPct(s.flow_imbalance_raw)} · classified volume ${fmt(s.flow_features?.classified_volume)}`, flowImbalance == null ? 'warn' : flowClass2),
+    box('Latest packet delta', s.delta == null ? '—' : `${Number(s.delta)>0?'+':''}${fmt(s.delta)}`, `packet ${s.latest_packet_status || 'UNKNOWN'} · quantity ${s.quantity_confidence || 'UNKNOWN'} / ${s.quantity_evidence_class || 'UNKNOWN'} · cumulative CVD ${fmt(s.cvd)} · rate ${s.delta_rate == null ? '—' : `${Number(s.delta_rate)>0?'+':''}${fmt(s.delta_rate,1)}/s`} (${s.delta_rate_status || 'UNKNOWN'}; raw ${s.delta_rate_raw == null ? '—' : `${Number(s.delta_rate_raw)>0?'+':''}${fmt(s.delta_rate_raw,1)}/s`})`, flowClass),
+    box('Price displacement', `1s ${disp('1s')}`, `5s ${disp('5s')} · 30s ${disp('30s')} · observational only`),
+    box('Nearest bid-side zone', zoneText(bid), zoneMeta(bid), bid?.state === 'STRONG' ? 'up' : ''),
+    box('Nearest ask-side zone', zoneText(ask), zoneMeta(ask), ask?.state === 'STRONG' ? 'down' : ''),
+    ...evidence.map(([label, value]) => box(label, value && value.score != null ? num(value.score,0) : '—', evidenceText(value), label.includes('Continuation') ? '' : '')),
+  ].join('');
+  const avail = s.availability || {};
+  const stale = Object.entries(sourceStatus).filter(([,v])=>v==='STALE').map(([k])=>k);
+  status.textContent = `BOOK ${sourceWord('book')} · FLOW ${sourceWord('flow')}`;
+  const flags = q.quality_flags || [];
+  note.textContent = `State ${timeOf(s.timestamp_ms)} · AMT 5M ${s.context_status?.amt_5m || 'NO_SESSION_DATA'} (${amt.profile_method_note || 'profile methodology unavailable'}) · bid zones ${s.strong_bid_zone_count ?? 0} strong / ask zones ${s.strong_ask_zone_count ?? 0} strong · nearest zone distance ${s.distance_to_zone == null ? '—' : `${num(s.distance_to_zone,1)} ticks`}. Execution 1M: ${s.context_status?.execution_1m || 'pending Phase 5'}. ${stale.length ? `Stale sources: ${stale.join(', ')}. ` : ''}${flags.length ? `Quality flags: ${flags.join(', ')}. ` : ''}Component score bands are not event classifications; DOM disappearance does not prove execution, cancellation or absorption.`;
+}
+
+function renderHealth() {
+  const h = state.health;
+  if (!h) return;
+  setDot('depthDot', h.depth_connected ? 'ok' : (h.depth_state === 'connecting' || h.depth_state === 'reconnecting' ? 'warn' : 'bad'));
+  setDot('futDot', h.futures_connected ? 'ok' : (h.futures_state === 'connecting' || h.futures_state === 'reconnecting' ? 'warn' : 'bad'));
+  setDot('engineDot', h.market_open ? 'ok' : 'warn');
+  setDot('sessionDot', h.market_open ? 'ok' : 'warn');
+  const chip = document.getElementById('sessionChip');
+  chip.classList.toggle('open', !!h.market_open);
+  document.getElementById('sessionStatus').textContent = h.market_open ? 'MARKET OPEN' : 'MARKET CLOSED';
+  document.getElementById('depthUpdates').textContent = fmt(h.depth_updates);
+  document.getElementById('futuresUpdates').textContent = fmt(h.futures_updates);
+  const spotUpdates = document.getElementById('spotUpdates');
+  if (spotUpdates) spotUpdates.textContent = fmt(h.spot_updates);
+  const spotEl = document.getElementById('spotLtp');
+  if (spotEl) spotEl.textContent = price(h.spot_ltp);
+  if (h.event_engine) document.getElementById('pendingEvents').textContent = fmt(h.event_engine.pending_events);
+  if (h.liquidity_zones) {
+    const lz = h.liquidity_zones;
+    document.getElementById('zoneCount').textContent = fmt(lz.active_zone_count);
+    const meta = document.getElementById('zoneMeta');
+    if (meta) meta.textContent = `${fmt(lz.active_zone_count)} active · ${fmt(Number(lz.strong_bid_count||0)+Number(lz.strong_ask_count||0))} strong`;
+    const a = lz.lifecycle_audit || {};
+    const setAudit = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = fmt(Number(value || 0)); };
+    setAudit('zaCreated', a.zones_created);
+    setAudit('zaRemoved', a.zones_removed);
+    setAudit('zaMissing', a.level_missing_observations);
+    setAudit('zaCrossed', a.zones_crossed);
+    setAudit('zaStale', a.zones_stale_pruned);
+    setAudit('zaCap', a.zones_cap_pruned);
+    setAudit('zaReappear', a.terminal_zone_reappearances);
+  }
+  drawHeatmap();
+}
+
+function renderSetupV1() {
+  const d = state.marketState?.setup_v1 || {};
+  const meta=document.getElementById('setupMeta'), grid=document.getElementById('setupGrid'), note=document.getElementById('setupNote');
+  if (!meta || !grid || !note) return;
+  const status=String(d.status || 'NO_SESSION_DATA');
+  meta.textContent=status;
+  if (status==='NO_SETUP' || status==='NO_SESSION_DATA' || status==='STALE') {
+    grid.innerHTML=`<div class="zone-empty">${escapeHtml(status)} — ${escapeHtml((d.blocking_reasons||[]).join(', ')||'No qualifying pattern yet')}</div>`;
+  } else {
+    const ctx=d.setup || {}, risk=ctx.risk_context || {},region=ctx.major_region || {};
+    grid.innerHTML=[
+      ['Pattern', ctx.pattern||'—'],['Research bias', d.directional_bias||'—'],
+      ['Auction trigger',price(ctx.trigger_level)],['Major region',region.region_id!=null?`${escapeHtml(region.side)} #${fmt(region.region_id)} · ${price(region.lower_price)}–${price(region.upper_price)}`:'NOT CONFIRMED'],
+      ['Invalidation reference',price(risk.invalidation_level)],['Checks met', `${Object.values(d.checks||{}).filter(Boolean).length}/${Object.keys(d.checks||{}).length}`],
+    ].map(([label,value])=>`<div class="feature-item"><span>${escapeHtml(label)}</span><b>${value}</b></div>`).join('');
+  }
+  note.textContent=`${status} · ${((d.blocking_reasons||[]).slice(0,9).join(', '))||'All evidence gates satisfied'} · EVIDENCE ONLY; NOT A TRADE SIGNAL.`;
+}
+
+function renderPaperSignalV1() {
+  const d = state.marketState?.signal_v1 || {};
+  const meta = document.getElementById('signalMeta'), grid = document.getElementById('signalGrid'), note = document.getElementById('signalNote');
+  if (!meta || !grid || !note) return;
+  const status = String(d.status || 'NO_TRADE'), p = d.paper_signal || {};
+  meta.textContent = status;
+  if (status === 'PAPER_SIGNAL' && p.signal_id) {
+    grid.innerHTML = [
+      ['Paper direction', p.hypothetical_side || '—'],
+      ['Setup family', p.setup_family || '—'],
+      ['Reference futures LTP · not fill', price(p.reference_futures_price)],
+      ['Structural invalidation · not order', price(p.structural_invalidation_reference)],
+      ['Hypothetical risk (ticks)', p.invalidation_distance_ticks == null ? '—' : fmt(p.invalidation_distance_ticks)],
+      ['Event / region', `${escapeHtml(p.event_classification || '—')} · #${fmt(p.major_region_id)}`],
+    ].map(([label, value]) => `<div class="feature-item"><span>${escapeHtml(label)}</span><b>${value}</b></div>`).join('');
+    note.textContent = 'PAPER ONLY · timestamped eligibility, NOT a fill or trade recommendation. Fees/slippage and P&L unmodeled.';
+  } else {
+    const previous = d.last_paper_signal || null;
+    grid.innerHTML = `<div class="zone-empty">NO_TRADE · ${escapeHtml((d.blocking_reasons || []).slice(0,5).join(', ') || 'No new eligible candidate')}</div>`;
+    note.textContent = previous
+      ? `Most recent paper observation: ${previous.hypothetical_side} at ${timeOf(previous.observed_at_ms)} · ${price(previous.reference_futures_price)} (reference, not fill). No active trade.`
+      : 'Paper-only observation, no broker integration. NO_TRADE is the default.';
+  }
+}
+
+function renderMajorLiquidity() {
+  const data = state.marketState?.major_liquidity || state.majorLiquidity;
+  const grid = document.getElementById('majorGrid');
+  const meta = document.getElementById('majorMeta');
+  const note = document.getElementById('majorNote');
+  if (!data || !data.available) {
+    grid.innerHTML = '<div class="zone-empty">No complete, fresh aggregated liquidity region snapshot.</div>';
+    meta.textContent = data?.status || 'NO_SESSION_DATA';
+    note.textContent = `Region evidence unavailable: ${(data?.data_quality?.flags || []).join(', ') || 'warming up'}. No trade signals.`;
+    return;
+  }
+  const candidates = (data.regions || []).filter(r => r.major_candidate);
+  meta.textContent = `${data.major_candidate_count ?? 0} major candidates · ${data.region_count ?? 0} observed regions`;
+  const display = candidates.slice(0, 8);
+  if (!display.length) {
+    grid.innerHTML = '<div class="zone-empty">No multi-level region meets the Phase 6 evidence threshold yet.</div>';
+  } else {
+    grid.innerHTML = display.map(r => {
+      const side = r.side === 'BID' ? 'bid' : 'ask';
+      return `<div class="major-item ${side}">
+        <div class="major-head"><span>${escapeHtml(r.side)} REGION #${fmt(r.region_id)}</span><span>${num(r.weighted_zone_score,1)} / 100</span></div>
+        <div class="major-range">${price(r.lower_price)} – ${price(r.upper_price)}</div>
+        <div class="major-detail">${fmt(r.member_count)} levels (${fmt(r.strong_member_count)} strong) · ${fmt(r.displayed_qty)} displayed qty · ${num(r.distance_ticks,1)} ticks from price · ${fmt(r.replenishment_cycles_sum)} replenishments</div>
+      </div>`;
+    }).join('');
+  }
+  note.textContent = `As of ${timeOf(data.timestamp_ms)} · ${data.status} · ${(data.data_quality?.flags || []).join(', ') || 'no aggregation warnings'}. Displayed quantities are snapshots, not fills; a major candidate is not a support/resistance guarantee or signal.`;
+}
+
+function renderZones() {
+  const grid = document.getElementById('zonesGrid');
+  const payload = state.liquidityZones;
+  if (!payload || !Array.isArray(payload.zones) || !payload.zones.length) {
+    grid.innerHTML = '<div class="zone-empty">Waiting for enough DOM history to identify persistent zones.</div>';
+    return;
+  }
+  const active = payload.zones
+    .filter(z => z.current_qty > 0 && z.state !== 'REMOVED' && z.state !== 'CROSSED');
+  const zones = [
+    ...active.filter(z => z.side === 'BID').slice(0, 4),
+    ...active.filter(z => z.side === 'ASK').slice(0, 4),
+  ];
+  if (!zones.length) {
+    grid.innerHTML = '<div class="zone-empty">No active liquidity zones above the current significance threshold.</div>';
+    return;
+  }
+  grid.innerHTML = '';
+  for (const z of zones) {
+    const side = z.side === 'BID' ? 'bid' : 'ask';
+    const strong = z.state === 'STRONG' ? 'strong' : '';
+    const card = document.createElement('div');
+    card.className = `zone-card ${side} ${strong}`;
+    card.innerHTML = `
+      <div class="zone-card-head">
+        <div><span class="zone-side">${escapeHtml(z.side)}</span> <span class="zone-price">${price(z.price)}</span></div>
+        <span class="zone-score">${fmt(z.score,0)}</span>
+      </div>
+      <div class="zone-state">${escapeHtml(z.state)} · ${num(z.size_percentile,0)}th pct · ${num(z.distance_ticks,1)}t away</div>
+      <div class="zone-facts"><span>qty <b>${fmt(z.current_qty)}</b></span><span>persist <b>${num(Number(z.persistence_ms||0)/1000,1)}s</b></span><span>repl <b>${fmt(z.replenishment_cycles)}</b></span><span>int <b>${fmt(z.interactions)}</b></span></div>`;
+    grid.appendChild(card);
+  }
+}
+
+function filteredEvents() {
+  return state.events
+    .filter(e => e.classification !== 'NO_CLEAR_EVIDENCE')
+    .filter(e => state.filter === 'ALL' || e.classification === state.filter)
+    .slice(0, 100);
+}
+
+function renderEvents() {
+  const list = document.getElementById('eventList');
+  const events = filteredEvents();
+  document.getElementById('eventCount').textContent = fmt(state.events.filter(e=>e.classification!=='NO_CLEAR_EVIDENCE').length);
+  list.innerHTML = '';
+  if (!events.length) {
+    list.innerHTML = '<div class="empty" style="padding:14px;color:#6c7783;font-size:10px">No candidate evidence events yet.</div>';
+    return;
+  }
+  for (const e of events) {
+    const div = document.createElement('div');
+    div.className = `event-row ${state.selectedEventId === e.event_id ? 'selected' : ''}`;
+    div.onclick = () => selectEvent(e.event_id);
+    const li = e.liquidity || {}, ev = e.evidence || {}, p = e.price || {};
+    const direction = (e.direction||'').toLowerCase();
+    const score = e.classification === 'ABSORPTION_CANDIDATE' ? ev.absorption : e.classification === 'EXHAUSTION_CANDIDATE' ? ev.exhaustion : e.classification === 'CONTINUATION_CANDIDATE' ? ev.continuation : Math.max(ev.absorption||0, ev.exhaustion||0, ev.continuation||0);
+    const windowLabel = e.causal_window_complete === false ? 'PARTIAL' : e.causal_window_complete === true ? '2S COMPLETE' : 'UNKNOWN';
+    div.innerHTML = `<div class="ev-time">${fullTime(e.ts)}</div>
+      <div><span class="badge ${eventCss(e.classification)}">${escapeHtml(eventLabel(e.classification))}</span></div>
+      <div class="event-flow ${direction}">${escapeHtml(e.direction||'—')}</div>
+      <div>${price(e.price)}</div>
+      <div class="event-summary">flow ${fmt(e.flow_volume)} · score ${fmt(score)} · red ${fmt(li.reduction)} · add ${fmt(li.addition)} · held ${fmt(li.held_books)} · ${windowLabel} · 2s ${num(p.two_second_ticks,1)}t</div>`;
+    list.appendChild(div);
+  }
+}
+
+function detailMeter(score, max, cls) {
+  const pct = clamp((Number(score)||0)/max,0,1)*100;
+  return `<div class="meter"><span style="width:${pct}%;background:${cls}"></span></div>`;
+}
+
+function renderDetail() {
+  const box = document.getElementById('eventDetail');
+  const e = state.events.find(x => x.event_id === state.selectedEventId);
+  if (!e) {
+    box.innerHTML = '<div class="detail-empty">Select an event to inspect the exact observable evidence that produced the live classification.</div>';
+    return;
+  }
+  const ev = e.evidence || {}, li = e.liquidity || {}, p = e.price || {};
+  box.innerHTML = `
+    <div class="detail-title">
+      <div><span class="badge ${eventCss(e.classification)}">${escapeHtml(eventLabel(e.classification))}</span><div class="detail-time">${fullTime(e.ts)} · ${escapeHtml(e.direction||'—')}</div></div>
+      <div class="detail-price">${price(e.price)}</div>
+    </div>
+    <div class="detail-grid">
+      <div class="detail-box"><span>Flow Volume</span><b>${fmt(e.flow_volume)}</b></div>
+      <div class="detail-box"><span>Event Side</span><b>${escapeHtml(e.event_side||'—')}</b></div>
+      <div class="detail-box"><span>Anchor Liquidity</span><b>${fmt(li.anchor_qty)}</b></div>
+      <div class="detail-box"><span>Liquidity Reduced</span><b>${fmt(li.reduction)}</b></div>
+      <div class="detail-box"><span>Added / Replenished</span><b>${fmt(li.addition)}</b></div>
+      <div class="detail-box"><span>Books Held</span><b>${fmt(li.held_books)}</b></div>
+      <div class="detail-box"><span>Price 1s</span><b>${num(p.one_second_ticks,1)} ticks</b></div>
+      <div class="detail-box"><span>Price 2s</span><b>${num(p.two_second_ticks,1)} ticks</b></div>
+      <div class="detail-box"><span>Causal Window</span><b>${e.causal_window_complete === false ? 'PARTIAL' : e.causal_window_complete === true ? '2S COMPLETE' : 'UNKNOWN'}</b></div>
+      <div class="detail-box"><span>Finalization</span><b>${escapeHtml(e.finalization_reason||'—')}</b></div>
+    </div>
+    <div class="detail-section"><h4>Component Scores · Not Event Classification</h4>
+      <div class="evidence-line"><span>Absorption component</span><b>${fmt(ev.absorption)} · ${escapeHtml(ev.absorption_strength||'—')}</b></div>${detailMeter(ev.absorption,15,'var(--red)')}
+      <div class="evidence-line"><span>Exhaustion component</span><b>${fmt(ev.exhaustion)} · ${escapeHtml(ev.exhaustion_strength||'—')}</b></div>${detailMeter(ev.exhaustion,10,'var(--amber)')}
+      <div class="evidence-line"><span>Continuation component</span><b>${fmt(ev.continuation)} · ${escapeHtml(ev.continuation_strength||'—')}</b></div>${detailMeter(ev.continuation,10,'var(--blue)')}
+    </div>
+    <div class="detail-section"><h4>Level Lifecycle</h4>
+      <div class="evidence-line"><span>Reached / Locked</span><b>${li.reached ? 'YES' : 'NO'} / ${li.locked ? 'YES' : 'NO'}</b></div>
+      <div class="evidence-line"><span>Crossed</span><b>${li.crossed ? 'YES' : 'NO'}</b></div>
+      <div class="evidence-line"><span>Disappeared / Re-entered</span><b>${li.disappeared ? 'YES' : 'NO'} / ${li.reentered ? 'YES' : 'NO'}</b></div>
+      <div class="evidence-line"><span>Replenishment</span><b>${li.replenishment ? 'YES' : 'NO'}</b></div>
+    </div>
+    <div class="micro-note">Component scores and score bands describe individual evidence components; they do not override the event-level classification shown above. ${e.causal_window_complete === false ? 'This event was finalized before the full 2-second causal window completed; treat the classification as partial evidence.' : e.causal_window_complete === true ? 'The classification is evidence from the completed live 2-second observation window.' : 'Causal-window completeness is unknown; treat the classification as unconfirmed.'} It is not a claim of true execution, hidden liquidity, intent, probability, or guaranteed market outcome.</div>`;
+}
+
+function selectEvent(id) {
+  state.selectedEventId = id;
+  renderEvents();
+  renderDetail();
+  drawHeatmap();
+}
+
+function addEvent(e) {
+  if (!e || e.type !== 'event') return;
+  state.events.unshift(e);
+  const seen = new Set();
+  state.events = state.events.filter(x => {
+    const k = `${String(x.event_id)}|${String(x.ts)}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  }).slice(0,150);
+  renderEvents();
+  renderDetail();
+  drawHeatmap();
+}
+
+function handle(msg) {
+  if (msg.type === 'orderbook') {
+    state.orderbook = msg;
+    analyst.onBook(msg);
+    scheduleLegacyDom();
+    drawHeatmap();
+  } else if (msg.type === 'market_state') {
+    state.marketState = msg;
+    analyst.onMarketState(msg);
+    renderFeatureState();
+    renderMajorLiquidity();
+    renderSetupV1();
+    renderPaperSignalV1();
+  } else if (msg.type === 'trade' || msg.type === 'trade_snapshot') {
+    state.trade = msg;
+    analyst.onTrade(msg);
+    renderTrade();
+  } else if (msg.type === 'major_liquidity_zones') {
+    state.majorLiquidity = msg;
+    renderMajorLiquidity();
+  } else if (msg.type === 'liquidity_zones' || msg.type === 'liquidity_zones_snapshot') {
+    state.liquidityZones = msg;
+    analyst.onZoneSnapshot(msg);
+    renderZones();
+    drawHeatmap();
+  } else if (msg.type === 'event') {
+    analyst.onEvent(msg);
+    addEvent(msg);
+  } else if (msg.type === 'spot' || msg.type === 'spot_snapshot') {
+    state.spot = msg;
+    const spotEl = document.getElementById('spotLtp');
+    if (spotEl) spotEl.textContent = price(msg.ltp);
+  } else if (msg.type === 'event_snapshot') {
+    state.events = Array.isArray(msg.events) ? msg.events : [];
+    analyst.onEvents(state.events);
+    renderEvents();
+    renderDetail();
+    drawHeatmap();
+  } else if (msg.type === 'health') {
+    state.health = msg;
+    analyst.onHealth(msg);
+    renderHealth();
+  }
+}
+
+
+let legacyDomDrawScheduled=false;
+function scheduleLegacyDom(){
+  if(!document.getElementById('legacyHeatmapDetails')?.open)return;
+  if(legacyDomDrawScheduled)return;
+  legacyDomDrawScheduled=true;
+  setTimeout(()=>{legacyDomDrawScheduled=false;renderDom();},160);
+}
+document.getElementById('legacyHeatmapDetails')?.addEventListener('toggle',function(){
+  if(this.open){resizeCanvas();renderDom();drawHeatmap();}
+});
+async function pollHealth() {
+  try {
+    const r = await fetch('/health', { cache:'no-store' });
+    if (r.ok) { state.health = await r.json(); renderHealth(); }
+  } catch (_) {}
+}
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen = () => {
+    document.getElementById('engineDot').className = 'status-dot ok';
+  };
+  ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (err) { console.error(err); } };
+  ws.onclose = () => {
+    setDot('engineDot','warn');
+    setTimeout(connect, 1500);
+  };
+  ws.onerror = () => ws.close();
+}
+
+document.querySelectorAll('.filter-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.filter-btn').forEach(x=>x.classList.remove('active'));
+    btn.classList.add('active');
+    state.filter = btn.dataset.filter;
+    renderEvents();
+  });
+});
+
+wrap.addEventListener('mousemove', ev => {
+  const data = heatmapData();
+  if (!data) return;
+  const r = wrap.getBoundingClientRect();
+  const x = ev.clientX-r.left, y = ev.clientY-r.top;
+  const left=62,right=8,top=0,bottom=22;
+  if (x<left || x>r.width-right || y>r.height-bottom) {
+    document.getElementById('heatmapTooltip').style.display='none';
+    return;
+  }
+  const xr = clamp((x-left)/(r.width-left-right),0,1);
+  const idx = Math.round(xr*(data.rows.length-1));
+  const rr = data.rows[idx];
+  const yr = clamp((r.height-bottom-y)/(r.height-bottom),0,1);
+  const p = data.minP + yr*(data.maxP-data.minP);
+  const nearest = data.prices.reduce((best,q)=>Math.abs(q-p)<Math.abs(best-p)?q:best, data.prices[0]);
+  const cell = rr.map.get(nearest);
+  const tt = document.getElementById('heatmapTooltip');
+  if (!cell) { tt.style.display='none'; return; }
+  tt.innerHTML = `<div><b>${price(nearest)}</b> · ${timeOf(rr.ts)}</div>
+    <div class="tooltip-row"><span>Bid</span><b>${fmt(cell.bid)}</b></div>
+    <div class="tooltip-row"><span>Ask</span><b>${fmt(cell.ask)}</b></div>`;
+  tt.style.display='block';
+  tt.style.left = `${clamp(x+12,72,r.width-208)}px`;
+  tt.style.top = `${clamp(y+12,34,r.height-116)}px`;
+});
+wrap.addEventListener('mouseleave', () => document.getElementById('heatmapTooltip').style.display='none');
+
+renderZones();
+renderMajorLiquidity();
+renderEvents();
+renderDetail();
+resizeCanvas();
+connect();
+pollHealth();
+setInterval(pollHealth, 3000);
+setInterval(drawHeatmap, 1000);
+// REST bootstrap retains in-session 1m candles across page reloads; WS remains authoritative for new updates.
+fetch('/api/analyst/candles?limit=480',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.seedLiveBars(d)).catch(()=>{});
+fetch('/api/analyst/amt-levels?limit=2400',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.seedAmtLevels(d)).catch(()=>{});
+fetch('/api/events?limit=200',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.onEvents(d.events||[])).catch(()=>{});
+// Phase 10.3: enrich strong/developing liquidity visualization from the
+// existing capped, ranked zone snapshot. This is a display sample only.
+let analystZoneRequestInFlight=false;
+async function pollAnalystZones(){
+  if(analystZoneRequestInFlight || document.hidden)return;
+  analystZoneRequestInFlight=true;
+  try{
+    const r=await fetch('/api/liquidity-zones?limit=100',{cache:'no-store'});
+    if(r.ok)analyst.onZoneSnapshot(await r.json());
+  }catch(_){}finally{analystZoneRequestInFlight=false;}
+}
+pollAnalystZones();
+setInterval(pollAnalystZones,5000);
+</script>
+</body>
+</html>

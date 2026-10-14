@@ -1,0 +1,59 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+/replay_cache/*.sqlite
+/replay_cache/*.sqlite.tmp
+/replay_cache/*.sqlite-wal
+/replay_cache/*.sqlite-shm
+
+/state/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+secrets/
+credentials/
+*credentials*.json
+service-account*.json
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Collected market data and replay databases
+data/
+replay_cache/
+*.parquet
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Runtime artifacts
+logs/
+*.log
+tmp/
+temp/
+backups/
+*.zip
+*.tar
+*.tar.gz
+
+# Research outputs (source scripts remain tracked)
+benchmarks/
+reports/generated/

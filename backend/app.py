@@ -1,0 +1,850 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+from datetime import datetime
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+
+from .dhan_adapter import DhanAdapter, MARKET_CLOSE, MARKET_OPEN
+from .amt_context_engine import AMTContextConfig, AMTContextEngineV1
+from .engine import LiveState, OrderBookEngine, TradeEngine, safe_float
+from .event_engine import EventEngineConfig, NIFTYFlowEventEngineV1
+from .feature_engine import FeatureEngineConfig, UnifiedFeatureEngineV1
+from .liquidity_zone_engine import LiquidityZoneEngineConfig, LiquidityZoneEngineV1
+from .replay_api import register_replay_routes
+from .replay_engine import ReplayConfig
+from .replay_timeline import _seed_previous_session_amt
+from .amt_session_recovery import restore_current_session
+from .execution_context_engine import ExecutionContextEngineV1
+from .major_liquidity_engine import MajorLiquidityConfig, MajorLiquidityZoneEngineV1
+from .setup_engine import SetupEngineV1, SetupConfig
+from .signal_engine import SignalEngineV1, SignalConfig
+from .paper_signal_journal import PaperSignalJournal
+from .analyst_level_trail import AnalystLevelTrail
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("niftyflow.app")
+
+SECURITY_ID = int(os.getenv("NIFTY_FUTURES_SECURITY_ID", "0"))
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def market_is_open() -> bool:
+    now = datetime.now(IST)
+    if now.weekday() >= 5:
+        return False
+    return MARKET_OPEN <= now.time() < MARKET_CLOSE
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+state = LiveState(
+    orderbook=OrderBookEngine(
+        security_id=SECURITY_ID,
+        history_size=env_int("HEATMAP_SNAPSHOTS", 160),
+        heatmap_levels=env_int("HEATMAP_LEVELS", 80),
+        dom_levels=env_int("DOM_LEVELS", 12),
+    ),
+    trade=TradeEngine(),
+)
+
+# Event Engine V1 uses the same frozen research thresholds by default, but all
+# values are configurable from .env for controlled experiments.
+event_engine = NIFTYFlowEventEngineV1(
+    EventEngineConfig(
+        tick_size=env_float("EVENT_ENGINE_TICK_SIZE", 0.05),
+        direct_window_ms=env_float("EVENT_ENGINE_DIRECT_WINDOW_MS", 2000.0),
+        max_book_age_ms=env_float("EVENT_ENGINE_MAX_BOOK_AGE_MS", 500.0),
+        min_flow_anchor_ratio=env_float("EVENT_ENGINE_MIN_FLOW_ANCHOR_RATIO", 0.50),
+        strong_flow_anchor_ratio=env_float("EVENT_ENGINE_STRONG_FLOW_ANCHOR_RATIO", 1.00),
+        absorption_max_2s_progress_ticks=env_float("EVENT_ENGINE_ABSORPTION_MAX_2S_TICKS", 3.0),
+        continuation_min_2s_progress_ticks=env_float("EVENT_ENGINE_CONTINUATION_MIN_2S_TICKS", 4.0),
+        exhaustion_min_1s_extension_ticks=env_float("EVENT_ENGINE_EXHAUSTION_MIN_1S_TICKS", 4.0),
+        exhaustion_min_2s_extension_ticks=env_float("EVENT_ENGINE_EXHAUSTION_MIN_2S_TICKS", 4.0),
+        exhaustion_max_2s_increment_ticks=env_float("EVENT_ENGINE_EXHAUSTION_MAX_2S_INCREMENT_TICKS", 2.0),
+        min_reduction_anchor_ratio=env_float("EVENT_ENGINE_MIN_REDUCTION_ANCHOR_RATIO", 0.25),
+        min_replenishment_anchor_ratio=env_float("EVENT_ENGINE_MIN_REPLENISHMENT_ANCHOR_RATIO", 0.25),
+        min_persistent_books=env_int("EVENT_ENGINE_MIN_PERSISTENT_BOOKS", 2),
+        min_evidence_score=env_int("EVENT_ENGINE_MIN_EVIDENCE_SCORE", 6),
+        mixed_score_margin=env_int("EVENT_ENGINE_MIXED_SCORE_MARGIN", 1),
+        max_pending_events=env_int("EVENT_ENGINE_MAX_PENDING_EVENTS", 2000),
+        duplicate_flow_suppression_ms=env_float("EVENT_ENGINE_DUPLICATE_SUPPRESSION_MS", 0.0),
+    )
+)
+
+event_engine_lock = threading.RLock()
+
+liquidity_zone_engine = LiquidityZoneEngineV1(
+    LiquidityZoneEngineConfig(
+        tick_size=env_float("LIQUIDITY_ZONE_TICK_SIZE", 0.05),
+        min_size_percentile=env_float("LIQUIDITY_ZONE_MIN_SIZE_PERCENTILE", 85.0),
+        strong_score=env_float("LIQUIDITY_ZONE_STRONG_SCORE", 70.0),
+        developing_score=env_float("LIQUIDITY_ZONE_DEVELOPING_SCORE", 45.0),
+        max_zones=env_int("LIQUIDITY_ZONE_MAX_ZONES", 12),
+        interaction_ticks=env_float("LIQUIDITY_ZONE_INTERACTION_TICKS", 1.5),
+        cross_confirm_ticks=env_float("LIQUIDITY_ZONE_CROSS_CONFIRM_TICKS", 1.0),
+        removal_missing_books=env_int("LIQUIDITY_ZONE_REMOVAL_MISSING_BOOKS", 2),
+        max_zone_age_ms=env_float("LIQUIDITY_ZONE_MAX_ZONE_AGE_MS", 120000.0),
+        persistence_full_ms=env_float("LIQUIDITY_ZONE_PERSISTENCE_FULL_MS", 30000.0),
+        persistence_full_books=env_int("LIQUIDITY_ZONE_PERSISTENCE_FULL_BOOKS", 20),
+        replenishment_full_cycles=env_int("LIQUIDITY_ZONE_REPLENISHMENT_FULL_CYCLES", 4),
+        interaction_full_count=env_int("LIQUIDITY_ZONE_INTERACTION_FULL_COUNT", 8),
+        survival_full_reduction_events=env_int("LIQUIDITY_ZONE_SURVIVAL_FULL_REDUCTION_EVENTS", 5),
+        proximity_full_ticks=env_float("LIQUIDITY_ZONE_PROXIMITY_FULL_TICKS", 20.0),
+        max_tracked_zones=env_int("LIQUIDITY_ZONE_MAX_TRACKED_ZONES", 1000),
+    )
+)
+liquidity_zone_lock = threading.RLock()
+event_history: deque[dict[str, Any]] = deque(
+    maxlen=env_int("EVENT_HISTORY_SIZE", 100)
+)
+event_history_lock = threading.RLock()
+
+# Phase 4: live 5-minute AMT context. State is checkpointed at closed 5m bars
+# so a service restart can retain the previous-session reference without touching
+# raw Parquet data. Historical replay uses an isolated, non-persistent instance.
+amt_context_engine = AMTContextEngineV1(
+    AMTContextConfig(
+        tick_size=env_float("AMT_TICK_SIZE", 0.05),
+        bar_interval_minutes=env_int("AMT_BAR_INTERVAL_MINUTES", 5),
+        profile_bin_size_points=env_float("AMT_PROFILE_BIN_SIZE_POINTS", 0.25),
+        value_area_fraction=env_float("AMT_VALUE_AREA_FRACTION", 0.70),
+        initial_balance_minutes=env_int("AMT_INITIAL_BALANCE_MINUTES", 60),
+        opening_drive_minutes=env_int("AMT_OPENING_DRIVE_MINUTES", 30),
+        acceptance_bars=env_int("AMT_ACCEPTANCE_BARS", 2),
+        session_open=os.getenv("AMT_SESSION_OPEN", "09:15"),
+        session_close=os.getenv("AMT_SESSION_CLOSE", "15:30"),
+        profile_refresh_ms=env_int("AMT_PROFILE_REFRESH_MS", 1000),
+    ),
+    state_path=Path(os.getenv("AMT_STATE_PATH", str(BASE_DIR / "state" / "amt_context_v1.json"))),
+)
+
+
+def _seed_live_amt_previous_session() -> None:
+    """Best-effort prior-session AMT warm start from the local Parquet archive."""
+    today = datetime.now(IST).date()
+    live_health = amt_context_engine.health()
+    # Always seed the nearest archived previous session, even if the checkpoint
+    # still holds a stale date. Recovery will replace that checkpoint's current
+    # session before subscriptions; a stale checkpoint must not become prior.
+
+    data_root = Path(os.getenv(
+        "NIFTY_DATA_ROOT",
+        str(BASE_DIR.parent / "data" / "nifty"),
+    )).expanduser()
+    futures_root = Path(os.getenv(
+        "AMT_HISTORICAL_FUTURES_ROOT",
+        str(data_root / "futures_full"),
+    )).expanduser()
+    current_dir = futures_root / today.strftime("%Y") / today.strftime("%m") / today.strftime("%d")
+    config = ReplayConfig(
+        date=today.isoformat(),
+        depth_dir=data_root / "depth_200" / today.strftime("%Y") / today.strftime("%m") / today.strftime("%d"),
+        futures_dir=current_dir,
+    )
+    try:
+        result = _seed_previous_session_amt(config, amt_engine=amt_context_engine)
+        if result.get("status") == "SEEDED":
+            logger.info(
+                "AMT prior-session reference seeded: date=%s packets=%s coverage=%s",
+                result.get("session_date"), result.get("packets"), result.get("coverage_status"),
+            )
+        else:
+            logger.warning("AMT prior-session reference unavailable/partial: %s", result)
+    except Exception:
+        logger.exception("AMT prior-session warm start failed; current-session metrics remain available")
+
+
+_seed_live_amt_previous_session()
+
+# Replay the CURRENT day's recorded futures before live subscriptions begin.
+# Never attach the historical backfill to TradeEngine/Event/Liquidity engines.
+def _restore_live_amt_current_session() -> None:
+    now = datetime.now(IST)
+    root = Path(os.getenv("AMT_HISTORICAL_FUTURES_ROOT", str(Path(os.getenv(
+        "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "futures_full"))).expanduser()
+    day = now.date()
+    directory = root / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+    try:
+        result = restore_current_session(amt_context_engine, directory, day.isoformat(),
+                                         cutoff_ms=int(now.timestamp() * 1000))
+        logger.info("AMT current-session recovery: %s", result)
+    except Exception:
+        logger.exception("AMT current-session recovery failed; live context will be partial")
+
+_restore_live_amt_current_session()
+
+# Phase 10.2: sampled AMT trails share one read-only in-memory session cache.
+# Recovery provides true closed-5m checkpoints only (not invented 1m history).
+analyst_amt_trail = AnalystLevelTrail(
+    interval_ms=env_int("ANALYST_AMT_TRAIL_SAMPLE_MS", 15_000),
+    storage_dir=Path(os.getenv("ANALYST_AMT_TRAIL_ROOT", str(Path(os.getenv(
+        "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "analyst_amt_trails"))))
+try:
+    trail_restored = analyst_amt_trail.load_day(datetime.now(IST).date().isoformat())
+    logger.info("Analyst AMT observed trail journal restored: %s samples", trail_restored)
+    recovered_bars = amt_context_engine.chart_bars(limit=100)["bars"]
+    recovered_day = amt_context_engine.chart_bars(limit=1)["session_date"]
+    if recovered_day:
+        analyst_amt_trail.seed_completed_bars(recovered_bars, recovered_day)
+except Exception:
+    logger.exception("Analyst AMT trail closed-bar warm-start unavailable")
+
+# Phase 3: standardized feature/state contract over the existing engines.
+feature_engine = UnifiedFeatureEngineV1(
+    FeatureEngineConfig(
+        tick_size=env_float("FEATURE_ENGINE_TICK_SIZE", 0.05),
+        top_depth_levels=env_int("FEATURE_ENGINE_TOP_DEPTH_LEVELS", 10),
+        flow_window_ms=env_int("FEATURE_ENGINE_FLOW_WINDOW_MS", 10_000),
+        max_price_reference_lag_ms=env_int("FEATURE_ENGINE_PRICE_REFERENCE_LAG_MS", 2_000),
+        max_book_age_ms=env_int("FEATURE_ENGINE_MAX_BOOK_AGE_MS", 1_500),
+        max_flow_age_ms=env_int("FEATURE_ENGINE_MAX_FLOW_AGE_MS", 2_500),
+        max_spot_age_ms=env_int("FEATURE_ENGINE_MAX_SPOT_AGE_MS", 5_000),
+        max_liquidity_age_ms=env_int("FEATURE_ENGINE_MAX_LIQUIDITY_AGE_MS", 2_000),
+        max_event_age_ms=env_int("FEATURE_ENGINE_MAX_EVENT_AGE_MS", 10_000),
+        max_amt_context_age_ms=env_int("FEATURE_ENGINE_MAX_AMT_CONTEXT_AGE_MS", 15_000),
+        min_directional_observations=env_int("FEATURE_ENGINE_MIN_DIRECTIONAL_OBSERVATIONS", 5),
+        spread_warning_ticks=env_float("FEATURE_ENGINE_SPREAD_WARNING_TICKS", 10.0),
+        spread_critical_ticks=env_float("FEATURE_ENGINE_SPREAD_CRITICAL_TICKS", 20.0),
+    )
+)
+execution_context_engine = ExecutionContextEngineV1()
+major_liquidity_engine = MajorLiquidityZoneEngineV1(MajorLiquidityConfig(
+    tick_size=env_float("MAJOR_ZONE_TICK_SIZE", 0.05),
+    merge_gap_ticks=env_int("MAJOR_ZONE_MERGE_GAP_TICKS", 10),
+    max_span_ticks=env_int("MAJOR_ZONE_MAX_SPAN_TICKS", 30),
+    min_major_members=env_int("MAJOR_ZONE_MIN_MEMBERS", 2),
+    min_major_score=env_float("MAJOR_ZONE_MIN_SCORE", 70.0),
+))
+
+setup_engine = SetupEngineV1(SetupConfig(
+    tick_size=env_float("SETUP_TICK_SIZE", 0.05),
+    region_proximity_ticks=env_float("SETUP_REGION_PROXIMITY_TICKS", 80),
+    minimum_flow_imbalance=env_float("SETUP_MIN_FLOW_IMBALANCE", 0.20),
+))
+
+
+signal_engine = SignalEngineV1(SignalConfig(
+    tick_size=env_float("SIGNAL_TICK_SIZE", 0.05),
+    max_reference_drift_ticks=env_float("SIGNAL_MAX_REFERENCE_DRIFT_TICKS", 80),
+    cooldown_ms=env_int("SIGNAL_PAPER_COOLDOWN_MS", 180000),
+    max_paper_signals_per_day=env_int("SIGNAL_MAX_PAPER_OBSERVATIONS_PER_DAY", 6),
+))
+
+
+paper_signal_journal = PaperSignalJournal(
+    Path(os.getenv("PAPER_SIGNAL_JOURNAL_ROOT", str(Path(os.getenv(
+        "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals")))
+)
+try:
+    session_day = datetime.now(IST).date().isoformat()
+    restored = signal_engine.restore_paper_observations(
+        session_day, paper_signal_journal.load_day(session_day))
+    logger.info("Phase 8 live paper journal restored: %d observations", restored)
+except Exception:
+    logger.exception("Phase 8 paper journal recovery failed; NO_TRADE is the safe default until evaluated")
+
+
+def refresh_major_liquidity(ts: int, reference_price: float | None = None) -> dict[str, Any]:
+    # Caller holds liquidity_zone_lock so grouping observes one coherent engine state.
+    source_ts = liquidity_zone_engine.last_book_ts_ms
+    source_fresh = source_ts is not None and 0 <= int(ts) - int(source_ts) <= 2500
+    result = major_liquidity_engine.update(
+        liquidity_zone_engine.active_zone_rows(), timestamp_ms=int(ts),
+        reference_price=reference_price if reference_price is not None else liquidity_zone_engine.reference_price,
+        source_complete=source_fresh,
+    )
+    feature_engine.update_context(major_liquidity=result)
+    return result
+
+feature_publish_lock = threading.Lock()
+last_feature_publish_monotonic = 0.0
+
+# Combined Dhan Live Market Feed (Futures Full + Spot Ticker) observability.
+with state.lock:
+    state.health.update({
+        "spot_connected": False,
+        "spot_updates": 0,
+        "last_spot_ms": 0,
+        "spot_state": "closed",
+        "market_feed_connected": False,
+        "market_feed_state": "closed",
+    })
+
+clients: set[WebSocket] = set()
+clients_lock = asyncio.Lock()
+main_loop: asyncio.AbstractEventLoop | None = None
+adapter: DhanAdapter | None = None
+
+
+async def broadcast(payload: dict[str, Any]) -> None:
+    message = json.dumps(payload, separators=(",", ":"), default=str)
+    dead: list[WebSocket] = []
+    async with clients_lock:
+        for ws in list(clients):
+            try:
+                await ws.send_text(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            clients.discard(ws)
+
+
+def schedule_broadcast(payload: dict[str, Any]) -> None:
+    if main_loop is None or main_loop.is_closed():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            broadcast(payload),
+            main_loop,
+        )
+    except RuntimeError:
+        pass
+
+
+def combined_health_snapshot() -> dict[str, Any]:
+    base = state.health_snapshot()
+    with event_engine_lock:
+        engine_health = event_engine.health()
+    base["event_engine"] = engine_health
+    with event_history_lock:
+        base["event_history_size"] = len(event_history)
+    with liquidity_zone_lock:
+        base["liquidity_zones"] = liquidity_zone_engine.health()
+    base["feature_engine"] = feature_engine.health()
+    base["amt_context"] = amt_context_engine.health()
+    base["execution_context"] = execution_context_engine.health()
+    base["major_liquidity"] = major_liquidity_engine.health()
+    base["setup_engine"] = setup_engine.health()
+    base["signal_engine"] = signal_engine.health()
+    return base
+
+
+def publish_market_state(*, force: bool = False) -> None:
+    """Rate-limit websocket publication only; never throttle feature ingestion."""
+    global last_feature_publish_monotonic
+    now_mono = time.monotonic()
+    with feature_publish_lock:
+        if not force and now_mono - last_feature_publish_monotonic < 0.25:
+            return
+        last_feature_publish_monotonic = now_mono
+    schedule_broadcast(feature_engine.snapshot())
+
+
+def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
+    for result in outputs:
+        if isinstance(result, dict):
+            feature_engine.on_event(result)
+        ui_payload = result.get("ui_payload")
+        if not isinstance(ui_payload, dict):
+            continue
+
+        with event_history_lock:
+            event_history.append(result)
+
+        # Only the compact UI payload is broadcast in the hot path. The full
+        # event is available from GET /api/events for diagnostics/research.
+        schedule_broadcast(ui_payload)
+        publish_market_state(force=True)
+
+
+def on_feed_status(
+    feed_name: str,
+    status: str,
+    error: str | None = None,
+) -> None:
+    """Publish feed state without hiding a recent rate-limit/error condition."""
+    with state.lock:
+        if feed_name == "depth":
+            state.health["depth_connected"] = status == "connected"
+            state.health["depth_state"] = status
+        elif feed_name == "market":
+            connected = status == "connected"
+            state.health["market_feed_connected"] = connected
+            state.health["market_feed_state"] = status
+            # The combined socket carries both logical streams. Keep the
+            # individual status fields aligned with the socket lifecycle.
+            state.health["futures_connected"] = connected
+            state.health["futures_state"] = status
+            state.health["spot_connected"] = connected
+            state.health["spot_state"] = status
+        else:
+            key = f"{feed_name}_connected"
+            state_key = f"{feed_name}_state"
+            state.health[key] = status == "connected"
+            state.health[state_key] = status
+
+        if error:
+            state.health["last_error"] = error
+        elif status == "connected":
+            state.health["last_error"] = None
+
+    schedule_broadcast(combined_health_snapshot())
+
+
+def on_depth(
+    side: str,
+    rows: list[dict[str, Any]],
+    received_ms: int,
+) -> None:
+    with state.lock:
+        state.health["depth_connected"] = True
+        state.health["depth_updates"] += 1
+        state.health["last_depth_ms"] = received_ms
+        state.health["last_error"] = None
+
+    payload = state.orderbook.apply_side(
+        side,
+        rows,
+        received_ms,
+    )
+
+    if payload:
+        # Only a complete paired book is sent to the market engines.
+        book = state.orderbook.normalized_book()
+        if book is not None and int(book["timestamp_ms"]) == int(payload["ts"]):
+            with liquidity_zone_lock:
+                zones_payload = liquidity_zone_engine.on_book(book)
+                refresh_major_liquidity(int(book["timestamp_ms"]))
+            feature_engine.on_book(book)
+            feature_engine.on_liquidity(zones_payload)
+            schedule_broadcast(zones_payload)
+
+            with event_engine_lock:
+                emitted = event_engine.on_book(book)
+            handle_engine_outputs(emitted)
+            publish_market_state()
+        schedule_broadcast(payload)
+
+    schedule_broadcast(combined_health_snapshot())
+
+
+def on_futures(response: dict[str, Any]) -> None:
+    with state.lock:
+        state.health["futures_connected"] = True
+        state.health["futures_updates"] += 1
+        state.health["last_futures_ms"] = int(time.time() * 1000)
+        state.health["last_error"] = None
+
+    payload = state.trade.apply(response)
+    feature_engine.on_trade(payload)
+    amt_context = amt_context_engine.on_trade(payload)
+    feature_engine.update_context(amt_5m=amt_context)
+    analyst_amt_trail.observe(amt_context, int(payload["ts"]))
+
+    # Keep Liquidity Zone proximity/cross state aligned with the live futures LTP.
+    ltp = payload.get("ltp")
+    if ltp is not None:
+        with liquidity_zone_lock:
+            zone_price_payload = liquidity_zone_engine.on_price({
+                "timestamp_ms": payload["ts"],
+                "ltp": ltp,
+            })
+            refresh_major_liquidity(int(payload["ts"]), float(ltp))
+        feature_engine.on_liquidity(zone_price_payload)
+
+    # Every futures packet updates the pending Event Engine price path. This
+    # is separate from whether the packet qualifies as a directional flow event.
+    ltp = payload.get("ltp")
+    if ltp is not None:
+        with event_engine_lock:
+            emitted = event_engine.on_price({
+                "timestamp_ms": payload["ts"],
+                "ltp": ltp,
+            })
+        handle_engine_outputs(emitted)
+
+    # Start a new flow candidate only when the conservative live TradeEngine
+    # has an eligible quote-aware flow event and a causal DOM book exists.
+    flow_event = state.trade.last_flow_event
+    if flow_event is not None:
+        with liquidity_zone_lock:
+            zones_payload = liquidity_zone_engine.on_flow(flow_event)
+            refresh_major_liquidity(int(flow_event["timestamp_ms"]), safe_float(ltp))
+        feature_engine.on_liquidity(zones_payload)
+        schedule_broadcast(zones_payload)
+
+        flow_ts = int(flow_event["timestamp_ms"])
+        causal_book = state.orderbook.causal_book(flow_ts)
+        if causal_book is not None:
+            with event_engine_lock:
+                emitted = event_engine.on_flow(
+                    flow_event,
+                    causal_book,
+                )
+            handle_engine_outputs(emitted)
+
+    execution_context = execution_context_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
+    feature_engine.update_context(execution_1m=execution_context)
+    setup_context = setup_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
+    feature_engine.update_context(setup_v1=setup_context)
+    signal_context = signal_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
+    if signal_context.get("status") == "PAPER_SIGNAL":
+        try:
+            paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])
+        except Exception:
+            logger.exception("Phase 8 paper observation journal write failed")
+    feature_engine.update_context(signal_v1=signal_context)
+    publish_market_state()
+    schedule_broadcast(payload)
+    schedule_broadcast(combined_health_snapshot())
+
+
+def on_spot(response: dict[str, Any]) -> None:
+    """Receive NIFTY index Ticker packets from the combined market feed."""
+    ltp = safe_float(
+        response.get(
+            "LTP",
+            response.get("ltp", response.get("last_price")),
+        )
+    )
+    ts = int(time.time() * 1000)
+    with state.lock:
+        state.health["spot_connected"] = True
+        state.health["spot_state"] = "connected"
+        state.health["spot_updates"] += 1
+        state.health["last_spot_ms"] = ts
+        state.health["market_feed_connected"] = True
+        state.health["market_feed_state"] = "connected"
+        if ltp is not None:
+            state.health["spot_ltp"] = ltp
+        state.health["last_error"] = None
+
+    feature_engine.on_spot({"timestamp_ms": ts, "ltp": ltp})
+    publish_market_state()
+    schedule_broadcast({
+        "type": "spot",
+        "ts": ts,
+        "ltp": ltp,
+    })
+    schedule_broadcast(combined_health_snapshot())
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global main_loop, adapter
+
+    main_loop = asyncio.get_running_loop()
+    is_open = market_is_open()
+
+    with state.lock:
+        state.health["market_open"] = is_open
+        state.health["session"] = "open" if is_open else "closed"
+        state.health["market_open_time"] = MARKET_OPEN.strftime("%H:%M")
+        state.health["market_close_time"] = MARKET_CLOSE.strftime("%H:%M")
+
+    try:
+        adapter = DhanAdapter(
+            on_depth=on_depth,
+            on_futures=on_futures,
+            on_spot=on_spot,
+            on_status=on_feed_status,
+        )
+        adapter.start()
+        logger.info("NIFTYFlow live adapter started")
+        logger.info(
+            "NIFTYFlow Event Engine V1 enabled: direct_window=%.0fms max_book_age=%.0fms",
+            event_engine.config.direct_window_ms,
+            event_engine.config.max_book_age_ms,
+        )
+        logger.info(
+            "NIFTYFlow Liquidity Zone Engine V1.1 lifecycle hardening enabled: min_size_pct=%.1f developing=%.1f strong=%.1f",
+            liquidity_zone_engine.config.min_size_percentile,
+            liquidity_zone_engine.config.developing_score,
+            liquidity_zone_engine.config.strong_score,
+        )
+        logger.info(
+            "NIFTYFlow Unified Feature Engine V1 enabled: tick_size=%.2f top_depth_levels=%d flow_window_ms=%d",
+            feature_engine.config.tick_size,
+            feature_engine.config.top_depth_levels,
+            feature_engine.config.flow_window_ms,
+        )
+        logger.info(
+            "NIFTYFlow AMT 5M Context Engine enabled: bar=%dm profile_bin=%.2f value_area=%.0f%% IB=%dm",
+            amt_context_engine.config.bar_interval_minutes,
+            amt_context_engine.config.profile_bin_size_points,
+            amt_context_engine.config.value_area_fraction * 100,
+            amt_context_engine.config.initial_balance_minutes,
+        )
+    except Exception as exc:
+        logger.exception("Live adapter did not start: %s", exc)
+        with state.lock:
+            state.health["last_error"] = str(exc)
+
+    yield
+
+    if adapter:
+        adapter.stop()
+
+    # Cleanly finalize any still-pending events for shutdown diagnostics. These
+    # events are not broadcast because the market session is ending.
+    with event_engine_lock:
+        event_engine.finalize_all()
+
+    logger.info("NIFTYFlow stopped")
+
+
+app = FastAPI(
+    title="NIFTYFlow Terminal",
+    version="0.15.2-phase10-2-analyst-ui",
+    lifespan=lifespan,
+)
+
+replay_manager = register_replay_routes(app, BASE_DIR)
+
+
+@app.get("/")
+async def root() -> FileResponse:
+    return FileResponse(BASE_DIR / "frontend" / "index.html")
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    with state.lock:
+        state.health["market_open"] = market_is_open()
+        state.health["session"] = (
+            "open" if state.health["market_open"] else "closed"
+        )
+    return combined_health_snapshot()
+
+
+@app.get("/api/events")
+async def api_events(limit: int = 50) -> dict[str, Any]:
+    limit = max(1, min(int(limit), 200))
+    with event_history_lock:
+        rows = list(event_history)[-limit:]
+
+    compact = [
+        row.get("ui_payload", row)
+        for row in rows
+        if isinstance(row, dict)
+    ]
+    return {
+        "type": "event_history",
+        "engine": "NIFTYFlow-Event-Engine-V1",
+        "count": len(compact),
+        "events": compact,
+    }
+
+
+@app.get("/api/liquidity-zones")
+async def api_liquidity_zones(limit: int = 50) -> dict[str, Any]:
+    limit = max(1, min(int(limit), 100))
+    with liquidity_zone_lock:
+        return liquidity_zone_engine.zones_snapshot(limit=limit)
+
+
+@app.get("/api/event-engine")
+async def api_event_engine() -> dict[str, Any]:
+    with event_engine_lock:
+        return {
+            "type": "event_engine",
+            **event_engine.health(),
+        }
+
+
+@app.get("/api/market-state")
+async def api_market_state() -> dict[str, Any]:
+    """Return the current Phase 3 standardized feature contract."""
+    return feature_engine.snapshot(record=False)
+
+
+@app.get("/api/market-state/history")
+async def api_market_state_history(limit: int = 100) -> dict[str, Any]:
+    return feature_engine.history(limit)
+
+
+@app.get("/api/feature-engine")
+async def api_feature_engine() -> dict[str, Any]:
+    return {"type": "feature_engine_health", **feature_engine.health()}
+
+
+@app.get("/api/amt-context")
+async def api_amt_context() -> dict[str, Any]:
+    """Return the current causal 5-minute auction/context state."""
+    return {"type": "amt_context", **amt_context_engine.context(int(time.time() * 1000))}
+
+
+@app.get('/analyst-ui.js')
+async def analyst_script() -> FileResponse:
+    return FileResponse(BASE_DIR / 'frontend' / 'analyst-ui.js', media_type='application/javascript')
+
+
+@app.get('/analyst-ui.css')
+async def analyst_style() -> FileResponse:
+    return FileResponse(BASE_DIR / 'frontend' / 'analyst-ui.css', media_type='text/css')
+
+
+@app.get('/api/analyst/candles')
+async def api_analyst_candles(limit: int = 480) -> dict[str, Any]:
+    """Read-only chart bootstrap; never constructs synthetic historical candles."""
+    one_minute = execution_context_engine.chart_bars(limit)
+    five_minute = amt_context_engine.chart_bars()
+    return {**one_minute, 'bars_5m': five_minute['bars'],
+            'current_bar_5m': five_minute['current_bar'],
+            'last_input_ts_5m': five_minute['last_input_ts_ms']}
+
+
+@app.get("/api/analyst/amt-levels")
+async def api_analyst_amt_levels(limit: int = 2400) -> dict[str, Any]:
+    """Timestamped, observed AMT levels for live chart refresh/zoom."""
+    return analyst_amt_trail.snapshot(limit)
+
+
+@app.get("/api/execution-context")
+async def api_execution_context() -> dict[str, Any]:
+    return execution_context_engine.context(int(time.time()*1000))
+
+
+@app.get("/api/major-liquidity-zones")
+async def api_major_liquidity_zones() -> dict[str, Any]:
+    return major_liquidity_engine.snapshot(int(time.time() * 1000))
+
+@app.get("/api/setup-context")
+async def api_setup_context() -> dict[str, Any]:
+    return setup_engine.context(int(time.time() * 1000))
+
+
+@app.get("/api/signal-context")
+async def api_signal_context() -> dict[str, Any]:
+    return signal_engine.context(int(time.time() * 1000))
+
+
+@app.get("/api/paper-signal-history")
+async def api_paper_signal_history(limit: int = 25) -> dict[str, Any]:
+    return {"type": "paper_signal_history", "paper_only": True,
+            "execution_enabled": False,
+            "observations": signal_engine.recent_paper_observations(limit)}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    await websocket.accept()
+    async with clients_lock:
+        clients.add(websocket)
+
+    await websocket.send_text(
+        json.dumps(
+            state.orderbook.snapshot(),
+            separators=(",", ":"),
+        )
+    )
+
+    await websocket.send_text(
+        json.dumps(
+            {
+                "type": "trade_snapshot",
+                "ts": 0,
+                "ltp": state.trade.prev_ltp,
+                "ltq": 0,
+                "volume": state.trade.prev_volume or 0,
+                "volume_delta": 0,
+                "classification": "initial",
+                "estimated_buy": state.trade.estimated_buy,
+                "estimated_sell": state.trade.estimated_sell,
+                "estimated_delta": (
+                    state.trade.estimated_buy
+                    - state.trade.estimated_sell
+                ),
+                "cvd": state.trade.cvd,
+                "unknown_volume": state.trade.unknown_volume,
+                "quantity_evidence_class": state.trade.last_quantity_evidence_class,
+                "quantity_confidence": state.trade.last_quantity_confidence,
+                "quote_integrity": state.trade.last_quote_integrity,
+            },
+            separators=(",", ":"),
+        )
+    )
+
+    with event_history_lock:
+        snapshot_events = [
+            row.get("ui_payload", row)
+            for row in list(event_history)[-50:]
+        ]
+
+    await websocket.send_text(
+        json.dumps(
+            {
+                "type": "spot_snapshot",
+                "ts": state.health.get("last_spot_ms", 0),
+                "ltp": state.health.get("spot_ltp"),
+            },
+            separators=(",", ":"),
+        )
+    )
+
+    with liquidity_zone_lock:
+        zone_snapshot = liquidity_zone_engine.zones_snapshot(limit=100)
+    await websocket.send_text(
+        json.dumps(
+            {
+                "type": "liquidity_zones_snapshot",
+                **zone_snapshot,
+            },
+            separators=(",", ":"),
+        )
+    )
+
+    await websocket.send_text(
+        json.dumps(
+            {
+                "type": "event_snapshot",
+                "engine": "NIFTYFlow-Event-Engine-V1",
+                "events": snapshot_events,
+            },
+            separators=(",", ":"),
+        )
+    )
+
+    await websocket.send_text(
+        json.dumps(major_liquidity_engine.snapshot(int(time.time() * 1000)), separators=(",", ":"), default=str)
+    )
+    await websocket.send_text(
+        json.dumps(feature_engine.snapshot(record=False), separators=(",", ":"), default=str)
+    )
+
+    await websocket.send_text(
+        json.dumps(
+            combined_health_snapshot(),
+            separators=(",", ":"),
+        )
+    )
+
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        async with clients_lock:
+            clients.discard(websocket)

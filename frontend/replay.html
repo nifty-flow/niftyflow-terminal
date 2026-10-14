@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NIFTYFlow Replay</title>
+<style>
+:root{--bg:#070b10;--panel:#0b1016;--panel2:#0d131b;--line:#1d2630;--soft:#141c24;--text:#dbe3ea;--muted:#74808c;--muted2:#5c6874;--green:#3ddc84;--red:#ff6b6b;--amber:#e3b341;--blue:#58a6ff;--purple:#bc8cff;--white:#f1f4f6}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;font-size:12px}body{min-width:1100px}.topbar{height:64px;border-bottom:1px solid var(--line);background:#090d12;display:flex;align-items:center;gap:14px;padding:0 12px;position:sticky;top:0;z-index:20}.brand{min-width:235px}.brand-main{font-weight:900;letter-spacing:.3px}.brand-sub{margin-top:2px;color:#66727e;font-size:9px}.top-links{display:flex;gap:5px;margin-left:auto}.link{border:1px solid var(--line);background:#0c1219;color:#8d98a4;border-radius:5px;padding:5px 8px;text-decoration:none;font-size:9px;font-weight:800;letter-spacing:.3px}.link.active{color:#dce4ea;border-color:#46515d;background:#151e27}.replay-title{font-size:9px;text-transform:uppercase;letter-spacing:.6px;color:#697581}.replay-time{font-size:18px;font-weight:900;font-variant-numeric:tabular-nums;margin-left:3px}.main{padding:10px}.controls{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:9px 10px;display:grid;grid-template-columns:135px 88px 88px 76px 1fr auto;gap:8px;align-items:end}.field span{display:block;color:var(--muted2);font-size:8px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px}.field input,.field select{width:100%;height:29px;border:1px solid var(--line);border-radius:5px;background:#0a0f15;color:#d4dce4;padding:0 7px;font-size:10px}.btn{height:29px;border:1px solid #2a3440;background:#101720;color:#cdd6df;border-radius:5px;padding:0 9px;font-weight:800;font-size:9px;cursor:pointer}.btn:hover{background:#16202a}.btn.primary{border-color:#46515d}.btn.danger{color:#ff9898}.status{display:flex;align-items:center;gap:7px;white-space:nowrap}.dot{width:7px;height:7px;border-radius:50%;background:#5d6771}.dot.ok{background:var(--green)}.dot.warn{background:var(--amber)}.dot.bad{background:var(--red)}.status small{color:#7c8793;font-size:9px}.timeline{margin-top:8px;border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:9px 10px}.timeline-row{display:grid;grid-template-columns:auto auto auto 1fr auto auto auto;gap:6px;align-items:center}.tl-btn{height:26px;min-width:33px;border:1px solid var(--line);border-radius:5px;background:#0b1118;color:#aeb9c3;font-weight:800;cursor:pointer}.speed{height:26px;border:1px solid var(--line);border-radius:5px;background:#0b1118;color:#b9c4cf;font-size:9px}.timeline input[type=range]{width:100%;accent-color:#8d98a3}.range-label{color:#7b8792;font-size:8px;font-variant-numeric:tabular-nums}.main-grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:8px;margin-top:8px}.card{border:1px solid var(--line);background:var(--panel);border-radius:7px;overflow:hidden}.card-head{height:35px;border-bottom:1px solid var(--soft);display:flex;align-items:center;justify-content:space-between;padding:0 9px}.card-title{font-size:9px;text-transform:uppercase;letter-spacing:.55px;font-weight:900;color:#cdd6de}.card-meta{color:#687581;font-size:8px}.heatmap-wrap{height:650px;position:relative;background:#06090d}.heatmap-wrap canvas{position:absolute;inset:0;width:100%;height:100%}.heatmap-empty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;color:#5f6a76;font-size:10px;gap:4px}.heatmap-empty b{color:#aab4bd;font-size:11px}.legend{position:absolute;left:8px;top:8px;display:flex;gap:5px;flex-wrap:wrap}.pill{padding:3px 5px;border:1px solid #1d2730;background:rgba(9,13,18,.8);border-radius:4px;color:#7f8b97;font-size:8px}.replay-tag{position:absolute;right:8px;top:8px;padding:4px 6px;border:1px solid #36414c;background:rgba(8,12,17,.9);border-radius:4px;color:#cbd4dc;font-weight:900;font-size:8px;letter-spacing:.4px}.dom{display:flex;flex-direction:column;min-height:685px}.dom-summary{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;padding:7px;border-bottom:1px solid var(--soft)}.dom-stat{border:1px solid var(--soft);background:#0a0f15;border-radius:5px;padding:5px}.dom-stat span{display:block;color:#66727e;font-size:7px;text-transform:uppercase}.dom-stat b{display:block;margin-top:2px;font-size:11px;font-variant-numeric:tabular-nums}.dom-scroll{flex:1;overflow:auto}.dom-scroll table{width:100%;border-collapse:collapse;table-layout:fixed}.dom-scroll th,.dom-scroll td{padding:4px 5px;border-bottom:1px solid #151c23;font-size:9px}.dom-scroll th{font-size:7px;color:#68737f;text-transform:uppercase;position:sticky;top:0;background:#101720}.dom-scroll td:nth-child(1){width:42px;text-align:center}.dom-scroll td:nth-child(2),.dom-scroll td:nth-child(3),.dom-scroll td:nth-child(4){text-align:right;font-variant-numeric:tabular-nums}.ask{color:var(--red)}.bid{color:var(--green)}.touch{background:rgba(255,255,255,.035)}.lower-grid{display:grid;grid-template-columns:1.1fr 1fr;gap:8px;margin-top:8px}.zones-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:7px;max-height:245px;overflow:auto}.zone-card{border:1px solid var(--soft);background:#0a0f15;border-radius:5px;padding:7px}.zone-head{display:flex;align-items:center;justify-content:space-between}.zone-side{font-size:8px;font-weight:900;letter-spacing:.5px}.zone-price{font-size:13px;font-weight:900;font-variant-numeric:tabular-nums}.zone-score{font-size:10px;font-weight:800}.zone-state{color:#7b8792;font-size:7px;text-transform:uppercase;letter-spacing:.4px}.zone-facts{margin-top:5px;display:flex;gap:7px;color:#697580;font-size:7px;white-space:nowrap}.zone-facts b{color:#c6d0d8;font-variant-numeric:tabular-nums}.events{display:grid;grid-template-columns:minmax(0,1fr) 310px}.event-list{max-height:300px;overflow:auto}.event-row{display:grid;grid-template-columns:70px 148px 52px 1fr;gap:6px;align-items:center;padding:7px;border-bottom:1px solid var(--soft);cursor:pointer}.event-row:hover{background:#111821}.event-row.sel{background:#17202a;box-shadow:inset 2px 0 0 #89939c}.ev-time{font-size:8px;color:#6e7a85;font-variant-numeric:tabular-nums}.badge{display:inline-flex;width:max-content;padding:3px 5px;border-radius:4px;border:1px solid currentColor;font-size:7px;font-weight:900;letter-spacing:.25px}.detail{border-left:1px solid var(--soft);background:#0a0f15;padding:9px;min-height:300px}.detail-title{display:flex;justify-content:space-between;gap:7px}.detail-price{font-size:18px;font-weight:900;font-variant-numeric:tabular-nums}.detail-time{margin-top:2px;font-size:8px;color:#69747f}.kv{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:10px}.box{border:1px solid var(--soft);background:#0d131b;border-radius:5px;padding:6px}.box span{display:block;color:#606c78;font-size:7px;text-transform:uppercase}.box b{display:block;margin-top:2px;font-size:9px;font-variant-numeric:tabular-nums}.empty{padding:14px;color:#67737e;font-size:9px}.footer-note{padding:8px 10px;color:#586571;font-size:8px;border-top:1px solid var(--soft)}.warnbox{margin-top:8px;border:1px solid #3b3324;background:#17130b;color:#baaa88;border-radius:5px;padding:7px;font-size:8px;display:none}.warnbox b{color:#e1ca90}
+.zone-audit{display:flex;gap:9px;flex-wrap:wrap;padding:6px 7px;border-top:1px solid var(--soft);background:#090e14;color:#67737f;font-size:7px}.zone-audit span{white-space:nowrap}.zone-audit b{color:#8e9aa5;font-weight:700;margin-right:3px}.zone-audit em{color:#cbd4dc;font-style:normal;font-variant-numeric:tabular-nums}
+</style>
+<link rel="stylesheet" href="/analyst-ui.css?v=10.4.3" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><div class="brand-main">NIFTYFlow Terminal <span style="color:#6d7885">Replay · Phase 10.4.3 Historical Liquidity</span></div><div class="brand-sub">same shared analyst chart · 1M/5M · DOM · zones · causal events</div></div>
+  <div><div class="replay-title" id="sessionTitle">REPLAY</div><div class="replay-time" id="clock">—</div></div>
+  <div class="top-links"><a class="link" href="/">LIVE</a><a class="link active" href="/replay">REPLAY</a></div>
+</header>
+<main class="main">
+  <section class="controls">
+    <div class="field"><span>Date</span><select id="dateSelect"></select></div>
+    <div class="field"><span>Start</span><input id="startTime" type="time" value="09:15"></div>
+    <div class="field"><span>End</span><input id="endTime" type="time" value="15:40"></div>
+    <div class="field"><span>Cached capture</span><select id="frameMs"><option value="250" selected>250 ms · reusable</option></select></div>
+    <div class="status"><span class="dot" id="prepDot"></span><small id="prepStatus">Choose a day and prepare the replay cache.</small></div>
+    <button class="btn primary" id="prepareBtn">PREPARE / LOAD</button>
+  </section>
+  <div id="prepProgressPanel" style="margin-top:7px;border:1px solid #263747;background:#101924;padding:8px 10px;border-radius:6px;font-size:10px;color:#9caeba;display:none" aria-live="polite">
+    <div style="display:flex;justify-content:space-between;gap:12px;align-items:center"><b id="prepStage">Starting…</b><span id="prepPct">0%</span></div>
+    <div style="margin-top:6px;height:7px;border-radius:6px;background:#222e3c;overflow:hidden"><div id="prepBar" style="height:100%;width:0%;background:#4ba8e2;transition:width .3s"></div></div>
+    <div id="prepDetails" style="margin-top:5px;color:#8093a4">Preparation runs on the server. You can refresh or close this page and reconnect later.</div>
+  </div>
+  <div class="warnbox" id="warning"></div>
+  <section class="timeline">
+    <div class="timeline-row">
+      <button class="tl-btn" id="homeBtn">|◀</button><button class="tl-btn" id="prevEvent">◀E</button><button class="tl-btn" id="stepBack">◀</button>
+      <input id="timeline" type="range" min="1" max="1" value="1" step="1" disabled>
+      <button class="tl-btn" id="stepForward">▶</button><button class="tl-btn" id="nextEvent">E▶</button><button class="tl-btn" id="endBtn">▶|</button>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px">
+      <span class="range-label" id="rangeStart">—</span>
+      <div style="display:flex;gap:6px;align-items:center"><select class="speed" id="speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>5</option><option>10</option><option>20</option></select><span class="range-label">×</span><button class="btn" id="playBtn">▶ PLAY</button></div>
+      <span class="range-label" id="rangeEnd">—</span>
+    </div>
+  </section>
+  <div id="replayAnalystMount"></div>
+  <details id="legacyReplayDetails" class="nf-legacy-diagnostics">
+    <summary>Legacy replay heatmap + DOM (expand when needed)</summary>
+  <section class="main-grid">
+    <section class="card">
+      <div class="card-head"><div class="card-title">Historical Liquidity Heatmap</div><div class="card-meta" id="frameMeta">—</div></div>
+      <div class="heatmap-wrap" id="hmWrap"><canvas id="hm"></canvas><div class="legend"><span class="pill">BID = resting</span><span class="pill">ASK = resting</span><span class="pill">━━ strong zone</span><span class="pill">● event</span></div><div class="replay-tag">REPLAY</div><div class="heatmap-empty" id="hmEmpty"><b>No complete depth timeline</b><span>Prepare the session cache after fixing/validating the depth recorder.</span></div></div>
+    </section>
+    <aside class="card dom"><div class="card-head"><div class="card-title">DOM — Historical Current Depth</div><div class="card-meta" id="spread">spread —</div></div><div class="dom-summary"><div class="dom-stat"><span>Best Bid</span><b id="bestBid">—</b></div><div class="dom-stat"><span>Best Ask</span><b id="bestAsk">—</b></div><div class="dom-stat"><span>Imbalance</span><b id="imbalance">—</b></div></div><div class="dom-scroll"><table><thead><tr><th>Side</th><th>Price</th><th>Qty</th><th>Orders</th></tr></thead><tbody id="domBody"></tbody></table></div></aside>
+  </section>
+  </details>
+  <section class="card" style="margin-top:8px"><div class="card-head"><div class="card-title">Replay Market State</div><div class="card-meta" id="stateMeta">—</div></div><div style="display:grid;grid-template-columns:repeat(9,1fr);gap:7px;padding:8px" id="metrics"></div></section>
+  <section class="card" style="margin-top:8px"><div class="card-head"><div class="card-title">AMT Context — 5-Minute Auction</div><div class="card-meta" id="amtMeta">warming up</div></div><div style="display:grid;grid-template-columns:repeat(6,1fr);gap:7px;padding:8px" id="amtMetrics"></div><div class="footer-note" id="amtNote">AMT uses causal futures price and cumulative-volume increments. Developing volume-at-price is approximate, not transaction-level footprint data.</div></section>
+  <section class="card" style="margin-top:8px">
+    <div class="card-head"><div class="card-title">Phase 6 — Historical Major Displayed Liquidity Regions</div><div class="card-meta" id="majorReplayMeta">NO_SESSION_DATA</div></div>
+    <div id="majorReplayRows" class="zones-grid" style="grid-template-columns:repeat(4,minmax(0,1fr));max-height:240px"></div>
+    <div class="footer-note">Same causal source as live: full active liquidity lifecycle, not ranked DOM display. No execution or trade signal inference.</div>
+  </section>
+  <section class="lower-grid">
+    <section class="card"><div class="card-head"><div class="card-title">Liquidity Zones — Current Historical State</div><div class="card-meta" id="zoneMeta">0 active · 0 strong</div></div><div class="zones-grid" id="zones"></div><div class="zone-audit" id="zoneAudit"><span><b>Created</b> <em id="zaCreated">0</em></span><span><b>Removed</b> <em id="zaRemoved">0</em></span><span><b>Missing</b> <em id="zaMissing">0</em></span><span><b>Crossed</b> <em id="zaCrossed">0</em></span><span><b>Stale</b> <em id="zaStale">0</em></span><span><b>Cap pruned</b> <em id="zaCap">0</em></span><span><b>Reappeared</b> <em id="zaReappear">0</em></span></div><div class="footer-note">Zones are replayed from the same Liquidity Zone Engine V1. A strong zone is displayed liquidity evidence, not an assertion of hidden intent.</div></section>
+    <section class="card"><div class="card-head"><div class="card-title">Event Engine V1 — Causal Evidence</div><div class="card-meta" id="eventMeta">0 events</div></div><div class="events"><div class="event-list" id="events"></div><aside class="detail" id="detail"><div class="empty">Select an event. Replay uses the same Event Engine V1 classification contract as live mode.</div></aside></div></section>
+  </section>
+    <section class="card"><div class="card-head"><div class="card-title">Phase 7 — Historical Setup Evidence</div><div class="card-meta" id="setupReplayMeta">NO_SESSION_DATA</div></div>
+      <div id="setupReplayRows" class="zone-grid"><div class="empty">No qualifying setup observation.</div></div>
+      <div class="note" id="setupReplayNote">NO_SETUP is the default. Historical context only; no order recommendation.</div>
+    </section>
+    <section class="card"><div class="card-head"><div class="card-title">Phase 8 — Historical Paper Signal Observations</div><div class="card-meta" id="signalReplayMeta">NO_TRADE</div></div>
+      <div id="signalReplayRows" class="zone-grid"><div class="empty">NO_TRADE · no eligible paper observation.</div></div>
+      <div class="note" id="signalReplayNote">Reference prices are not assumed fills; no orders, quantity or P&amp;L.</div>
+    </section>
+</main>
+<script src="/analyst-ui.js?v=10.4.3"></script>
+<script>
+const analyst = new NIFTYAnalyst.AnalystChart('replayAnalystMount','replay',{onSeekEvent(ts){
+  if(typeof S!=='undefined' && S.loaded) { S.playing=false; $('playBtn').textContent='▶ PLAY';send({action:'seek_ts',ts}); }
+}, onWindowChanged(){
+  if(typeof S!=='undefined'&&S.loaded&&S.frame)queueHistoricalBackfill(Math.min(Number(S.frame.ts),analyst.viewEnd()),true);
+}});
+const S={ws:null,date:null,events:[],frames:[],frame:null,seq:1,playing:false,speed:1,selectedEvent:null,loaded:false};
+const $=id=>document.getElementById(id);
+function fmt(n,d=0){return n==null||Number.isNaN(Number(n))?'—':Number(n).toLocaleString('en-IN',{minimumFractionDigits:d,maximumFractionDigits:d})}
+function px(n){return n==null||Number.isNaN(Number(n))?'—':Number(n).toFixed(2)}
+function tstr(ts,ms=false){if(!ts)return '—';return new Date(Number(ts)).toLocaleTimeString('en-IN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit',...(ms?{fractionalSecondDigits:3}:{})})}
+function esc(s){return String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))}
+function setPrep(kind,text){$('prepDot').className='dot '+kind;$('prepStatus').textContent=text}
+function dateTs(date,clock){return new Date(`${date}T${clock}:00+05:30`).getTime()}
+function eventClass(c){return c==='ABSORPTION_CANDIDATE'?'absorb':c==='EXHAUSTION_CANDIDATE'?'exhaust':c==='CONTINUATION_CANDIDATE'?'cont':c==='MIXED_OR_CONFLICTING'?'mix':'neutral'}
+function eventShort(c){return c==='ABSORPTION_CANDIDATE'?'ABSORPTION':c==='EXHAUSTION_CANDIDATE'?'EXHAUSTION':c==='CONTINUATION_CANDIDATE'?'CONTINUATION':c==='MIXED_OR_CONFLICTING'?'MIXED':'NO CLEAR'}
+// Browser refresh must not restart heavy engine work. Job identity/state lives
+// on the server; this browser stores only the desired session and seek point.
+const REPLAY_UI_KEY='niftyflow.phase10_4.replay.selection';
+let pollGeneration=0, lastPositionSave=0, reconnectGeneration=0;
+// The 160-frame WebSocket window is only an incremental playback transport.
+// Historical liquidity comes from independent, timestamped SQLite samples.
+const HIST_CHUNK_MS=10*60*1000, HIST_STEP_MS=2500;
+let historyEpoch=0, historyBusy=false, historyPending=null;
+let historyCoverage=[];let historyLastQueryTs=-Infinity;
+function addHistoryCoverage(a,b){
+  const rows=[...historyCoverage,[a,b]].sort((x,y)=>x[0]-y[0]),merged=[];
+  for(const r of rows){
+    if(merged.length&&r[0]<=merged.at(-1)[1]+1)merged.at(-1)[1]=Math.max(merged.at(-1)[1],r[1]);
+    else merged.push([...r]);
+  }
+  historyCoverage=merged;
+}
+function missingHistory(a,b){
+  let segments=[[a,b]];
+  for(const [x,y] of historyCoverage){
+    segments=segments.flatMap(([l,r])=>r<x||l>y?[[l,r]]:
+      [[l,Math.min(r,x-1)],[Math.max(l,y+1),r]].filter(p=>p[1]>=p[0]));
+  }
+  return segments;
+}
+function queueHistoricalBackfill(ts,force=false){
+  if(!S.loaded||!Number.isFinite(ts)||ts<=0)return;
+  // In normal playback, avoid a network request for every 250ms frame.
+  if(!force&&ts-historyLastQueryTs<12000)return;
+  historyPending=ts;
+  if(!historyBusy)void loadHistoricalBackfill();
+}
+async function loadHistoricalBackfill(){
+  if(historyBusy)return;
+  historyBusy=true;
+  const epoch=historyEpoch;
+  try{
+    while(historyPending!==null && epoch===historyEpoch && S.loaded){
+      const ts=historyPending;historyPending=null;
+      const p=selection();
+      const first=dateTs(p.date,p.start),last=dateTs(p.date,p.end);
+      const end=Math.min(ts,last);
+      // Include the complete selected visible window, not just the last 160 frames.
+      const begin=Math.max(first,end-Math.min(90*60000,analyst.windowMs+60000));
+      const missing=missingHistory(begin,end);
+      if(!missing.length){historyLastQueryTs=end;continue;}
+      for(const [gapA,gapB] of missing){
+        for(let a=gapA;a<=gapB;a+=HIST_CHUNK_MS){
+          if(epoch!==historyEpoch||!S.loaded)break;
+          const z=Math.min(gapB,a+HIST_CHUNK_MS-1);
+          analyst.replayHistoryStatus('Historical liquidity: reading recorded samples…');
+          const query=new URLSearchParams({...p,from_ts:String(a),to_ts:String(z)});
+          const response=await fetch('/api/replay/analyst-history?'+query,{cache:'no-store'});
+          if(!response.ok)throw new Error('History response '+response.status);
+          const payload=await response.json();
+          if(epoch!==historyEpoch||!S.loaded)break;
+          if(payload.status!=='ready')throw new Error(payload.error||'History cache not ready');
+          analyst.ingestReplayHistory(payload.samples||[]);
+          addHistoryCoverage(a,z);
+        }
+      }
+      historyLastQueryTs=end;
+      analyst.replayHistoryStatus(`Historical liquidity: cached samples retained · ${historyCoverage.length} covered range(s) · source records only`);
+    }
+  }catch(error){
+    if(epoch===historyEpoch){
+      analyst.replayHistoryStatus('Historical liquidity backfill unavailable: '+error.message+' · recent WebSocket observations remain visible');
+    }
+  }finally{
+    historyBusy=false;
+    if(historyPending!==null&&epoch===historyEpoch&&S.loaded)void loadHistoricalBackfill();
+  }
+}
+
+function loadSaved(){try{return JSON.parse(localStorage.getItem(REPLAY_UI_KEY)||'{}')||{}}catch(_){return {}}}
+function persistSelection(overrides={}){
+  try{
+    const previous=loadSaved();
+    const next={...previous, date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,
+      frame:250,...overrides};
+    if(previous.date!==next.date||previous.start!==next.start||previous.end!==next.end){
+      delete next.lastTs;delete next.lastSeq;delete next.autoLoad;
+    }
+    localStorage.setItem(REPLAY_UI_KEY,JSON.stringify(next));
+  }catch(_){ /* preferences optional in private browsing */ }
+}
+function selection(){return {date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,warmup:5,frame_interval_ms:250}}
+function jobStage(d){
+  const panel=$('prepProgressPanel'), stage=$('prepStage'), percent=$('prepPct'), bar=$('prepBar'), details=$('prepDetails');
+  const status=String(d.status||'missing');
+  panel.style.display=['preparing','queued','interrupted','error'].includes(status)?'block':'none';
+  if(panel.style.display==='none')return;
+  const progress=Math.max(0,Math.min(100,Number(d.progress_pct||0)));
+  const word=String(d.stage||status).replaceAll('_',' ');
+  stage.textContent=(status==='queued'?'QUEUED · ':'')+word;
+  percent.textContent=`${progress}%`;
+  bar.style.width=progress+'%';
+  details.textContent=status==='queued'?'Queued behind another replay. Only one full-depth replay runs at a time.':
+    status==='interrupted'?'Server restarted; this job requires a new preparation. Any previously completed cache remains usable.':
+    status==='error'?(d.error||'Preparation failed'):
+    `${Number(d.records_processed||0).toLocaleString('en-IN')} packets processed · ${Number(d.frames_written||0).toLocaleString('en-IN')} visual frames · ${Number(d.elapsed_seconds||0).toFixed(0)}s processing. Safe to refresh; progress lives on VPS.`;
+}
+async function loadDates(){
+  try{
+    const r=await fetch('/api/replay/dates',{cache:'no-store'}), j=await r.json(),sel=$('dateSelect');
+    sel.innerHTML='';for(const d of(j.dates||[]).sort())sel.add(new Option(d,d));
+    const saved=loadSaved();
+    if(j.dates?.length){
+      sel.value=j.dates.includes(saved.date)?saved.date:j.dates[j.dates.length-1];
+      if(/^\d\d:\d\d$/.test(saved.start||''))$('startTime').value=saved.start;
+      if(/^\d\d:\d\d$/.test(saved.end||''))$('endTime').value=saved.end;
+      await resolveExisting(true);
+    }else{sel.add(new Option('No data dates',''));setPrep('bad','No recorded depth/futures day found under NIFTY_DATA_ROOT.')}
+  }catch(e){setPrep('bad','Cannot load replay dates: '+e.message)}
+}
+async function resolveExisting(autoLoad=false){
+  const p=selection();if(!p.date)return;
+  ++pollGeneration;
+  try{
+    const query=new URLSearchParams(p);
+    const r=await fetch('/api/replay/resolve?'+query,{cache:'no-store'}),j=await r.json();
+    jobStage(j);
+    if(j.status==='ready'){
+      setPrep('ok',`Prepared cache ready · ${j.reused_larger_window?'reusing longer session':'exact window'} · 250ms capture`);
+      $('prepareBtn').disabled=false;
+      if(autoLoad)connectReplay(p.date,p.start,p.end,250);
+    }else if(j.status==='preparing'||j.status==='queued'){
+      setPrep('warn',`${j.status.toUpperCase()} · ${j.stage||'starting'} · ${j.progress_pct||0}%`);
+      $('prepareBtn').disabled=true;
+      pollJob(j.job_id,p.date,p.start,p.end,250);
+    }else{
+      $('prepareBtn').disabled=false;
+      setPrep(j.status==='error'||j.status==='interrupted'?'warn':'ok',
+        j.status==='missing'?'No matching prepared cache. Choose PREPARE / LOAD to build once.':
+        `Prior job: ${j.status} · ${j.error||'Press Prepare to retry.'}`);
+    }
+  }catch(e){setPrep('bad','Cannot check prepared replay: '+e.message);$('prepareBtn').disabled=false}
+}
+async function prepare(){
+  const p=selection();if(!p.date)return;
+  persistSelection({autoLoad:true});
+  ++pollGeneration;
+  if(S.ws){S.ws.close();S.ws=null}
+  S.loaded=false;S.playing=false;$('playBtn').textContent='▶ PLAY';
+  $('prepareBtn').disabled=true;
+  setPrep('warn','Checking reusable cache / server preparation jobs…');
+  try{
+    const r=await fetch('/api/replay/prepare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});
+    const j=await r.json();jobStage(j);
+    if(j.status==='ready'){
+      setPrep('ok',j.reused_larger_window?'Reusing prepared longer session.':'Prepared cache ready.');
+      connectReplay(p.date,p.start,p.end,250);return;
+    }
+    if(j.status==='preparing'||j.status==='queued'){
+      pollJob(j.job_id,p.date,p.start,p.end,250);return;
+    }
+    throw new Error(j.error||'Unexpected preparation state');
+  }catch(e){setPrep('bad',e.message);$('prepareBtn').disabled=false}
+}
+async function pollJob(jobId,date,start,end,frame){
+  const generation=++pollGeneration;
+  while(generation===pollGeneration){
+    await new Promise(resolve=>setTimeout(resolve,3000));
+    if(generation!==pollGeneration)break;
+    let j;
+    try{
+      const r=await fetch('/api/replay/status/'+encodeURIComponent(jobId),{cache:'no-store'});j=await r.json();
+    }catch(e){setPrep('warn','Lost server contact; retrying status without restarting preparation…');continue}
+    jobStage(j);
+    if(j.status==='ready'){
+      ++pollGeneration;
+      setPrep('ok',`Prepared! ${Number(j.elapsed_seconds||0).toFixed(1)}s · ${j.frames_written||0} frames. Loading.`);
+      $('prepareBtn').disabled=false;connectReplay(date,start,end,frame);return;
+    }
+    if(j.status==='error'||j.status==='interrupted'||j.status==='unknown'){
+      setPrep('bad',j.error||'Preparation interrupted; press Prepare to retry.');
+      $('prepareBtn').disabled=false;return;
+    }
+    setPrep('warn',`${(j.status||'preparing').toUpperCase()} · ${String(j.stage||'').replaceAll('_',' ')} · ${j.progress_pct||0}% · ${j.records_processed||0} packets`);
+  }
+}
+function connectReplay(date,start,end,frame){
+  const p=selection();if(date!==p.date||start!==p.start||end!==p.end)return;
+  ++pollGeneration;
+  if(S.ws){S.ws.close();S.ws=null}
+  persistSelection({autoLoad:true});
+  historyEpoch++;historyBusy=false;historyPending=null;historyCoverage=[];historyLastQueryTs=-Infinity;
+  const token=++reconnectGeneration;
+  const proto=location.protocol==='https:'?'wss':'ws';
+  const ws=new WebSocket(`${proto}://${location.host}/ws/replay`);S.ws=ws;
+  ws.onopen=()=>ws.send(JSON.stringify({action:'load',date,start,end,warmup:5,frame_interval_ms:250}));
+  ws.onmessage=e=>{if(token===reconnectGeneration)handleReplay(JSON.parse(e.data))};
+  ws.onclose=()=>{if(token!==reconnectGeneration)return;if(S.playing){S.playing=false;$('playBtn').textContent='▶ PLAY'}setPrep('warn','Replay connection closed. Prepared cache remains saved; click Prepare / Load to reconnect.')};
+  ws.onerror=()=>setPrep('warn','WebSocket connection issue. Prepared cache remains saved.');
+}
+function send(o){if(S.ws&&S.ws.readyState===1)S.ws.send(JSON.stringify(o))}
+function handleReplay(m){if(m.type==='replay_not_ready'){setPrep('bad','Cache is not ready. Prepare it first.');$('prepareBtn').disabled=false;return}
+ if(m.type==='replay_loaded'){S.date=m.date;S.events=m.events||[];S.frames=m.window||[];S.frame=m.frame;S.seq=Number(m.frame?.seq||1);S.loaded=true;analyst.setReplayLoaded(m);analyst.setReplayFrame(m.frame,m.window);queueHistoricalBackfill(Number(m.frame?.ts||0),true);const count=Number(m.meta?.frame_count||1);$('timeline').disabled=!count;$('timeline').max=Math.max(1,count);$('timeline').value=S.seq;$('rangeStart').textContent=m.meta?.start_time||'—';$('rangeEnd').textContent=m.meta?.end_time||'—';$('sessionTitle').textContent=`REPLAY ${S.date}`;$('prepareBtn').disabled=false;renderAll();
+    const saved=loadSaved();
+    if(saved.date===S.date&&saved.start===$('startTime').value&&saved.end===$('endTime').value&&Number(saved.lastTs)>0){
+      const pos=Number(saved.lastTs), a=dateTs(S.date,$('startTime').value),b=dateTs(S.date,$('endTime').value);
+      if(pos>=a&&pos<=b)send({action:'seek_ts',ts:pos});
+    }
+    return}
+ if(m.type==='replay_frame'){if(Array.isArray(m.window)){S.frames=m.window} else if(m.frame){if(!S.frames.length||S.frames[S.frames.length-1]?.seq!==m.frame.seq)S.frames=[...S.frames,m.frame].slice(-160)}S.frame=m.frame||S.frame;S.seq=Number(S.frame?.seq||S.seq);$('timeline').value=S.seq;analyst.setReplayFrame(S.frame,S.frames);
+    queueHistoricalBackfill(Number(S.frame?.ts||0),Array.isArray(m.window));
+    if(S.frame?.ts&&Date.now()-lastPositionSave>2000){
+      persistSelection({lastTs:Number(S.frame.ts),lastSeq:S.seq,autoLoad:true});lastPositionSave=Date.now();
+    }
+    renderAll();return}
+ if(m.type==='replay_paused'){S.playing=false;$('playBtn').textContent='▶ PLAY';return}
+ if(m.type==='replay_ended'){S.playing=false;$('playBtn').textContent='▶ PLAY';setPrep('ok','Replay reached the selected end.');return}
+ if(m.type==='replay_error'){setPrep('bad',m.error||'replay error')}}
+function renderAll(){renderClock();renderHeatmap();renderDom();renderMetrics();renderAMT();renderZones();renderMajorReplay();renderSetupReplay();renderSignalReplay();renderEvents();}
+function renderClock(){const ts=S.frame?.ts; $('clock').textContent=tstr(ts,true);$('frameMeta').textContent=ts?`${tstr(ts,true)} · frame ${S.seq}`:'—';$('stateMeta').textContent=ts?`historical state @ ${tstr(ts,true)}`:'—'}
+function renderDom(){if(!$('legacyReplayDetails')?.open)return;const b=S.frame?.book;if(!b){$('hmEmpty').style.display='flex';$('domBody').innerHTML='';return}$('hmEmpty').style.display='none';$('bestBid').textContent=px(b.best_bid);$('bestAsk').textContent=px(b.best_ask);const spread=Number(b.best_ask)-Number(b.best_bid);$('spread').textContent=Number.isFinite(spread)?`spread ${spread.toFixed(2)}`:'spread —';const rows=b.dom||[];const bids=rows.filter(x=>x.side==='bid').sort((a,z)=>Number(z.price)-Number(a.price));const asks=rows.filter(x=>x.side==='ask').sort((a,z)=>Number(a.price)-Number(z.price));const topBid=bids.slice(0,10).reduce((a,x)=>a+Number(x.qty||0),0),topAsk=asks.slice(0,10).reduce((a,x)=>a+Number(x.qty||0),0);const imb=topBid+topAsk?100*(topBid-topAsk)/(topBid+topAsk):null;$('imbalance').textContent=imb==null?'—':`${imb.toFixed(1)}%`;const bestB=Number(b.best_bid),bestA=Number(b.best_ask);$('domBody').innerHTML=[...asks,...bids].map(x=>{const side=x.side==='ask'?'ask':'bid',touch=(side==='ask'&&Number(x.price)===bestA)||(side==='bid'&&Number(x.price)===bestB);return `<tr class="${side} ${touch?'touch':''}"><td class="${side}">${side.toUpperCase()}</td><td>${px(x.price)}</td><td>${fmt(x.qty)}</td><td>${fmt(x.orders)}</td></tr>`}).join('')}
+function renderMetrics(){const t=S.frame?.trade||{},total=Number(t.estimated_buy||0)+Number(t.estimated_sell||0),bias=total?(Number(t.estimated_buy)-Number(t.estimated_sell))/total*100:null,qty=Number(t.volume_delta),side=String(t.classification||'').toLowerCase(),packetDelta=qty>0&&(side==='buy'||side==='sell')?(side==='buy'?qty:-qty):null;const items=[['LTP',px(t.ltp)],['LTQ',fmt(t.ltq)],['VOLUME',fmt(t.volume)],['PACKET Δ',packetDelta==null?'—':(packetDelta>0?'+':'')+fmt(packetDelta)],['CVD (CUM.)',fmt(t.cvd)],['BUY VOL',fmt(t.estimated_buy)],['SELL VOL',fmt(t.estimated_sell)],['UNKNOWN',fmt(t.unknown_volume)],['FLOW BIAS',bias==null?'—':bias.toFixed(1)+'%']];$('metrics').innerHTML=items.map(([a,b])=>`<div class="box"><span>${a}</span><b>${b}</b></div>`).join('')}
+
+function renderAMT(){const m=S.frame?.market_state||{},a=m.amt_5m||{},p=a.previous_session||null,bar=a.current_bar||null;const rows=[['AUCTION',m.auction_state||a.auction_state||'DEVELOPING',`${a.status||m.context_status?.amt_5m||'NO_SESSION_DATA'} · ${a.completed_bar_count??0} closed bars`],['VPOC',px(a.vpoc??m.vpoc),`profile volume ${fmt(a.profile_volume)}`],['VALUE AREA',`${px(a.val??m.val)} – ${px(a.vah??m.vah)}`,`width ${a.value_area_width==null?'—':fmt(a.value_area_width,2)+' pts'} · ${(Number(a.value_area_fraction??.7)*100).toFixed(0)}%`],['VWAP',px(a.vwap??m.vwap),'futures session VWAP'],['INITIAL BALANCE',`${px(a.ib_low??m.ib_low)} / ${px(a.ib_high??m.ib_high)}`,`first ${a.initial_balance_minutes??60}m · ${a.ib_complete?'complete':'developing'}`],['OPENING LOCATION',a.opening_location||'UNKNOWN',p?`prior VAH ${px(p.vah)} · VAL ${px(p.val)}`:'prior session unavailable'],['VALUE MIGRATION',a.value_migration||'UNKNOWN',a.value_migration_points==null?'vs prior VPOC unavailable':`${fmt(a.value_migration_points,2)} pts vs prior VPOC`],['PREVIOUS SESSION',p?`VPOC ${px(p.vpoc)}`:'—',p?`VAH ${px(p.vah)} · VAL ${px(p.val)} · H/L ${px(p.session_high)}/${px(p.session_low)}`:'no prior session supplied to isolated replay'],['CURRENT BAR',bar?`${bar.start_time_ist}–${bar.end_time_ist}`:'—',bar?`O ${px(bar.open)} H ${px(bar.high)} L ${px(bar.low)} C ${px(bar.close)} · ${bar.closed?'CLOSED':'INCOMPLETE'}`:'waiting for futures packet']];$('amtMetrics').innerHTML=rows.map(([a,b,c])=>`<div class="box"><span>${esc(a)}</span><b>${esc(b)}</b><span style="margin-top:4px;color:#778390;text-transform:none">${esc(c)}</span></div>`).join('');$('amtMeta').textContent=`${a.session_date||'no session'} · ${a.status||m.context_status?.amt_5m||'no data'}`;$('amtNote').textContent=`${a.profile_method_note||'AMT uses causal futures price and cumulative-volume increments; value-area levels are approximate.'} ${((a.data_quality||{}).flags||[]).join(', ')}`}
+function renderSetupReplay(){
+ const d=S.frame?.market_state?.setup_v1||{},status=String(d.status||'NO_SESSION_DATA');
+ $('setupReplayMeta').textContent=status;
+ const x=d.setup||{},risk=x.risk_context||{},region=x.major_region||{};
+ $('setupReplayRows').innerHTML=status==='NO_SETUP'||status==='NO_SESSION_DATA'||status==='STALE'
+ ? `<div class="empty">${esc(status)} · ${esc((d.blocking_reasons||[]).join(', ')||'No closed 1m pattern')}</div>`
+ : `<div class="zone-card"><div class="zone-head"><span>${esc(x.pattern||'—')}</span><span>${esc(d.directional_bias||'—')}</span></div><div class="zone-facts">Trigger ${px(x.trigger_level)} · Major region ${region.region_id==null?'NONE':esc(region.side)+' #'+fmt(region.region_id)} · Invalidation reference ${px(risk.invalidation_level)}</div></div>`;
+ $('setupReplayNote').textContent=`Blocked: ${(d.blocking_reasons||[]).join(', ')||'none'} · Evidence only; never a trade signal.`;
+}
+function renderSignalReplay(){
+ const d=S.frame?.market_state?.signal_v1||{},status=String(d.status||'NO_TRADE');
+ $('signalReplayMeta').textContent=status;
+ const p=d.paper_signal||{},last=d.last_paper_signal||{};
+ $('signalReplayRows').innerHTML=status==='PAPER_SIGNAL' && p.signal_id
+ ? `<div class="zone-card"><div class="zone-head"><span>PAPER ${esc(p.hypothetical_side)}</span><span>${esc(p.setup_family||'—')}</span></div><div class="zone-facts">Reference (not fill) ${px(p.reference_futures_price)} · Invalidation reference ${px(p.structural_invalidation_reference)} · No position or order</div></div>`
+ : `<div class="empty">NO_TRADE · ${esc((d.blocking_reasons||[]).join(', ')||'No newly qualified candidate')}${last.observed_at_ms?' · Last paper observation at '+esc(tstr(last.observed_at_ms,true)):''}</div>`;
+ $('signalReplayNote').textContent='Causal paper observation only. No execution, fills, costs, price targets or proven edge.';
+}
+function renderMajorReplay(){
+  const m=S.frame?.market_state?.major_liquidity || {};
+  $('majorReplayMeta').textContent=`${m.status||'NO_SESSION_DATA'} · ${m.major_candidate_count||0} major candidates / ${m.region_count||0} regions`;
+  const rows=(m.regions||[]).filter(r=>r.major_candidate).slice(0,8);
+  $('majorReplayRows').innerHTML=rows.length?rows.map(r=>`<div class="zone-card" style="border-left:3px solid ${r.side==='BID'?'var(--green)':'var(--red)'}">
+    <div class="zone-head"><div class="zone-side ${r.side==='BID'?'bid':'ask'}">${esc(r.side)} #${fmt(r.region_id)}</div><div class="zone-score">${fmt(r.weighted_zone_score,1)}</div></div>
+    <div class="zone-price">${px(r.lower_price)} – ${px(r.upper_price)}</div>
+    <div class="zone-facts">${fmt(r.member_count)} levels · qty ${fmt(r.displayed_qty)} · ${fmt(r.strong_member_count)} strong</div>
+  </div>`).join(''):'<div class="empty">No multi-level major candidate at this historical timestamp.</div>';
+}
+function renderZones(){const zs=(S.frame?.zones||[]).filter(z=>['NEW','DEVELOPING','STRONG','WEAKENING'].includes(z.state)&&Number(z.current_qty||0)>0);const strong=zs.filter(z=>z.state==='STRONG').length;$('zoneMeta').textContent=`${zs.length} active · ${strong} strong`;const a=S.frame?.zone_lifecycle_audit||{};const setA=(id,v)=>{const e=$(id);if(e)e.textContent=fmt(Number(v||0));};setA('zaCreated',a.zones_created);setA('zaRemoved',a.zones_removed);setA('zaMissing',a.level_missing_observations);setA('zaCrossed',a.zones_crossed);setA('zaStale',a.zones_stale_pruned);setA('zaCap',a.zones_cap_pruned);setA('zaReappear',a.terminal_zone_reappearances);if(!zs.length){$('zones').innerHTML='<div class="empty">No active historical zones at this timestamp.</div>';return}$('zones').innerHTML=zs.slice(0,20).map(z=>`<div class="zone-card"><div class="zone-head"><div><div class="zone-side ${z.side==='BID'?'bid':'ask'}">${z.side}</div><div class="zone-price">${px(z.price)}</div></div><div style="text-align:right"><div class="zone-score">${fmt(z.score,1)}</div><div class="zone-state">${esc(z.state)}</div></div></div><div class="zone-facts"><span>qty <b>${fmt(z.current_qty)}</b></span><span>pct <b>${fmt(z.size_percentile,1)}</b></span><span>repl <b>${fmt(z.replenishment_cycles)}</b></span><span>int <b>${fmt(z.interactions)}</b></span><span>life <b>${fmt(Number(z.persistence_ms||0)/1000,1)}s</b></span></div></div>`).join('')}
+function renderEvents(){const ts=Number(S.frame?.ts||0),visible=S.events.filter(e=>Number(e.finalized_timestamp_ms||e.anchor_timestamp_ms||0)<=ts).sort((a,b)=>Number(b.finalized_timestamp_ms||b.anchor_timestamp_ms)-Number(a.finalized_timestamp_ms||a.anchor_timestamp_ms));$('eventMeta').textContent=`${visible.length} events by ${tstr(ts)}`;if(!visible.length){$('events').innerHTML='<div class="empty">No events emitted yet at this historical timestamp.</div>';$('detail').innerHTML='<div class="empty">Select an event to inspect evidence.</div>';return}$('events').innerHTML=visible.slice(0,120).map(e=>{const id=String(e.engine_event_id),c=String(e.classification||'NO_CLEAR_EVIDENCE'),sel=id===String(S.selectedEvent)?' sel':'';return `<div class="event-row${sel}" data-id="${esc(id)}"><div class="ev-time">${tstr(e.finalized_timestamp_ms||e.anchor_timestamp_ms,true)}</div><div class="badge ${eventClass(c)}">${eventShort(c)}</div><div>${esc(e.direction||'—')}</div><div style="color:#9aa5af">${px(e.event_price)} · flow ${fmt(e.flow_volume)}</div></div>`}).join('');for(const row of document.querySelectorAll('.event-row'))row.onclick=()=>{S.selectedEvent=row.dataset.id;renderEvents()};const ev=visible.find(e=>String(e.engine_event_id)===String(S.selectedEvent))||visible[0];S.selectedEvent=ev?String(ev.engine_event_id):null;renderDetail(ev)}
+function renderDetail(e){if(!e){$('detail').innerHTML='<div class="empty">Select an event to inspect evidence.</div>';return}const c=e.classification||'NO_CLEAR_EVIDENCE';const score=c==='ABSORPTION_CANDIDATE'?e.absorption_score:c==='EXHAUSTION_CANDIDATE'?e.exhaustion_score:c==='CONTINUATION_CANDIDATE'?e.continuation_score:Math.max(Number(e.absorption_score||0),Number(e.exhaustion_score||0),Number(e.continuation_score||0));$('detail').innerHTML=`<div class="detail-title"><div><div class="badge ${eventClass(c)}">${eventShort(c)}</div><div class="detail-price">${px(e.event_price)}</div><div class="detail-time">${tstr(e.finalized_timestamp_ms||e.anchor_timestamp_ms,true)}</div></div><div style="text-align:right;font-size:8px;color:#78848f">ID ${esc(e.engine_event_id)}</div></div><div class="kv"><div class="box"><span>Direction</span><b>${esc(e.direction)}</b></div><div class="box"><span>Flow</span><b>${fmt(e.flow_volume)}</b></div><div class="box"><span>Books</span><b>${fmt(e.books_observed)}</b></div><div class="box"><span>Held</span><b>${fmt(e.held_books)}</b></div><div class="box"><span>Reduction</span><b>${fmt(e.displayed_reduction_quantity)}</b></div><div class="box"><span>Replenish</span><b>${fmt(e.replenishment_cycles)}</b></div><div class="box"><span>1s LTP</span><b>${px(e.price_1s_ltp)}</b></div><div class="box"><span>2s LTP</span><b>${px(e.price_2s_ltp)}</b></div></div><div style="margin-top:10px;color:#75818d;font-size:8px;text-transform:uppercase;letter-spacing:.4px">Evidence</div><div class="kv"><div class="box"><span>Absorption</span><b>${fmt(e.absorption_score)}</b></div><div class="box"><span>Exhaustion</span><b>${fmt(e.exhaustion_score)}</b></div><div class="box"><span>Continuation</span><b>${fmt(e.continuation_score)}</b></div><div class="box"><span>Primary Score</span><b>${fmt(score)}</b></div></div><div style="margin-top:10px;color:#5f6a75;font-size:8px;line-height:1.5">Replay classification is observable causal evidence, not a probability or a trade recommendation.</div>`}
+function heatmapData(){const fs=S.frames;if(!fs.length)return null;const rows=fs.map(f=>({ts:Number(f.ts),map:new Map((f.book?.levels||[]).map(x=>[Number(x.price),x]))}));const prices=[...new Set(rows.flatMap(r=>[...r.map.keys()]))].sort((a,b)=>a-b);if(!prices.length)return null;let maxQty=1;for(const r of rows)for(const x of r.map.values())maxQty=Math.max(maxQty,Number(x.bid||0),Number(x.ask||0));return {rows,prices,minP:prices[0],maxP:prices.at(-1),maxQty}}
+function drawHeatmap(){if(!$('legacyReplayDetails')?.open)return;const c=$('hm'),w=c.clientWidth,h=c.clientHeight,dpr=devicePixelRatio||1;c.width=w*dpr;c.height=h*dpr;const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,w,h);const d=heatmapData();if(!d)return;const left=54,right=8,top=26,bottom=24,plotW=w-left-right,plotH=h-top-bottom;const span=Math.max(.01,d.maxP-d.minP),rowW=Math.max(2,plotW/Math.max(1,d.rows.length));for(let i=0;i<d.rows.length;i++){const r=d.rows[i], xx=left+i*rowW;for(const [p,v] of r.map.entries()){const yy=top+plotH-((p-d.minP)/span)*plotH;const bh=Math.max(1,plotH/Math.max(1,d.prices.length));const bid=Number(v.bid||0),ask=Number(v.ask||0),q=Math.max(bid,ask);const inten=Math.max(.04,Math.log1p(q)/Math.log1p(d.maxQty));if(bid>0&&ask<=0)x.fillStyle=`rgba(61,220,132,${0.05+0.78*inten})`;else if(ask>0&&bid<=0)x.fillStyle=`rgba(255,107,107,${0.05+0.78*inten})`;else x.fillStyle=`rgba(148,158,168,${0.04+0.35*inten})`;x.fillRect(xx,yy-rowW*.15,rowW+.5,Math.max(1,bh*.78));}}
+x.strokeStyle='#39434c';x.lineWidth=1;const mid=S.frame?.book?.mid;if(mid!=null){const y=top+plotH-((Number(mid)-d.minP)/span)*plotH;x.setLineDash([4,4]);x.beginPath();x.moveTo(left,y);x.lineTo(w-right,y);x.stroke();x.setLineDash([])}
+// zone lines
+for(const z of (S.frame?.zones||[])){if(!['DEVELOPING','STRONG','WEAKENING'].includes(z.state))continue;const y=top+plotH-((Number(z.price)-d.minP)/span)*plotH;if(y<top||y>top+plotH)continue;const strong=z.state==='STRONG';x.strokeStyle=strong?(z.side==='BID'?'rgba(61,220,132,.9)':'rgba(255,107,107,.9)'):(z.side==='BID'?'rgba(61,220,132,.32)':'rgba(255,107,107,.32)');x.lineWidth=strong?2:1;x.beginPath();x.moveTo(left,y);x.lineTo(w-right,y);x.stroke();if(strong){x.fillStyle='#bdc7d0';x.font='8px system-ui';x.fillText(`${z.side} ZONE ${Number(z.price).toFixed(2)} · ${Number(z.score).toFixed(0)}`,left+5,y-4)}}
+// event bubbles over visible window
+const startTs=d.rows[0].ts,endTs=d.rows.at(-1).ts||startTs;for(const e of S.events){const ets=Number(e.finalized_timestamp_ms||e.anchor_timestamp_ms||0);if(ets<startTs||ets>endTs)continue;const ep=Number(e.event_price);if(!Number.isFinite(ep)||ep<d.minP||ep>d.maxP)continue;const xx=left+(endTs===startTs?1:(ets-startTs)/(endTs-startTs))*plotW;const yy=top+plotH-((ep-d.minP)/span)*plotH;const col=e.classification==='ABSORPTION_CANDIDATE'?'#ff6b6b':e.classification==='EXHAUSTION_CANDIDATE'?'#e3b341':e.classification==='CONTINUATION_CANDIDATE'?'#58a6ff':'#bc8cff';x.fillStyle='rgba(6,9,13,.9)';x.strokeStyle=col;x.lineWidth=1.5;x.beginPath();x.arc(xx,yy,6,0,Math.PI*2);x.fill();x.stroke();x.fillStyle=col;x.font='8px system-ui';x.fillText(e.direction==='BUY'?'B':'S',xx-2.5,yy+3)}
+// axes
+x.fillStyle='#5e6a76';x.font='8px system-ui';for(let i=0;i<7;i++){const r=i/6,p=d.maxP-r*(d.maxP-d.minP),y=top+r*plotH;x.fillText(Number(p).toFixed(2),6,y+3);x.strokeStyle='#171f27';x.beginPath();x.moveTo(left,y);x.lineTo(w-right,y);x.stroke()}for(let i=0;i<6;i++){const r=i/5,row=d.rows[Math.round(r*(d.rows.length-1))];const xx=left+r*plotW;x.fillText(tstr(row.ts),Math.min(w-48,Math.max(left,xx-18)),h-7);}}
+function renderHeatmap(){drawHeatmap()}
+function seekSeq(seq){if(!S.loaded)return;S.playing=false;$('playBtn').textContent='▶ PLAY';send({action:'seek_seq',seq:Number(seq)})}
+function togglePlay(){if(!S.loaded)return;if(S.playing){send({action:'pause'})}else{const speed=Number($('speed').value);S.playing=true;$('playBtn').textContent='⏸ PAUSE';send({action:'play',speed})}}
+$('prepareBtn').onclick=prepare;
+for(const id of ['dateSelect','startTime','endTime'])$(id).addEventListener('change',()=>{
+  persistSelection({autoLoad:false});
+  resolveExisting(false);
+});$('playBtn').onclick=togglePlay;$('stepBack').onclick=()=>send({action:'step',delta:-1});$('stepForward').onclick=()=>send({action:'step',delta:1});$('homeBtn').onclick=()=>seekSeq(1);$('endBtn').onclick=()=>seekSeq(Number($('timeline').max));$('prevEvent').onclick=()=>send({action:'jump_event',direction:'prev'});$('nextEvent').onclick=()=>send({action:'jump_event',direction:'next'});$('timeline').onchange=e=>seekSeq(e.target.value);$('speed').onchange=e=>{S.speed=Number(e.target.value);send({action:'set_speed',speed:S.speed})};window.onresize=()=>drawHeatmap();$('legacyReplayDetails')?.addEventListener('toggle',function(){if(this.open){drawHeatmap();renderDom();}});loadDates();
+</script>
+</body>
+</html>
