@@ -39,3 +39,7 @@ The run_replay.sh launcher invokes the relocated replay module. Run other JavaSc
 Historical Parquet files stay outside this repository. Supply --data-root explicitly for research or use the existing NIFTY_DATA_ROOT setting for replay preparation. Do not copy broker credentials, datasets, SQLite caches, or research outputs into source control. Put new generated research reports under reports/generated/ or another ignored output directory.
 
 Local archive reference: D:/Projects/Trading/truedata/data/dhan/nifty. New October 9, 12, 13, and 14 recordings must be inventoried and certified before strategy conclusions.
+
+## Deployment
+
+See [Oracle VPS deployment](DEPLOYMENT.md) for the committed-source deploy.sh workflow, pinned dependencies, dry run, protected runtime data, and rollback.
