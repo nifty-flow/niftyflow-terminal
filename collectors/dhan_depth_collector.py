@@ -20,8 +20,14 @@ import requests
 from dotenv import load_dotenv
 from dhanhq import DhanContext, FullDepth, MarketFeed
 
-from unified_market import EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities, split_packets, safe_error, verify_sdk_artifact
-from local_ipc import Publisher
+if __package__:
+    from .unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
+                                split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame)
+    from .local_ipc import Publisher
+else:
+    from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
+                                split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame)
+    from local_ipc import Publisher
 
 
 # ============================================================
@@ -42,15 +48,16 @@ if not EQUITY_ROOT.is_absolute():
     EQUITY_ROOT = BASE_DIR / EQUITY_ROOT
 EQUITY_WRITER = EquityWriter(EQUITY_ROOT)
 EQUITY_QUOTES = None
+EQUITY_THREAD = None
 IPC_PUBLISHER = None
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
 UNIFIED_RETRY = None
 
 
-def publish_local(stream, payload, received_at, security_id=None, segment=None):
+def publish_local(stream, payload, received_at, security_id=None, segment=None, source_ts_ms=None):
     if IPC_PUBLISHER is not None:
         IPC_PUBLISHER.publish(stream, payload, int(received_at.timestamp()*1000),
-                              security_id, segment)
+                              security_id, segment, source_ts_ms)
 
 
 def ipc_monitor():
@@ -70,7 +77,9 @@ def ipc_monitor():
                            equity_backlog=EQUITY_WRITER.queue.qsize())
         publish_local("control", {"state": "RECEIVING" if fresh else "STALE", "reason": str(reason),
                                   "collector": metrics}, now_ist())
-        if not fresh or metrics.get("publisher_drops") or metrics.get("subscriber_drops") or EQUITY_WRITER.errors:
+        coverage_low = UNIFIED_EQUITIES and EQUITY_QUOTES is not None and metrics.get("equity_fresh_count", 0) != 50
+        if SESSION_ACTIVE.is_set() and (not fresh or coverage_low or metrics.get("publisher_drops")
+                                       or metrics.get("subscriber_drops") or EQUITY_WRITER.errors):
             send_throttled_error("unified-ipc-health", "Unified feed/IPC health degraded; inspect local counters")
 
 # Dhan publishes the instrument master with current Security IDs.  We use it
@@ -838,6 +847,16 @@ def resolve_nearest_futures_security_id(
 
 def resolve_market_instruments():
     dataframe = load_instrument_master()
+    global EQUITY_QUOTES
+    if UNIFIED_EQUITIES:
+        mapping = resolve_equities(dataframe)
+        # Resolve and validate before consuming the daily authentication slot.
+        EQUITY_ROOT.mkdir(parents=True, exist_ok=True)
+        frame = pd.DataFrame([{"symbol": symbol, "security_id": sid, "exchange_segment": "NSE_EQ"}
+                              for sid, symbol in mapping.items()])
+        frame.to_csv(EQUITY_ROOT / "instrument_mapping.csv", index=False)
+        frame.to_csv(EQUITY_ROOT / f"instrument_mapping-{now_ist().date().isoformat()}.csv", index=False)
+        EQUITY_QUOTES = EquityQuotes(mapping)
     futures_id_map = {}
 
     for market, config in MARKETS.items():
@@ -1751,6 +1770,8 @@ class SilentFullDepth(FullDepth):
                 )
             )
 
+        if UNIFIED_ACTIVE:
+            validate_depth_frame(data)
         update = self.process_data(data)
 
         if not update:
@@ -3421,15 +3442,10 @@ def combined_market_collector():
         ),
     ]
 
-    global EQUITY_QUOTES
     if UNIFIED_EQUITIES:
-        mapping = resolve_equities(load_instrument_master())
-        EQUITY_QUOTES = EquityQuotes(mapping)
-        EQUITY_ROOT.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([{"symbol": symbol, "security_id": sid, "exchange_segment": "NSE_EQ"}
-                      for sid, symbol in mapping.items()]).to_csv(
-                          EQUITY_ROOT / f"instrument_mapping-{now_ist().date().isoformat()}.csv", index=False)
-        instruments.extend((MarketFeed.NSE, sid, MarketFeed.Quote) for sid in mapping)
+        if EQUITY_QUOTES is None:
+            raise RuntimeError("Daily equity instrument resolution must precede feed startup")
+        instruments.extend((MarketFeed.NSE, sid, MarketFeed.Quote) for sid in EQUITY_QUOTES.mapping)
 
     packet_count = 0
     normalized_count = 0
@@ -3492,14 +3508,17 @@ def combined_market_collector():
                     )
                     first_packets_logged += 1
 
+                source_ts_ms = None
                 if UNIFIED_ACTIVE:
+                    if isinstance(response, dict) and "_wire_packet" in response:
+                        source_ts_ms = source_timestamp(response["_wire_packet"])
                     route = market_route(response, MARKETS["NIFTY"]["futures_security_id"],
                                          MARKETS["NIFTY"]["index_security_id"], EQUITY_QUOTES.mapping if EQUITY_QUOTES else {})
                     if route == "equity_quote":
                         row = EQUITY_QUOTES.parse(response.pop("_wire_packet"), received_at)
                         if row is not None:
                             EQUITY_WRITER.put(row)
-                            publish_local("equity_quote", row, received_at, row["security_id"], 1)
+                            publish_local("equity_quote", row, received_at, row["security_id"], 1, source_ts_ms)
                         continue
                     if route is None:
                         if EQUITY_QUOTES:
@@ -3529,7 +3548,7 @@ def combined_market_collector():
                         continue
                     safe_queue_put(futures_queue, normalized, "futures")
                     note_feed_success(feed_key)
-                    publish_local("futures", response, received_at, security_id, 2)
+                    publish_local("futures", response, received_at, security_id, 2, source_ts_ms)
                     with STATE_LOCK:
                         STATE["last_futures"] = received_at
                         STATE["reported_stale_futures"] = False
@@ -3550,7 +3569,7 @@ def combined_market_collector():
                         continue
                     safe_queue_put(spot_queue, normalized, "spot")
                     note_feed_success(feed_key)
-                    publish_local("spot", response, received_at, security_id, 0)
+                    publish_local("spot", response, received_at, security_id, 0, source_ts_ms)
                     with STATE_LOCK:
                         STATE["last_spot"] = received_at
                         STATE["reported_stale_spot"] = False
@@ -4330,6 +4349,11 @@ def shutdown():
     SESSION_ACTIVE.clear()
     close_active_feeds()
     FORCE_FLUSH_EVENT.set()
+    if EQUITY_THREAD is not None:
+        EQUITY_THREAD.join(timeout=30)
+        logger.info("Equity writer shutdown: pending=%s drops=%s errors=%s alive=%s",
+                    EQUITY_WRITER.queue.qsize(), EQUITY_WRITER.drops, EQUITY_WRITER.errors,
+                    EQUITY_THREAD.is_alive())
     if IPC_PUBLISHER is not None:
         IPC_PUBLISHER.stop()
 
@@ -4514,7 +4538,7 @@ def log_startup_status():
 
 
 def start_background_threads():
-    global IPC_PUBLISHER
+    global IPC_PUBLISHER, EQUITY_THREAD
     if os.getenv("UNIFIED_IPC_ENABLED", "0") == "1":
         try:
             IPC_PUBLISHER = Publisher(os.getenv("NIFTYFLOW_IPC_PATH", "/run/niftyflow-feed/market.sock"))
@@ -4562,8 +4586,9 @@ def start_background_threads():
     ]
 
     if UNIFIED_EQUITIES:
-        writer_threads.append(threading.Thread(target=EQUITY_WRITER.run, args=(STOP_EVENT,),
-                                               name="equity-writer", daemon=True))
+        EQUITY_THREAD = threading.Thread(target=EQUITY_WRITER.run, args=(STOP_EVENT,),
+                                         name="equity-writer", daemon=True)
+        writer_threads.append(EQUITY_THREAD)
     if IPC_PUBLISHER is not None:
         writer_threads.append(threading.Thread(target=ipc_monitor, name="ipc-monitor", daemon=True))
     for thread in writer_threads:

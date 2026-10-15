@@ -1,0 +1,626 @@
+{
+  "depth_200": {
+    "path": "depth_200/2026/10/15/depth200_20261015_1000_part0.parquet",
+    "schema": [
+      [
+        "market",
+        "string"
+      ],
+      [
+        "snapshot_id",
+        "int64"
+      ],
+      [
+        "received_at",
+        "timestamp[ns, tz=+05:30]"
+      ],
+      [
+        "security_id",
+        "int64"
+      ],
+      [
+        "side",
+        "string"
+      ],
+      [
+        "level",
+        "int64"
+      ],
+      [
+        "price",
+        "double"
+      ],
+      [
+        "quantity",
+        "int64"
+      ],
+      [
+        "orders",
+        "int64"
+      ]
+    ],
+    "rows": [
+      {
+        "market": "NIFTY",
+        "snapshot_id": 1,
+        "received_at": "2026-10-15 10:02:00+05:30",
+        "security_id": 99,
+        "side": "Bid",
+        "level": 1,
+        "price": 100.0,
+        "quantity": 10,
+        "orders": 2
+      }
+    ]
+  },
+  "futures_full": {
+    "path": "futures_full/2026/10/15/futures_20261015_1000_part0.parquet",
+    "schema": [
+      [
+        "market",
+        "string"
+      ],
+      [
+        "received_at",
+        "timestamp[ns, tz=+05:30]"
+      ],
+      [
+        "packet_type",
+        "string"
+      ],
+      [
+        "security_id",
+        "string"
+      ],
+      [
+        "exchange_segment",
+        "int64"
+      ],
+      [
+        "ltp",
+        "double"
+      ],
+      [
+        "ltq",
+        "int64"
+      ],
+      [
+        "ltt",
+        "string"
+      ],
+      [
+        "avg_price",
+        "null"
+      ],
+      [
+        "volume",
+        "int64"
+      ],
+      [
+        "total_buy_quantity",
+        "null"
+      ],
+      [
+        "total_sell_quantity",
+        "null"
+      ],
+      [
+        "open_interest",
+        "int64"
+      ],
+      [
+        "oi_day_high",
+        "null"
+      ],
+      [
+        "oi_day_low",
+        "null"
+      ],
+      [
+        "open",
+        "null"
+      ],
+      [
+        "high",
+        "null"
+      ],
+      [
+        "low",
+        "null"
+      ],
+      [
+        "close",
+        "null"
+      ],
+      [
+        "prev_close",
+        "null"
+      ],
+      [
+        "prev_oi",
+        "null"
+      ],
+      [
+        "depth",
+        "list<element: struct<ask_orders: int64, ask_price: string, ask_quantity: int64, bid_orders: int64, bid_price: string, bid_quantity: int64>>"
+      ],
+      [
+        "best_bid_price",
+        "double"
+      ],
+      [
+        "best_bid_qty",
+        "int64"
+      ],
+      [
+        "best_bid_orders",
+        "int64"
+      ],
+      [
+        "best_ask_price",
+        "double"
+      ],
+      [
+        "best_ask_qty",
+        "int64"
+      ],
+      [
+        "best_ask_orders",
+        "int64"
+      ],
+      [
+        "raw_payload",
+        "struct<LTP: string, LTQ: int64, LTT: string, OI: int64, depth: list<element: struct<ask_orders: int64, ask_price: string, ask_quantity: int64, bid_orders: int64, bid_price: string, bid_quantity: int64>>, exchange_segment: int64, security_id: int64, type: string, volume: int64>"
+      ]
+    ],
+    "rows": [
+      {
+        "market": "NIFTY",
+        "received_at": "2026-10-15 10:02:00+05:30",
+        "packet_type": "Full Data",
+        "security_id": "99",
+        "exchange_segment": 2,
+        "ltp": 100.25,
+        "ltq": 2,
+        "ltt": "04:32:00",
+        "avg_price": null,
+        "volume": 1000,
+        "total_buy_quantity": null,
+        "total_sell_quantity": null,
+        "open_interest": 100,
+        "oi_day_high": null,
+        "oi_day_low": null,
+        "open": null,
+        "high": null,
+        "low": null,
+        "close": null,
+        "prev_close": null,
+        "prev_oi": null,
+        "depth": [
+          {
+            "ask_orders": 3,
+            "ask_price": "100.5",
+            "ask_quantity": 20,
+            "bid_orders": 2,
+            "bid_price": "100",
+            "bid_quantity": 10
+          }
+        ],
+        "best_bid_price": 100.0,
+        "best_bid_qty": 10,
+        "best_bid_orders": 2,
+        "best_ask_price": 100.5,
+        "best_ask_qty": 20,
+        "best_ask_orders": 3,
+        "raw_payload": {
+          "LTP": "100.25",
+          "LTQ": 2,
+          "LTT": "04:32:00",
+          "OI": 100,
+          "depth": [
+            {
+              "ask_orders": 3,
+              "ask_price": "100.5",
+              "ask_quantity": 20,
+              "bid_orders": 2,
+              "bid_price": "100",
+              "bid_quantity": 10
+            }
+          ],
+          "exchange_segment": 2,
+          "security_id": 99,
+          "type": "Full Data",
+          "volume": 1000
+        }
+      }
+    ]
+  },
+  "spot": {
+    "path": "spot/2026/10/15/spot_20261015_1000_part0.parquet",
+    "schema": [
+      [
+        "market",
+        "string"
+      ],
+      [
+        "received_at",
+        "timestamp[ns, tz=+05:30]"
+      ],
+      [
+        "packet_type",
+        "string"
+      ],
+      [
+        "security_id",
+        "string"
+      ],
+      [
+        "exchange_segment",
+        "int64"
+      ],
+      [
+        "ltp",
+        "double"
+      ],
+      [
+        "ltq",
+        "null"
+      ],
+      [
+        "ltt",
+        "string"
+      ],
+      [
+        "avg_price",
+        "null"
+      ],
+      [
+        "volume",
+        "null"
+      ],
+      [
+        "total_buy_quantity",
+        "null"
+      ],
+      [
+        "total_sell_quantity",
+        "null"
+      ],
+      [
+        "open_interest",
+        "null"
+      ],
+      [
+        "oi_day_high",
+        "null"
+      ],
+      [
+        "oi_day_low",
+        "null"
+      ],
+      [
+        "open",
+        "null"
+      ],
+      [
+        "high",
+        "null"
+      ],
+      [
+        "low",
+        "null"
+      ],
+      [
+        "close",
+        "null"
+      ],
+      [
+        "prev_close",
+        "null"
+      ],
+      [
+        "prev_oi",
+        "null"
+      ],
+      [
+        "depth",
+        "null"
+      ],
+      [
+        "best_bid_price",
+        "null"
+      ],
+      [
+        "best_bid_qty",
+        "null"
+      ],
+      [
+        "best_bid_orders",
+        "null"
+      ],
+      [
+        "best_ask_price",
+        "null"
+      ],
+      [
+        "best_ask_qty",
+        "null"
+      ],
+      [
+        "best_ask_orders",
+        "null"
+      ],
+      [
+        "raw_payload",
+        "struct<LTP: string, LTT: string, exchange_segment: int64, security_id: int64, type: string>"
+      ]
+    ],
+    "rows": [
+      {
+        "market": "NIFTY",
+        "received_at": "2026-10-15 10:02:00+05:30",
+        "packet_type": "Ticker Data",
+        "security_id": "13",
+        "exchange_segment": 0,
+        "ltp": 99.25,
+        "ltq": null,
+        "ltt": "04:32:00",
+        "avg_price": null,
+        "volume": null,
+        "total_buy_quantity": null,
+        "total_sell_quantity": null,
+        "open_interest": null,
+        "oi_day_high": null,
+        "oi_day_low": null,
+        "open": null,
+        "high": null,
+        "low": null,
+        "close": null,
+        "prev_close": null,
+        "prev_oi": null,
+        "depth": null,
+        "best_bid_price": null,
+        "best_bid_qty": null,
+        "best_bid_orders": null,
+        "best_ask_price": null,
+        "best_ask_qty": null,
+        "best_ask_orders": null,
+        "raw_payload": {
+          "LTP": "99.25",
+          "LTT": "04:32:00",
+          "exchange_segment": 0,
+          "security_id": 13,
+          "type": "Ticker Data"
+        }
+      }
+    ]
+  },
+  "options_chain": {
+    "path": "options_chain/2026/10/15/options_20261015_1000_part0.parquet",
+    "schema": [
+      [
+        "market",
+        "string"
+      ],
+      [
+        "received_at",
+        "timestamp[ns, tz=+05:30]"
+      ],
+      [
+        "expiry",
+        "string"
+      ],
+      [
+        "strike",
+        "double"
+      ],
+      [
+        "underlying_ltp",
+        "double"
+      ],
+      [
+        "ce_security_id",
+        "int64"
+      ],
+      [
+        "ce_ltp",
+        "double"
+      ],
+      [
+        "ce_avg_price",
+        "null"
+      ],
+      [
+        "ce_oi",
+        "int64"
+      ],
+      [
+        "ce_prev_oi",
+        "null"
+      ],
+      [
+        "ce_volume",
+        "int64"
+      ],
+      [
+        "ce_prev_volume",
+        "null"
+      ],
+      [
+        "ce_iv",
+        "null"
+      ],
+      [
+        "ce_delta",
+        "double"
+      ],
+      [
+        "ce_gamma",
+        "null"
+      ],
+      [
+        "ce_theta",
+        "null"
+      ],
+      [
+        "ce_vega",
+        "null"
+      ],
+      [
+        "ce_bid_price",
+        "null"
+      ],
+      [
+        "ce_bid_qty",
+        "null"
+      ],
+      [
+        "ce_ask_price",
+        "null"
+      ],
+      [
+        "ce_ask_qty",
+        "null"
+      ],
+      [
+        "ce_prev_close",
+        "null"
+      ],
+      [
+        "pe_security_id",
+        "int64"
+      ],
+      [
+        "pe_ltp",
+        "double"
+      ],
+      [
+        "pe_avg_price",
+        "null"
+      ],
+      [
+        "pe_oi",
+        "int64"
+      ],
+      [
+        "pe_prev_oi",
+        "null"
+      ],
+      [
+        "pe_volume",
+        "int64"
+      ],
+      [
+        "pe_prev_volume",
+        "null"
+      ],
+      [
+        "pe_iv",
+        "null"
+      ],
+      [
+        "pe_delta",
+        "double"
+      ],
+      [
+        "pe_gamma",
+        "null"
+      ],
+      [
+        "pe_theta",
+        "null"
+      ],
+      [
+        "pe_vega",
+        "null"
+      ],
+      [
+        "pe_bid_price",
+        "null"
+      ],
+      [
+        "pe_bid_qty",
+        "null"
+      ],
+      [
+        "pe_ask_price",
+        "null"
+      ],
+      [
+        "pe_ask_qty",
+        "null"
+      ],
+      [
+        "pe_prev_close",
+        "null"
+      ],
+      [
+        "raw_payload",
+        "struct<ce: struct<greeks: struct<delta: double>, last_price: int64, oi: int64, security_id: int64, volume: int64>, pe: struct<greeks: struct<delta: double>, last_price: int64, oi: int64, security_id: int64, volume: int64>>"
+      ]
+    ],
+    "rows": [
+      {
+        "market": "NIFTY",
+        "received_at": "2026-10-15 10:02:00+05:30",
+        "expiry": "2026-10-20",
+        "strike": 100.0,
+        "underlying_ltp": 100.0,
+        "ce_security_id": 1001,
+        "ce_ltp": 3.0,
+        "ce_avg_price": null,
+        "ce_oi": 10,
+        "ce_prev_oi": null,
+        "ce_volume": 50,
+        "ce_prev_volume": null,
+        "ce_iv": null,
+        "ce_delta": 0.5,
+        "ce_gamma": null,
+        "ce_theta": null,
+        "ce_vega": null,
+        "ce_bid_price": null,
+        "ce_bid_qty": null,
+        "ce_ask_price": null,
+        "ce_ask_qty": null,
+        "ce_prev_close": null,
+        "pe_security_id": 1002,
+        "pe_ltp": 4.0,
+        "pe_avg_price": null,
+        "pe_oi": 20,
+        "pe_prev_oi": null,
+        "pe_volume": 60,
+        "pe_prev_volume": null,
+        "pe_iv": null,
+        "pe_delta": -0.5,
+        "pe_gamma": null,
+        "pe_theta": null,
+        "pe_vega": null,
+        "pe_bid_price": null,
+        "pe_bid_qty": null,
+        "pe_ask_price": null,
+        "pe_ask_qty": null,
+        "pe_prev_close": null,
+        "raw_payload": {
+          "ce": {
+            "greeks": {
+              "delta": 0.5
+            },
+            "last_price": 3,
+            "oi": 10,
+            "security_id": 1001,
+            "volume": 50
+          },
+          "pe": {
+            "greeks": {
+              "delta": -0.5
+            },
+            "last_price": 4,
+            "oi": 20,
+            "security_id": 1002,
+            "volume": 60
+          }
+        }
+      }
+    ]
+  }
+}

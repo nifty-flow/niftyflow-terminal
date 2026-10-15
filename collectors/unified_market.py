@@ -112,6 +112,30 @@ def split_packets(data):
     return packets
 
 
+def source_timestamp(packet):
+    code = packet[0]
+    offset = 12 if code == 2 else 14 if code in {4, 8} else None
+    if offset is None: return None
+    epoch = struct.unpack_from('<I', packet, offset)[0]
+    return epoch*1000 if epoch > 0 else None
+
+
+def validate_depth_frame(data):
+    if not isinstance(data, (bytes, bytearray)) or not 12 <= len(data) <= 1024*1024:
+        raise ValueError('Invalid depth frame size')
+    offset = 0
+    while offset < len(data):
+        if len(data)-offset < 12: raise ValueError('Truncated depth header')
+        size, code, segment, sid, rows = struct.unpack_from('<hBBiI', data, offset)
+        if size < 12 or offset+size > len(data): raise ValueError('Invalid depth packet length')
+        if code in {41, 51}:
+            if segment != 2 or sid <= 0 or not 1 <= rows <= 200 or size != 12+rows*16:
+                raise ValueError('Invalid futures depth observation boundary')
+        elif code != 50:
+            raise ValueError('Unknown depth response code')
+        offset += size
+
+
 def market_route(response, futures_id, spot_id, equities):
     if not isinstance(response, dict):
         return None

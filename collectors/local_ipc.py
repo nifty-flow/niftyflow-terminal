@@ -216,6 +216,8 @@ class Subscriber:
         self.upstream_state = 'RECOVERING'
 
     def start(self):
+        if not hasattr(socket, 'AF_UNIX'):
+            raise RuntimeError('Local market transport requires an AF_UNIX-capable Python host')
         self.thread = threading.Thread(target=self.run, daemon=True); self.thread.start()
 
     def _reset(self, reason):

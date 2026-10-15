@@ -217,9 +217,26 @@ assert app.state.orderbook.normalized_book() is None
 assert app.state.health['last_futures_ms'] == 0
 assert app.state.trade.prev_volume is None
 assert app.feature_engine.snapshot(record=False)['signal_v1'].get('status') != 'PAPER_SIGNAL'
+def broken_journal(day): raise ValueError('synthetic corrupt journal')
+app.paper_signal_journal.load_day = broken_journal
+app.reset_local_state('journal-fault')
+assert not app.local_journal_ready
+def forbidden_signal(state): raise AssertionError('paper engine evaluated after failed journal restore')
+app.signal_engine.on_market_state = forbidden_signal
+adapter.on_event(dict(stream='futures', received_ts_ms=ts+1, payload={'LTP':100,'volume':100,'LTQ':1}))
+assert app.feature_engine.snapshot(record=False)['signal_v1']['blocking_reasons'] == ['LOCAL_JOURNAL_RECOVERY_FAILED']
 assert 'dhanhq' not in sys.modules
 '''
     env = dict(os.environ, NIFTYFLOW_FEED_SOURCE='local', PAPER_SIGNAL_JOURNAL_ROOT=str(tmp_path/'journal'),
                NIFTY_DATA_ROOT=str(tmp_path/'data'), ANALYST_AMT_TRAIL_ROOT=str(tmp_path/'trail'))
     result = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_session_rollover_cannot_reuse_old_bootstrap():
+    s, emitted, resets, _ = subscriber()
+    ts = int(time.time()*1000)
+    handshake(s); warm(s,ts)
+    before = len(emitted)
+    s.consume(event(5,ts=ts+86400000),ts+86400000)
+    assert not s.ready and len(emitted) == before and resets[-1] == 'session'

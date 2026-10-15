@@ -272,12 +272,14 @@ paper_signal_journal = PaperSignalJournal(
     Path(os.getenv("PAPER_SIGNAL_JOURNAL_ROOT", str(Path(os.getenv(
         "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals")))
 )
+local_journal_ready = True
 try:
     session_day = datetime.now(IST).date().isoformat()
     restored = signal_engine.restore_paper_observations(
         session_day, paper_signal_journal.load_day(session_day))
     logger.info("Phase 8 live paper journal restored: %d observations", restored)
 except Exception:
+    local_journal_ready = False
     logger.exception("Phase 8 paper journal recovery failed; NO_TRADE is the safe default until evaluated")
 
 
@@ -322,6 +324,7 @@ def reset_local_state(reason: str) -> None:
     global event_engine, liquidity_zone_engine, feature_engine, amt_context_engine
     global execution_context_engine, major_liquidity_engine, setup_engine, signal_engine
     global analyst_amt_trail
+    global local_journal_ready
     with state.lock, event_engine_lock, liquidity_zone_lock, event_history_lock:
         book = state.orderbook
         state.orderbook = OrderBookEngine(book.security_id, book.history_size, book.heatmap_levels, book.dom_levels)
@@ -335,7 +338,12 @@ def reset_local_state(reason: str) -> None:
         setup_engine = SetupEngineV1(setup_engine.config)
         signal_engine = SignalEngineV1(signal_engine.config)
         day = datetime.now(IST).date().isoformat()
-        signal_engine.restore_paper_observations(day, paper_signal_journal.load_day(day))
+        try:
+            signal_engine.restore_paper_observations(day, paper_signal_journal.load_day(day))
+            local_journal_ready = True
+        except Exception:
+            local_journal_ready = False
+            logger.exception("Local paper journal recovery failed; paper emission blocked")
         event_history.clear()
         analyst_amt_trail = AnalystLevelTrail(interval_ms=analyst_amt_trail.interval_ms,
                                              max_points=analyst_amt_trail.points.maxlen)
@@ -555,7 +563,11 @@ def on_futures(response: dict[str, Any]) -> None:
     feature_engine.update_context(execution_1m=execution_context)
     setup_context = setup_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
     feature_engine.update_context(setup_v1=setup_context)
-    signal_context = signal_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
+    if FEED_SOURCE == "local" and not local_journal_ready:
+        signal_context = SignalEngineV1._no_trade(int(payload["ts"]), datetime.now(IST).date().isoformat(),
+                                                 ["LOCAL_JOURNAL_RECOVERY_FAILED"])
+    else:
+        signal_context = signal_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
     if signal_context.get("status") == "PAPER_SIGNAL":
         try:
             paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])

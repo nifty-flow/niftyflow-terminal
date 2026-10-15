@@ -111,3 +111,26 @@ def test_existing_normalizer_writer_contracts_are_unchanged():
     assert actual == expected
     from collectors.unified_market import verify_sdk_artifact
     verify_sdk_artifact(MarketFeed)
+
+
+def test_depth_sdk_pair_boundaries_and_truncation():
+    import struct
+    from dhanhq import FullDepth
+    from collectors.unified_market import validate_depth_frame, source_timestamp
+    row = struct.pack('<dII',100,10,1)
+    bid = struct.pack('<hBBiI',28,41,2,99,1)+row
+    ask = struct.pack('<hBBiI',28,51,2,99,1)+row
+    ns = definitions({'SilentFullDepth'}, dict(FullDepth=FullDepth, UNIFIED_ACTIVE=True,
+                     validate_depth_frame=validate_depth_frame, asyncio=asyncio,
+                     FEED_RECEIVE_TIMEOUT_SECONDS=.01))
+    feed = object.__new__(ns['SilentFullDepth']); feed.depth_level=200
+    feed.loop = asyncio.new_event_loop()
+    feed.ws = SimpleNamespace(recv=AsyncMock(return_value=bid+ask))
+    try:
+        assert feed.get_data()['type'] == 'Bid'
+        assert feed.get_data()['type'] == 'Ask'
+        assert feed.ws.recv.await_count == 1
+        feed.ws.recv = AsyncMock(return_value=bid+ask[:-1])
+        with pytest.raises(ValueError): feed.get_data()
+        assert source_timestamp(quote_packet(epoch=12345)) == 12345000
+    finally: feed.loop.close()
