@@ -70,19 +70,25 @@ def resolve_equities(master):
                'SYMBOL_NAME', 'SEM_CUSTOM_SYMBOL', 'CUSTOM_SYMBOL', 'DISPLAY_NAME', 'SEM_SYMBOL_NAME') if n in columns]
     if not all((sid, exchange, segment, symbols)):
         raise ValueError('Instrument master lacks required equity identity columns')
+    # Filter/normalize the master once. Never iterate the full derivatives-heavy
+    # master separately for each requested symbol.
+    norm = lambda key: master[key].astype(str).str.strip().str.upper()
+    mask = norm(exchange).eq('NSE') & norm(segment).isin({'E', 'EQ', 'EQUITY'})
+    if series:
+        mask &= norm(series).isin({'EQ', '', 'NAN'})
+    cash = master.loc[mask, list(dict.fromkeys([sid] + symbols))]
+    by_symbol = {symbol: set() for symbol in SYMBOLS}
+    for column in symbols:
+        values = cash[column].astype(str).str.strip().str.upper()
+        selected = values.isin(by_symbol)
+        for symbol, raw_id in zip(values[selected], cash.loc[selected, sid]):
+            value = str(raw_id).strip().removesuffix('.0')
+            if not value.isdigit() or int(value) <= 0:
+                raise ValueError('Invalid equity security ID')
+            by_symbol[symbol].add(str(int(value)))
     result = {}
     for symbol in SYMBOLS:
-        ids = set()
-        for _, row in master.iterrows():
-            if str(row[exchange]).strip().upper() != 'NSE' or str(row[segment]).strip().upper() not in {'E', 'EQ', 'EQUITY'}:
-                continue
-            if series and str(row[series]).strip().upper() not in {'EQ', '', 'NAN'}:
-                continue
-            if any(str(row[c]).strip().upper() == symbol for c in symbols):
-                value = str(row[sid]).strip().removesuffix('.0')
-                if not value.isdigit() or int(value) <= 0:
-                    raise ValueError('Invalid equity security ID')
-                ids.add(str(int(value)))
+        ids = by_symbol[symbol]
         if len(ids) != 1:
             raise ValueError(f'Expected unique NSE cash mapping for {symbol}: {len(ids)} matches')
         value = ids.pop()
@@ -191,6 +197,14 @@ class EquityQuotes:
         self.ages[str(sid)] = row['received_at_epoch_ms']
         self.counters['quotes'] += 1
         return row
+
+    def accept(self, packet, received_at):
+        """A bad equity observation cannot reconnect the core market socket."""
+        try:
+            return self.parse(packet, received_at)
+        except (ValueError, struct.error, OverflowError, OSError):
+            self.counters['invalid_packets'] += 1
+            return None
 
 
 class EquityWriter:

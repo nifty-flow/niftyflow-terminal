@@ -33,8 +33,11 @@ def event(seq, stream='depth', side='bid', ts=None):
                 security_id='13' if stream == 'spot' else '99', exchange_segment=0 if stream == 'spot' else 2, payload=payload)
 
 
-def handshake(s):
-    s.consume(dict(schema_version=1, event_type='hello', epoch='test', sequence=0))
+def handshake(s, ts=None):
+    s.consume(dict(schema_version=1, event_type='hello', epoch='test', sequence=-1))
+    control = event(0,ts=ts)
+    control.update(stream='control', payload={'state':'RECEIVING'})
+    s.consume(control)
 
 
 def warm(s, ts):
@@ -67,7 +70,7 @@ def test_frames_version_size_eof_and_chunking():
 def test_pair_gap_stale_version_epoch_and_session():
     s, emitted, resets, statuses = subscriber()
     ts = int(time.time()*1000)
-    handshake(s)
+    handshake(s,ts)
     s.consume(event(1, ts=ts), ts)
     assert not emitted
     s.consume(event(2, side='ask', ts=ts), ts)
@@ -81,7 +84,7 @@ def test_pair_gap_stale_version_epoch_and_session():
                 {**event(5, ts=ts), 'exchange_segment':1}):
         with pytest.raises(ValueError): s.consume(bad, ts)
         assert not s.ready
-        handshake(s); warm(s, ts)
+        handshake(s,ts); warm(s, ts)
     # A healthy stream cannot mask stale depth. No post-gap trade enters engines.
     before = len(emitted)
     s.consume(event(5, 'futures', ts=ts+3000), ts+3000)

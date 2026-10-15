@@ -18,6 +18,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from .local_adapter import create_adapter
+from .local_amt_recovery import recover_local_amt
+from .live_broadcast import BoundedBroadcaster
 from datetime import time as dt_time
 MARKET_OPEN, MARKET_CLOSE = dt_time(9, 15), dt_time(15, 40)
 from .amt_context_engine import AMTContextConfig, AMTContextEngineV1
@@ -313,6 +315,9 @@ clients: set[WebSocket] = set()
 clients_lock = asyncio.Lock()
 main_loop: asyncio.AbstractEventLoop | None = None
 adapter: Any = None
+broadcaster: Any = None
+local_amt_previous_engine = None
+local_amt_needs_recovery = True
 
 
 def reset_local_state(reason: str) -> None:
@@ -325,6 +330,7 @@ def reset_local_state(reason: str) -> None:
     global execution_context_engine, major_liquidity_engine, setup_engine, signal_engine
     global analyst_amt_trail
     global local_journal_ready
+    global local_amt_previous_engine, local_amt_needs_recovery
     with state.lock, event_engine_lock, liquidity_zone_lock, event_history_lock:
         book = state.orderbook
         state.orderbook = OrderBookEngine(book.security_id, book.history_size, book.heatmap_levels, book.dom_levels)
@@ -332,7 +338,10 @@ def reset_local_state(reason: str) -> None:
         event_engine = NIFTYFlowEventEngineV1(event_engine.config)
         liquidity_zone_engine = LiquidityZoneEngineV1(liquidity_zone_engine.config)
         feature_engine = UnifiedFeatureEngineV1(feature_engine.config)
+        if amt_context_engine.chart_bars().get('last_input_ts_ms') is not None:
+            local_amt_previous_engine = amt_context_engine
         amt_context_engine = AMTContextEngineV1(amt_context_engine.config)
+        local_amt_needs_recovery = True
         execution_context_engine = ExecutionContextEngineV1(execution_context_engine.config)
         major_liquidity_engine = MajorLiquidityZoneEngineV1(major_liquidity_engine.config)
         setup_engine = SetupEngineV1(setup_engine.config)
@@ -358,23 +367,31 @@ async def broadcast(payload: dict[str, Any]) -> None:
     message = json.dumps(payload, separators=(",", ":"), default=str)
     dead: list[WebSocket] = []
     async with clients_lock:
-        for ws in list(clients):
-            try:
-                await ws.send_text(message)
-            except Exception:
-                dead.append(ws)
+        current = list(clients)
+    async def send(ws):
+        try: await asyncio.wait_for(ws.send_text(message), timeout=.5)
+        except Exception: dead.append(ws)
+    await asyncio.gather(*(send(ws) for ws in current))
+    async with clients_lock:
         for ws in dead:
             clients.discard(ws)
 
 
+async def resync_ui_clients():
+    async with clients_lock:
+        current = list(clients)
+        clients.clear()
+    async def close(ws):
+        try: await asyncio.wait_for(ws.close(code=1013, reason='UI backlog; reconnect for fresh state'), .5)
+        except Exception: pass
+    await asyncio.gather(*(close(ws) for ws in current))
+
+
 def schedule_broadcast(payload: dict[str, Any]) -> None:
-    if main_loop is None or main_loop.is_closed():
+    if broadcaster is None or main_loop is None or main_loop.is_closed():
         return
     try:
-        asyncio.run_coroutine_threadsafe(
-            broadcast(payload),
-            main_loop,
-        )
+        broadcaster.submit(payload)
     except RuntimeError:
         pass
 
@@ -502,9 +519,18 @@ def on_depth(
 
 
 def on_futures(response: dict[str, Any]) -> None:
+    global amt_context_engine, local_amt_needs_recovery
     if FEED_SOURCE == "local":
         response = dict(response)
         response["__replay_timestamp_ms"] = response.pop("__local_received_ts_ms")
+        if local_amt_needs_recovery:
+            root = Path(os.getenv("AMT_HISTORICAL_FUTURES_ROOT", str(Path(os.getenv(
+                "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty")))/"futures_full")))
+            amt_context_engine, recovery = recover_local_amt(amt_context_engine.config, root,
+                int(response["__replay_timestamp_ms"]), local_amt_previous_engine)
+            local_amt_needs_recovery = False
+            with state.lock:
+                state.health['local_amt_recovery'] = recovery
     with state.lock:
         state.health["futures_connected"] = True
         state.health["futures_updates"] += 1
@@ -611,9 +637,10 @@ def on_spot(response: dict[str, Any]) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global main_loop, adapter
+    global main_loop, adapter, broadcaster
 
     main_loop = asyncio.get_running_loop()
+    broadcaster = BoundedBroadcaster(main_loop, broadcast, resync_ui_clients)
     is_open = market_is_open()
 
     with state.lock:
@@ -666,6 +693,7 @@ async def lifespan(app: FastAPI):
 
     if adapter:
         adapter.stop()
+    await broadcaster.stop()
 
     # Cleanly finalize any still-pending events for shutdown diagnostics. These
     # events are not broadcast because the market session is ending.

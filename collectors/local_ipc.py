@@ -214,6 +214,7 @@ class Subscriber:
         self.bootstrap = {}
         self.identities = {}
         self.upstream_state = 'RECOVERING'
+        self.upstream_ts = None
 
     def start(self):
         if not hasattr(socket, 'AF_UNIX'):
@@ -222,6 +223,9 @@ class Subscriber:
 
     def _reset(self, reason):
         self.ready = False; self.sides.clear(); self.freshness.clear(); self.bootstrap.clear(); self.identities.clear()
+        if reason != 'stream_stale':
+            self.upstream_state = 'RECOVERING'
+            self.upstream_ts = None
         self.on_reset(reason)
 
     def consume(self, event, now_ms=None):
@@ -256,12 +260,16 @@ class Subscriber:
         if self.ready and any(now_ms-self.freshness.get(s, 0) > self.max_lag_ms for s in ('depth', 'futures', 'spot')):
             self._reset('stream_stale')
         if stream == 'control':
-            self.upstream_state = payload.get('state', 'DISCONNECTED')
-            state = self.upstream_state
+            if not isinstance(payload, dict): raise ValueError('Invalid upstream health payload')
+            state = payload.get('state', 'DISCONNECTED')
+            if state != 'RECEIVING' and (self.ready or self.freshness): self._reset('upstream')
+            self.upstream_state, self.upstream_ts = state, ts
             if state == 'RECEIVING' and not self.ready: state = 'RECOVERING'
             self.on_status({**payload, 'state':state})
-            if payload.get('state') not in {'RECEIVING'}:
-                if self.ready or self.freshness: self._reset('upstream')
+            return
+        if self.upstream_state != 'RECEIVING' or self.upstream_ts is None or not 0 <= now_ms-self.upstream_ts <= self.max_lag_ms:
+            self.counters['upstream_gated_events'] += 1
+            if self.ready or self.freshness: self._reset('upstream_timeout')
             return
         if stream not in {'depth', 'futures', 'spot', 'equity_quote'} or not isinstance(payload, dict):
             raise ValueError('Unknown IPC stream or payload')
@@ -299,10 +307,20 @@ class Subscriber:
                 return
             updates = list(self.sides.values()) + list(self.bootstrap.values())
             if any(now_ms-e['received_ts_ms'] > self.max_lag_ms for e in updates): return
-            for update in sorted(updates, key=lambda e: e['sequence']): self.on_event(update)
+            for update in sorted(updates, key=lambda e: e['sequence']):
+                self._deliver(update, now_ms if now_ms is not None else None)
             self.ready = True; self.sides.clear(); self.bootstrap.clear()
             return
-        if self.ready: self.on_event(event)
+        if self.ready: self._deliver(event, now_ms)
+
+    def _deliver(self, event, observed_now):
+        started = time.monotonic()
+        self.on_event(event)
+        elapsed = int((time.monotonic()-started)*1000)
+        self.counters['max_callback_ms'] = max(self.counters['max_callback_ms'], elapsed)
+        if elapsed > self.max_lag_ms:
+            self.counters['slow_callbacks'] += 1
+            raise ValueError('Engine callback exceeded freshness budget; resync required')
 
     def run(self):
         failures = 0

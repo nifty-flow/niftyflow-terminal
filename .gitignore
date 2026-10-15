@@ -25,6 +25,7 @@ service-account*.json
 
 # Python environments and caches
 .venv-unified/
+.venv-unified-linux/
 .venv/
 venv/
 __pycache__/

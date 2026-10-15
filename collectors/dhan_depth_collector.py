@@ -52,6 +52,7 @@ EQUITY_THREAD = None
 IPC_PUBLISHER = None
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
 UNIFIED_RETRY = None
+SESSION_STOP_EVENT = threading.Event()
 
 
 def publish_local(stream, payload, received_at, security_id=None, segment=None, source_ts_ms=None):
@@ -1544,7 +1545,11 @@ def force_close_feed(feed_name, feed):
         transport = getattr(ws, "transport", None)
         if transport is not None:
             try:
-                transport.close()
+                loop = getattr(feed, "loop", None)
+                if loop is not None and loop.is_running():
+                    loop.call_soon_threadsafe(transport.close)
+                else:
+                    transport.close()
                 logger.debug("Closed %s WebSocket transport.", feed_name)
             except Exception as exc:
                 logger.debug(
@@ -3219,7 +3224,7 @@ def depth_collector(market):
     }
     feed_key = f"depth_{market.lower()}"
 
-    while not STOP_EVENT.is_set():
+    while not STOP_EVENT.is_set() and not SESSION_STOP_EVENT.is_set():
         if not SESSION_ACTIVE.wait(timeout=1.0):
             continue
 
@@ -3453,7 +3458,7 @@ def combined_market_collector():
     last_diag = time.monotonic()
     feed_key = "combined_market"
 
-    while not STOP_EVENT.is_set():
+    while not STOP_EVENT.is_set() and not SESSION_STOP_EVENT.is_set():
         if not SESSION_ACTIVE.wait(timeout=1.0):
             continue
 
@@ -3515,7 +3520,7 @@ def combined_market_collector():
                     route = market_route(response, MARKETS["NIFTY"]["futures_security_id"],
                                          MARKETS["NIFTY"]["index_security_id"], EQUITY_QUOTES.mapping if EQUITY_QUOTES else {})
                     if route == "equity_quote":
-                        row = EQUITY_QUOTES.parse(response.pop("_wire_packet"), received_at)
+                        row = EQUITY_QUOTES.accept(response.pop("_wire_packet"), received_at)
                         if row is not None:
                             EQUITY_WRITER.put(row)
                             publish_local("equity_quote", row, received_at, row["security_id"], 1, source_ts_ms)
@@ -3543,7 +3548,7 @@ def combined_market_collector():
                     )
                     continue
 
-                if security_id == str(MARKETS["NIFTY"]["futures_security_id"]):
+                if (route == "futures") if UNIFIED_ACTIVE else (security_id == str(MARKETS["NIFTY"]["futures_security_id"])):
                     if packet_type != "full data":
                         continue
                     safe_queue_put(futures_queue, normalized, "futures")
@@ -3556,7 +3561,7 @@ def combined_market_collector():
                         MARKET_STATE[market]["reported_stale_futures"] = False
                     normalized_count += 1
 
-                elif security_id == str(MARKETS["NIFTY"]["index_security_id"]):
+                elif (route == "spot") if UNIFIED_ACTIVE else (security_id == str(MARKETS["NIFTY"]["index_security_id"])):
                     # Official DhanHQ-py returns the type string "Ticker Data".
                     # The previous allow-list accepted only "ticker" and silently
                     # discarded every valid NIFTY index packet, leaving Spot=N/A.
@@ -3611,7 +3616,7 @@ def combined_market_collector():
 
 
 def option_collector():
-    while not STOP_EVENT.is_set():
+    while not STOP_EVENT.is_set() and not SESSION_STOP_EVENT.is_set():
         if not SESSION_ACTIVE.wait(timeout=1.0):
             continue
 
@@ -4605,13 +4610,10 @@ def start_session_feed_threads():
         alive_threads = [thread for thread in SESSION_FEED_THREADS if thread.is_alive()]
 
         if alive_threads:
-            logger.warning(
-                "Session feed threads already running; refusing to start duplicates: %s",
-                [thread.name for thread in alive_threads],
-            )
-            return alive_threads
+            raise RuntimeError("Previous session workers remain alive; refusing stale subscriptions")
 
         SESSION_FEED_THREADS = []
+        SESSION_STOP_EVENT.clear()
 
         collector_threads = []
 
@@ -4665,6 +4667,7 @@ def stop_session_feeds():
 
     # First prevent collectors from creating/reconnecting any new WebSocket.
     SESSION_ACTIVE.clear()
+    SESSION_STOP_EVENT.set()
 
     # Then force-close every currently registered feed. The transport close is
     # intentionally non-blocking and wakes receive() so collector threads can
@@ -4677,7 +4680,7 @@ def stop_session_feeds():
     # Wait for every session collector to unwind, with one shared deadline.
     # This is important: we do not want a previous day's depth thread/socket
     # still alive when the next morning creates a new one.
-    join_deadline = time.monotonic() + 5.0
+    join_deadline = time.monotonic() + FEED_RECEIVE_TIMEOUT_SECONDS + 5.0
     for thread in session_threads:
         remaining = max(0.0, join_deadline - time.monotonic())
         if remaining <= 0.0:
