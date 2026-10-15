@@ -198,7 +198,8 @@ replay or signal rule is changed; the health API adds upstream state/timestamp
 fields solely for operational validation.
 
 Recorded local checks (Windows, Python 3.14.8): `python -m pytest -q`:
-**246 passed, 1 skipped in 22.20 s**; focused deployment suites **56 passed**.
+**251 passed, 1 skipped in 19.73 s** through the actual Git Bash
+`bash deploy.sh --dry-run` entry point; **40 new orchestrator tests** passed.
 `python -m compileall -q backend collectors tools/ops`, `python -m pip check`,
 `python -m tests.smoke_test` and all seven Node `tests/*test.js` suites passed.
 The real Linux verifier passed on WSL Ubuntu/Python 3.12.3: socket permissions,
@@ -207,3 +208,7 @@ slow-consumer isolation and systemd syntax with synthetic paths; zero broker
 imports/connections. The Windows skip is the separate Unix-socket integration;
 this is not an Oracle Python 3.14 service rehearsal. Remote bootstrap, sudo,
 service changes and SSH transfers were tested with mocks, never against the VPS.
+The dry-run returned `STAGED_OFFLINE`, revision
+`1e52a8742baa31cfdfa892c303352aab60ec5cbb`, `vps_modified=false`, and successfully
+checksum-staged both artifacts locally. Later documentation/status bookkeeping
+commits retain the same acceptance requirements.

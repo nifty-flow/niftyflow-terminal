@@ -271,6 +271,8 @@ def deploy(request, settings, template, state):
     revision=request['revision']
     if not re.fullmatch('[0-9a-f]{40}',revision) or request['approval'] != 'cutover:'+revision: raise ValueError('Pinned cutover approval required')
     release.assert_after_market(); preflight(settings,template)
+    state['last_result']='STAGING'
+    save(settings['state_file'],state)
     root=Path(STAGING)/revision
     root.mkdir(mode=0o700,exist_ok=False)
     plan=copy.deepcopy(template); plan['revision']=revision
@@ -329,7 +331,8 @@ def deploy(request, settings, template, state):
         release.transition(plan,'cutover',request['approval'],journal,services)
     except Exception:
         transaction=json.loads(journal.read_text()) if journal.exists() else {}
-        state['last_result']='FAILED_ROLLED_BACK' if transaction.get('status')=='rolled_back' else 'FAILED_SEE_TRANSACTION'
+        state['last_result']=('FAILED_PREVALIDATION' if not journal.exists() else
+                              'FAILED_ROLLED_BACK' if transaction.get('status')=='rolled_back' else 'FAILED_SEE_TRANSACTION')
         save(settings['state_file'],state); raise
     state['deployment']=dict(revision=revision,status='DEPLOYED_AWAITING_LIVE_VALIDATION',feed=services.feed_state,plan=plan,journal=str(journal),previous=state.get('deployment'))
     state['last_result']='DEPLOYED_AWAITING_LIVE_VALIDATION'
@@ -395,7 +398,12 @@ def entry(request):
                 path=Path(STAGING)/('incoming-'+revision); path.mkdir(mode=0o700)
                 os.chown(path,pwd.getpwnam('ubuntu').pw_uid,pwd.getpwnam('ubuntu').pw_gid)
                 result={'incoming':str(path)}
-            elif action=='deploy': result=deploy(request,settings,template,state)
+            elif action=='deploy':
+                try: result=deploy(request,settings,template,state)
+                except Exception:
+                    if state.get('last_result')=='STAGING':
+                        state['last_result']='FAILED_STAGING'; save(state_path,state)
+                    raise
             elif action=='rollback':
                 release.assert_after_market()
                 deployment=rollback_target(state)
