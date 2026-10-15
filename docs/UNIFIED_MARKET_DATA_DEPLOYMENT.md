@@ -1,3 +1,5 @@
+> Unified One-Command Deployment V1: use [ONE_COMMAND_DEPLOYMENT.md](ONE_COMMAND_DEPLOYMENT.md). The unified deploy.sh dispatcher replaces the earlier refusal/manual entry points; all live-validation acceptance gates remain in force.
+
 > Current hardening acceptance: [UNIFIED_HARDENING_ACCEPTANCE.md](UNIFIED_HARDENING_ACCEPTANCE.md). Its regression matrix, isolated workflow, rollback and NO-GO gates supersede conflicting statements below. Earlier test counts and AMT/Linux limitations below describe the pre-hardening candidate, not current verification.
 
 # Unified market data deployment candidate
