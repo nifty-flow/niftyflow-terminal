@@ -1,3 +1,5 @@
+> Current hardening acceptance: [UNIFIED_HARDENING_ACCEPTANCE.md](UNIFIED_HARDENING_ACCEPTANCE.md). Its regression matrix, isolated workflow, rollback and NO-GO gates supersede conflicting statements below. Earlier test counts and AMT/Linux limitations below describe the pre-hardening candidate, not current verification.
+
 # Unified market data candidate verification and change manifest
 
 Date: 2026-10-15. Branch: `feature/unified-dhan-market-data`.

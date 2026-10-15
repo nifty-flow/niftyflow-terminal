@@ -1,3 +1,5 @@
+> Current hardening acceptance: [UNIFIED_HARDENING_ACCEPTANCE.md](UNIFIED_HARDENING_ACCEPTANCE.md). Its regression matrix, isolated workflow, rollback and NO-GO gates supersede conflicting statements below. Earlier test counts and AMT/Linux limitations below describe the pre-hardening candidate, not current verification.
+
 # Local market event protocol v1
 
 Implemented in `collectors/local_ipc.py`; transport has no Dhan imports.
