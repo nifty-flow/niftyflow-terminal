@@ -1,5 +1,35 @@
 # Unified market data: preliminary contract audit
 
+## SDK prerequisite resolved (continuation)
+
+The supplied production manifest identifies SDK **2.2.0**, not the terminal
+deployment lock's 2.3.0. An isolated Python 3.14 development installation of the
+PyPI 2.2.0 artifact matches all three manifest file sizes and SHA-256 hashes.
+`tests/unified_sdk_test.py` verifies every supplied class/method signature and
+mode constant and exercises actual subscription methods with a mocked socket.
+Four tests passed. The historical blocker description below is retained as the
+record of commit 4b4a396, rather than a current SDK blocker.
+
+Inspected SDK methods: `validate_and_process_tuples`, `subscribe_instruments`,
+`get_exchange_segment`, `process_data`, `process_ticker`, `process_quote`,
+`process_full`, `process_prev_close`, `connect`, `get_instrument_data`.
+V2 accepts uniform three-element tuples with different request modes, groups by
+15/17/21, converts segment 1 (`MarketFeed.NSE`, no `NSE_EQ` constant) to `NSE_EQ`,
+and sends separate JSON requests on the same socket in batches <=100. Receive
+dispatch is by response code 2/4/8/6, independent of subscription group.
+Source: PyPI `dhanhq==2.2.0`; upstream reference:
+https://github.com/dhan-oss/DhanHQ-py/blob/v2.2.0/src/dhanhq/marketfeed.py
+(the installed artifact hash is authoritative for these tests).
+
+SDK Quote decoding rounds floats to two-decimal strings and converts LTT to a
+display time. The existing constituent schema retains float32 precision and
+epoch-derived IST timestamps, so equity routing must preserve raw binary bytes
+instead of deriving storage rows from the SDK display dictionary. The SDK raises
+on short packets and only dispatches the first packet of a buffer; unified mode
+must bound/check framing explicitly. FullDepth's file hash was not included in
+the supplied manifest; depth parser behavior still needs independent fixtures.
+Live server acceptance remains unverified and requires explicit smoke-test approval.
+
 Date: 2026-10-15. Baseline VERSION: `0.15.4.3-phase10-4-3-historical-liquidity`.
 Branch: `feature/unified-dhan-market-data`.
 
