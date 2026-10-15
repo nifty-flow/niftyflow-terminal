@@ -1,5 +1,14 @@
 # Unified market data: preliminary contract audit
 
+## Current candidate
+
+Stages B-E now have an opt-in source implementation, synthetic contract tests,
+candidate dependency/config/systemd templates and deployment/rollback guides.
+See [verification and change manifest](UNIFIED_MARKET_DATA_VERIFICATION.md) and
+[protocol](UNIFIED_MARKET_DATA_PROTOCOL.md) for current status and limitations.
+No production deployment or live compatibility claim is made. Historical Stage A
+findings below describe the earlier audit commit, not the current implementation.
+
 ## SDK prerequisite resolved (continuation)
 
 The supplied production manifest identifies SDK **2.2.0**, not the terminal
@@ -33,7 +42,7 @@ Live server acceptance remains unverified and requires explicit smoke-test appro
 Date: 2026-10-15. Baseline VERSION: `0.15.4.3-phase10-4-3-historical-liquidity`.
 Branch: `feature/unified-dhan-market-data`.
 
-## Status and blocking prerequisite
+## Historical status and blocking prerequisite (4b4a396)
 
 Implementation is **incomplete**. Stage A is a preliminary source audit, not a
 completed packet/schema certification. Stage B is blocked on verification of the

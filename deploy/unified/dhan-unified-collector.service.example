@@ -1,0 +1,25 @@
+# TEMPLATE ONLY. Do not enable alongside dhan-collector.service.
+# Replace every /REPLACE path and confirm ubuntu user/shared group membership.
+[Unit]
+Description=NIFTYFlow unified Dhan acquisition (candidate)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=niftyflow-feed
+WorkingDirectory=/REPLACE_WITH_REVIEWED_CHECKOUT
+EnvironmentFile=/REPLACE_WITH_PROTECTED_CONFIG/collector.env
+ExecStart=/REPLACE_WITH_CANDIDATE_VENV/bin/python -u /REPLACE_WITH_REVIEWED_CHECKOUT/collectors/dhan_depth_collector.py
+RuntimeDirectory=niftyflow-feed
+RuntimeDirectoryMode=0750
+UMask=0007
+KillSignal=SIGINT
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=60
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -279,3 +279,11 @@ python -m py_compile backend/*.py
 ```
 
 The Feature Engine adds no profitability claim. The `MARKET_SIDE_EXIT_OR_CROSS_LIKELY` multi-session result remains an offline research candidate and is not automatically promoted into a live signal feature: that offline exit classification is not yet emitted by the live engine as a finalized event.
+## Unified market data candidate
+
+The `feature/unified-dhan-market-data` branch includes opt-in unified Dhan
+acquisition and a credential-free local terminal feed. This is not deployed or
+production-ready. See [verification](docs/UNIFIED_MARKET_DATA_VERIFICATION.md),
+[deployment](docs/UNIFIED_MARKET_DATA_DEPLOYMENT.md), and
+[rollback](docs/UNIFIED_MARKET_DATA_ROLLBACK.md) before enabling it. Existing
+collector feature flags default off; analytical engine and replay rules are unchanged.

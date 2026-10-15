@@ -1,0 +1,21 @@
+# TEMPLATE ONLY. Use one uvicorn worker; each worker owns an analytical state.
+[Unit]
+Description=NIFTYFlow terminal using local market events
+After=network.target dhan-unified-collector.service
+# Deliberately no Requires/PartOf/BindsTo: terminal restarts cannot restart acquisition.
+
+[Service]
+Type=simple
+User=ubuntu
+Group=niftyflow-feed
+WorkingDirectory=/REPLACE_WITH_REVIEWED_CHECKOUT
+EnvironmentFile=/REPLACE_WITH_PROTECTED_CONFIG/terminal.env
+ExecStart=/REPLACE_WITH_CANDIDATE_VENV/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8090 --workers 1
+UMask=0007
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

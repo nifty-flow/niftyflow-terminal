@@ -1,5 +1,19 @@
 # NIFTYFlow collectors
 
+The feature branch now includes an **opt-in candidate implementation**, not an
+approved production replacement. `UNIFIED_EQUITIES_ENABLED=1` extends the existing
+market socket; `UNIFIED_IPC_ENABLED=1` publishes local events. Both default off.
+SDK 2.2.0 client contracts match the supplied production manifest and are tested
+with mocked sockets. Preserve absolute data/config/lock paths when running from
+a new checkout. Never import collector modules during offline checks because
+their baseline module initialization loads environment configuration.
+
+Use [candidate deployment](../docs/UNIFIED_MARKET_DATA_DEPLOYMENT.md),
+[rollback](../docs/UNIFIED_MARKET_DATA_ROLLBACK.md),
+[protocol](../docs/UNIFIED_MARKET_DATA_PROTOCOL.md), and
+[verification](../docs/UNIFIED_MARKET_DATA_VERIFICATION.md).
+The original standalone constituents collector remains unchanged for rollback.
+
 This directory contains development baselines for the proposed **unified Dhan market-data infrastructure**. The scripts are not yet an approved replacement for the currently running VPS collector.
 
 ## Baseline scripts

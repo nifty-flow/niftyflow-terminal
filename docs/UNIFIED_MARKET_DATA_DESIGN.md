@@ -1,6 +1,6 @@
 # NIFTYFlow — Unified Dhan Market-Data Architecture
 
-**Status:** Proposed; not implemented or deployed. **Baseline:** NIFTYFlow v0.15.4.3. **Work branch:** `feature/unified-dhan-market-data`. **Priority:** live-feed reliability before continuing Phase 9 strategy validation.
+**Status:** Candidate implementation with offline validation; not deployed or production-ready. Linux Unix-socket verification, explicit approved live smoke test and full next-session validation remain required. See `UNIFIED_MARKET_DATA_VERIFICATION.md`. **Baseline:** NIFTYFlow v0.15.4.3. **Work branch:** `feature/unified-dhan-market-data`. **Priority:** live-feed reliability before continuing Phase 9 strategy validation.
 
 ## 1. Problem statement and observed evidence
 
