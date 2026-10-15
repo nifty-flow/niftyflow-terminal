@@ -126,7 +126,7 @@ def test_market_closed_is_not_an_excuse_for_missing_application_or_local_mode():
 
 @pytest.mark.parametrize('fault',['missing_tool','permissions','missing_group'])
 def test_preflight_stops_without_service_changes(monkeypatch,fault):
-    p=plan(); settings=dict(collector_env=p['paths']['COLLECTOR_ENV_FILE'],terminal_env='/protected/terminal.env',state_file='/protected/state.json')
+    p=plan(); settings=dict(plan_template='/protected/layout.json',collector_env=p['paths']['COLLECTOR_ENV_FILE'],terminal_env='/protected/terminal.env',state_file='/protected/state.json',persistent_paths={k:'/original/'+k for k in ('state','replay_cache','logs')},terminal_paths={k:'/original/'+k for k in ('PAPER_SIGNAL_JOURNAL_ROOT','NIFTY_DATA_ROOT','ANALYST_AMT_TRAIL_ROOT')})
     monkeypatch.setattr(release,'verify_lock_identity',Mock())
     runner=Mock(side_effect=FileNotFoundError('missing') if fault=='missing_tool' else None)
     monkeypatch.setattr(remote,'command',runner)
@@ -231,7 +231,9 @@ def test_closed_market_still_rejects_stale_or_missing_ipc_heartbeat():
 def test_application_validation_failure_fails_closed(monkeypatch,failure):
     services=remote.ManagedServices(plan(),{},'/unused')
     monkeypatch.setattr(services,'active',lambda name:True)
-    monkeypatch.setattr(remote.time,'sleep',lambda seconds:None)
+    clock=[0.0]
+    monkeypatch.setattr(remote.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(remote.time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds))
     monkeypatch.setattr(remote,'command',lambda args:'1' if args[2]==plan()['collector_service'] else '2')
     old_resolve=Path.resolve
     def resolved(path,*args,**kwargs):
@@ -243,9 +245,9 @@ def test_application_validation_failure_fails_closed(monkeypatch,failure):
     monkeypatch.setattr(remote,'check_ipc',ipc)
     monkeypatch.setattr(remote,'check_process_owners',Mock())
     monkeypatch.setattr(remote,'get_json',Mock(side_effect=OSError('API unavailable')))
-    assert not services.local_health()
-    assert ipc.call_count==40
-    if failure=='api': assert remote.get_json.call_count==40
+    assert not services._health_loop()
+    assert clock[0]==120 and ipc.call_count==240
+    if failure=='api': assert remote.get_json.call_count==240
 
 
 @pytest.mark.parametrize('upgrade',[False,True])
@@ -310,7 +312,9 @@ def test_remote_errors_are_actionable_without_echoing_stderr(monkeypatch,structu
 def test_market_closed_requires_complete_browser_and_ipc_acceptance(monkeypatch,bad_endpoint):
     services=remote.ManagedServices(plan(),{},'/unused')
     monkeypatch.setattr(services,'active',lambda name:True)
-    monkeypatch.setattr(remote.time,'sleep',lambda seconds:None)
+    clock=[0.0]
+    monkeypatch.setattr(remote.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(remote.time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds))
     monkeypatch.setattr(remote,'command',lambda args:'1' if args[2]==plan()['collector_service'] else '2')
     old_resolve=Path.resolve
     def resolved(path,*args,**kwargs):
@@ -332,5 +336,5 @@ def test_market_closed_requires_complete_browser_and_ipc_acceptance(monkeypatch,
         def __exit__(self,*args): pass
         def read(self,size): return b'' if bad_endpoint=='/' else b'<!DOCTYPE html><html></html>'
     monkeypatch.setattr(remote.urllib.request,'urlopen',lambda *args,**kwargs:Page())
-    assert services.local_health() is (bad_endpoint is None)
+    assert services._health_loop() is (bad_endpoint is None)
     assert '/api/events' in seen

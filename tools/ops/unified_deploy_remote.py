@@ -4,6 +4,7 @@ Never imports broker SDKs or reads credential-file contents. Tests inject all
 system interactions. Only explicit entry() actions can mutate the host.
 """
 import copy
+from contextvars import ContextVar
 try:
     import fcntl
     import grp
@@ -27,16 +28,81 @@ SERVICES = ('dhan-collector.service','niftyflow.service','nifty-constituents-col
 STAGING = '/home/ubuntu/trading-bot/unified-staging'
 CONFIG_ROOT = Path('/etc/niftyflow-deploy')
 UNIT_ROOT = Path('/etc/systemd/system')
+HEALTH_STARTUP_SECONDS = 120
+HEALTH_DEADLINE = ContextVar('health_deadline', default=None)
+
+
+def io_timeout(normal):
+    deadline=HEALTH_DEADLINE.get()
+    if deadline is None: return normal
+    remaining=deadline-time.monotonic()
+    if remaining<=0: raise TimeoutError('Startup validation deadline expired')
+    return min(normal,remaining)
 
 
 def command(args, **kwargs):
-    return subprocess.run(args,check=True,capture_output=True,text=True,timeout=120,**kwargs).stdout.strip()
+    normal=kwargs.pop('timeout',120)
+    if HEALTH_DEADLINE.get() is not None: normal=min(normal,5)
+    timeout=io_timeout(normal)
+    return subprocess.run(args,check=True,capture_output=True,text=True,timeout=timeout,**kwargs).stdout.strip()
 
 
 def absolute(value):
     if not isinstance(value,str) or not re.fullmatch(r'/[A-Za-z0-9_./-]+',value) or '..' in Path(value).parts or 'REPLACE' in value or value == '/':
         raise ValueError('Resolved safe absolute path required')
     return Path(value)
+
+
+def validate_settings(settings,plan):
+    if settings.get('logging','legacy') not in ('legacy','journald'):
+        raise ValueError('Unsupported logging configuration')
+    persistent={'state','replay_cache'} if settings.get('logging')=='journald' else {'state','replay_cache','logs'}
+    if set(settings['persistent_paths'])!=persistent:
+        raise ValueError('Explicit existing persistent paths required; journald needs no logs directory')
+    if set(settings['terminal_paths'])!={'PAPER_SIGNAL_JOURNAL_ROOT','NIFTY_DATA_ROOT','ANALYST_AMT_TRAIL_ROOT'}:
+        raise ValueError('Explicit terminal persistence paths required')
+    for path in [settings[k] for k in ('plan_template','collector_env','terminal_env','state_file')]+list(settings['persistent_paths'].values())+list(settings['terminal_paths'].values()):
+        absolute(path)
+    if settings['collector_env']!=plan['paths']['COLLECTOR_ENV_FILE']:
+        raise ValueError('Collector must use the original protected environment')
+    setup=settings.get('paper_journal_setup')
+    if setup is not None:
+        expected=absolute(plan['paths']['COLLECTOR_DATA_ROOT'])/'niftyflow'/'paper_journal'
+        if setup.get('create_if_missing') is not True or absolute(settings['terminal_paths']['PAPER_SIGNAL_JOURNAL_ROOT'])!=expected:
+            raise ValueError('Only the explicitly approved paper journal can be provisioned')
+        roots=setup.get('legacy_roots')
+        if not isinstance(roots,list) or len(roots)!=1 or absolute(roots[0])!=absolute(settings['terminal_paths']['NIFTY_DATA_ROOT'])/'paper_signals':
+            raise ValueError('Original public journal root must be checked; no implicit relocation')
+    return settings
+
+
+def check_journal_setup(settings,plan):
+    setup=settings.get('paper_journal_setup')
+    if setup is None: return
+    validate_settings(settings,plan)
+    target=absolute(settings['terminal_paths']['PAPER_SIGNAL_JOURNAL_ROOT'])
+    if not absolute(plan['paths']['COLLECTOR_DATA_ROOT']).is_dir():
+        raise ValueError('Verified collector data root must already exist')
+    for path in (absolute(plan['paths']['COLLECTOR_DATA_ROOT']),target.parent,target):
+        if path.is_symlink(): raise ValueError('Paper journal path must not traverse symlinks')
+        if path.exists() and not path.is_dir(): raise ValueError('Paper journal path must be a directory')
+    for name in setup['legacy_roots']:
+        legacy=absolute(name)
+        if legacy!=target and (legacy.is_symlink() or (legacy.exists() and any(legacy.iterdir()))):
+            raise ValueError('Existing legacy journal records require explicit reconciliation; nothing will be moved')
+
+
+def provision_journal(settings,plan):
+    check_journal_setup(settings,plan)
+    if settings.get('paper_journal_setup') is None: return []
+    target=absolute(settings['terminal_paths']['PAPER_SIGNAL_JOURNAL_ROOT'])
+    created=[]
+    for path in (target.parent,target):
+        if not path.exists():
+            path.mkdir(mode=0o750)
+            os.chown(path,pwd.getpwnam('ubuntu').pw_uid,grp.getgrnam('niftyflow-feed').gr_gid)
+            created.append(str(path))
+    return created
 
 
 def public_config(path):
@@ -59,7 +125,7 @@ def service_states():
 
 
 def as_user(code, *args):
-    return command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-c',code,*map(str,args)])
+    return command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-c',code,*map(str,args)],timeout=5)
 
 
 def check_process_owners():
@@ -75,6 +141,7 @@ def check_process_owners():
 
 def preflight(settings, plan):
     release.validate_plan(plan); release.verify_lock_identity(plan)
+    validate_settings(settings,plan); check_journal_setup(settings,plan)
     if settings['collector_env'] != plan['paths']['COLLECTOR_ENV_FILE']:
         raise ValueError('Collector must use the original protected environment')
     if tuple(plan[k] for k in ('legacy_collector_service','legacy_terminal_service','constituents_service','collector_service','terminal_service')) != SERVICES:
@@ -101,10 +168,6 @@ def preflight(settings, plan):
         as_user('import os,sys; p=sys.argv[1]; assert os.path.isdir(p) and os.access(p,os.R_OK|os.W_OK|os.X_OK)',path)
     for name in ('collector_env','terminal_env'):
         as_user('import os,sys; assert os.access(sys.argv[1],os.R_OK)',settings[name])
-    if set(settings['terminal_paths']) != {'PAPER_SIGNAL_JOURNAL_ROOT','NIFTY_DATA_ROOT','ANALYST_AMT_TRAIL_ROOT'}:
-        raise ValueError('Explicit persistent research paths required')
-    if set(settings['persistent_paths']) != {'state','replay_cache','logs'}:
-        raise ValueError('Explicit original state/replay_cache/logs paths required')
     states=service_states()
     if any(s['enabled'] not in ('enabled','disabled','', 'not-found') for s in states.values()):
         raise ValueError('Masked/static/linked units require operator review')
@@ -113,9 +176,12 @@ def preflight(settings, plan):
 
 
 def get_json(path):
-    with urllib.request.urlopen('http://127.0.0.1:8090'+path,timeout=2) as response:
+    with urllib.request.urlopen('http://127.0.0.1:8090'+path,timeout=io_timeout(2)) as response:
         if response.status != 200: raise ValueError('Application endpoint failed')
-        return json.load(response)
+        body=response.read(2*1024*1024+1)
+        io_timeout(2)
+        if len(body)>2*1024*1024: raise ValueError('Oversized application health response')
+        return json.loads(body)
 
 
 def validate_health(health):
@@ -163,6 +229,17 @@ class ManagedServices(release.SystemServices):
     def __init__(self, plan, settings, rendered):
         self.plan,self.settings,self.rendered=plan,settings,Path(rendered)
 
+    def active(self,name):
+        return subprocess.run(['systemctl','is-active','--quiet',name],capture_output=True,timeout=io_timeout(5)).returncode==0
+
+    def action(self,action,name):
+        if action=='stop' and command(['systemctl','show',name,'-p','LoadState','--value'])=='not-found':
+            state=command(['systemctl','show',name,'-p','ActiveState','--value'])
+            pid=command(['systemctl','show',name,'-p','MainPID','--value'])
+            if state!='inactive' or pid!='0': raise RuntimeError('Absent unit has ambiguous process state')
+            return  # Failed first install: no unit/process exists to stop.
+        return super().action(action,name)
+
     def snapshot_configuration(self, record):
         record['unit_backup']={name:(UNIT_ROOT/name).read_text() if (UNIT_ROOT/name).exists() else None for name in SERVICES[3:]}
         record['unit_metadata']={name:dict(mode=(UNIT_ROOT/name).stat().st_mode & 0o777,
@@ -181,7 +258,9 @@ class ManagedServices(release.SystemServices):
         for name in SERVICES[3:]: command(['systemctl','enable',name])
 
     def restore_configuration(self, record):
-        for name in SERVICES[3:]: command(['systemctl','disable',name])
+        for name in SERVICES[3:]:
+            if (UNIT_ROOT/name).exists() or command(['systemctl','show',name,'-p','LoadState','--value'])!='not-found':
+                command(['systemctl','disable',name])
         for name,content in record['unit_backup'].items():
             target=UNIT_ROOT/name
             if target.is_symlink(): raise ValueError('Refusing unit symlink')
@@ -214,7 +293,38 @@ class ManagedServices(release.SystemServices):
                 if self.plan['collector_service'] not in command(['systemctl','show',name,'-p','After','--value']): raise ValueError('Missing service ordering')
 
     def local_health(self):
-        for _ in range(40):
+        # Isolate all probes in a disposable process. A trickling HTTP response
+        # or blocked syscall cannot outlive the controller's startup allowance.
+        deadline=time.monotonic()+HEALTH_STARTUP_SECONDS
+        worker='''import sys,json
+request=json.load(sys.stdin)
+sys.path.insert(0,request['source'])
+from tools.ops.unified_deploy_remote import ManagedServices
+service=ManagedServices(request['plan'],request['settings'],request['rendered'])
+accepted=service._health_loop(deadline=request['deadline'])
+print(json.dumps(dict(accepted=accepted,feed=getattr(service,'feed_state',None))))
+'''
+        request=dict(source=self.plan['collector_release'],plan=self.plan,settings=self.settings,rendered=str(self.rendered),deadline=deadline)
+        try:
+            result=subprocess.run([sys.executable,'-B','-c',worker],input=json.dumps(request),capture_output=True,text=True,
+                                  check=True,timeout=max(.001,deadline-time.monotonic()))
+            payload=json.loads(result.stdout)
+            if payload.get('accepted') is not True or time.monotonic()>=deadline: return False
+            if payload.get('feed') not in ('MARKET_CLOSED','RECEIVING'): return False
+            self.feed_state=payload['feed']
+            return True
+        except (OSError,ValueError,subprocess.SubprocessError): return False
+
+    def _health_loop(self,deadline=None):
+        deadline=deadline if deadline is not None else time.monotonic()+HEALTH_STARTUP_SECONDS
+        token=HEALTH_DEADLINE.set(deadline)
+        try:
+            return self._health_until(deadline)
+        finally:
+            HEALTH_DEADLINE.reset(token)
+
+    def _health_until(self,deadline):
+        while time.monotonic()<deadline:
             try:
                 for role in ('collector','terminal'):
                     name=self.plan[role+'_service']
@@ -225,10 +335,12 @@ class ManagedServices(release.SystemServices):
                 self.feed_state=validate_health(get_json('/health'))
                 for endpoint in ('/api/market-state','/api/amt-context','/api/events'):
                     if not isinstance(get_json(endpoint),dict): raise ValueError('Browser API invalid')
-                with urllib.request.urlopen('http://127.0.0.1:8090/',timeout=2) as response:
+                with urllib.request.urlopen('http://127.0.0.1:8090/',timeout=io_timeout(2)) as response:
                     if response.status != 200 or b'<html' not in response.read(4096).lower(): raise ValueError('Browser page unavailable')
+                io_timeout(2)
                 return True
-            except (OSError,ValueError,subprocess.SubprocessError): time.sleep(.5)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                time.sleep(min(.5,max(0,deadline-time.monotonic())))
         return False
 
 
@@ -236,28 +348,30 @@ def bootstrap(request):
     if request['approval'] != 'bootstrap:niftyflow-unified-v1': raise ValueError('Bootstrap approval required')
     settings,plan=request['settings'],request['plan']
     release.validate_plan(plan); release.verify_lock_identity(plan)
+    validate_settings(settings,plan); check_journal_setup(settings,plan)
     config=absolute(request['config'])
     if config.exists(): raise ValueError('Bootstrap already exists; refusing overwrite')
     if config.parent != CONFIG_ROOT: raise ValueError('Unexpected protected configuration directory')
     if settings['plan_template'] != str(config.parent/'layout.json') or settings['state_file'] != str(config.parent/'state.json') or settings['terminal_env'] != str(config.parent/'terminal.env'):
         raise ValueError('Unexpected bootstrap config locations')
     if settings['collector_env'] != plan['paths']['COLLECTOR_ENV_FILE']: raise ValueError('Use original protected collector environment')
-    if set(settings['terminal_paths']) != {'PAPER_SIGNAL_JOURNAL_ROOT','NIFTY_DATA_ROOT','ANALYST_AMT_TRAIL_ROOT'} or set(settings['persistent_paths']) != {'state','replay_cache','logs'}:
-        raise ValueError('Explicit original persistent paths required')
     # Do not overwrite any existing config, data or credential file.
     if config.parent.exists(): raise ValueError('Existing config directory requires operator review')
     for path in [*settings['persistent_paths'].values(),*settings['terminal_paths'].values()]:
+        if settings.get('paper_journal_setup') and path==settings['terminal_paths']['PAPER_SIGNAL_JOURNAL_ROOT']:
+            continue
         if not absolute(path).is_dir(): raise ValueError('Original persistent directory missing')
     try: grp.getgrnam('niftyflow-feed')
     except KeyError: command(['groupadd','--system','niftyflow-feed'])
     command(['usermod','-a','-G','niftyflow-feed','ubuntu'])
+    created=provision_journal(settings,plan)
     config.parent.mkdir(mode=0o750); os.chown(config.parent,0,grp.getgrnam('niftyflow-feed').gr_gid)
     save(config,settings); save(settings['plan_template'],plan)
     terminal='NIFTYFLOW_FEED_SOURCE=local\nNIFTYFLOW_IPC_PATH=/run/niftyflow-feed/market.sock\n'
     for key,value in settings['terminal_paths'].items(): terminal+=key+'='+str(absolute(value))+'\n'
     path=Path(settings['terminal_env']); path.write_text(terminal); path.chmod(0o640); os.chown(path,0,grp.getgrnam('niftyflow-feed').gr_gid)
     Path(STAGING).mkdir(exist_ok=True,mode=0o700)
-    return dict(state='BOOTSTRAPPED',services_modified=False,next='--preflight')
+    return dict(state='BOOTSTRAPPED',services_modified=False,created_persistence_dirs=created,next='--preflight')
 
 
 def uploaded_manifest(incoming,role,revision):

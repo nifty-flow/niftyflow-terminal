@@ -29,9 +29,15 @@ and `deploy/unified/layout.json.example` to ignored `.deploy-layout.json`. Suppl
   their separate environments. The known staged revision is
   `c855ac63e0f31cb43e6027353b29949282f0b214`; confirm its actual directory rather
   than infer it. Both staged environments must remain untouched.
-* Existing state, replay_cache and logs directories, and the three explicit
-  terminal journal/data/AMT-trail paths. These must already exist and be readable
-  and writable by ubuntu with the shared feed group. No data migration occurs.
+* Existing state and replay_cache directories, and the explicit terminal
+  data/AMT-trail paths. Set `logging=journald`; no filesystem logs path or logs
+  symlink is needed. Existing paths must be readable and writable by ubuntu.
+  No data migration occurs.
+* The approved paper root may be `COLLECTOR_DATA_ROOT/niftyflow/paper_journal`.
+  `paper_journal_setup.create_if_missing=true` explicitly authorizes its later
+  creation by bootstrap. List the original `NIFTY_DATA_ROOT/paper_signals` in
+  `legacy_roots`. Bootstrap refuses a nonempty legacy journal and never moves
+  records, follows journal symlinks or truncates an existing destination.
 * `collector_env` must point at the original protected collector dotenv file.
   Only its metadata is inspected; bootstrap never reads or copies its contents.
   The new terminal environment is generated with local mode and persistence
@@ -53,13 +59,21 @@ bash deploy.sh --bootstrap
 bash deploy.sh --preflight
 ```
 
-Bootstrap creates the system group if missing, adds ubuntu, installs root-owned
+Bootstrap creates the system group if missing, adds ubuntu, creates only the
+explicitly approved paper-journal directory/parent when missing, installs root-owned
 non-secret deployment settings/layout plus a group-readable credential-free
 terminal environment, and prepares staging. Systemd creates the runtime directory
 on collector start. Bootstrap does not stop/start/enable services, read credentials,
 overwrite an existing protected configuration directory, or deploy an application.
 Remove the bootstrap approval afterwards. A partial bootstrap fails closed and
 requires operator inspection; there is no delete/retry fallback.
+
+Bootstrap is the **first command that modifies the VPS**. It does not stop the
+original collector. `--preflight` is read-only and runs after bootstrap. The
+ordinary deployment command is the command that eventually stops the original
+collector, after both roles are staged/prevalidated and revision-specific
+after-hours cutover approval has been supplied. Creating the paper directory
+does not create a signal record; the application journal remains append-only.
 
 SSH must already work and ubuntu must have non-interactive sudo permission for
 `/home/ubuntu/miniconda/bin/python`. This executes the reviewed release controller
@@ -117,6 +131,13 @@ Validation checks effective interpreter/workdir/user/group/order, positive PIDs
 with the correct process working directories, an IPC hello under the real service
 identity, socket owner/group/mode 0660, a control heartbeat no older than 2,500 ms,
 local `/health`, browser HTML and `/api/market-state`, `/api/amt-context`, `/api/events`.
+Cold startup has a bounded 120-second allowance in a disposable validation
+process. Each probe is capped by its normal timeout and remaining budget;
+subprocess probes also have a five-second ceiling. The controller kills a
+blocked validation worker on timeout, and rejects results arriving after its
+deadline. The 2,500 ms heartbeat/data freshness limits remain unchanged. This
+replaces the former 40 retries with nominal 20 seconds of sleep, whose actual
+duration was not bounded by 20 seconds.
 Original Parquet/research destinations must exist and be writable; no sample
 Parquet is written. Market-open acceptance also requires ready paired data,
 RECEIVING upstream state, and fresh depth/futures/spot timestamps. Outside market
@@ -212,3 +233,53 @@ The dry-run returned `STAGED_OFFLINE`, revision
 `1e52a8742baa31cfdfa892c303352aab60ec5cbb`, `vps_modified=false`, and successfully
 checksum-staged both artifacts locally. Later documentation/status bookkeeping
 commits retain the same acceptance requirements.
+
+## Approved finalization after baseline 1dd8611
+
+Use the updated feature-branch HEAD containing the finalization changes; the
+original 1dd8611 does not contain journald-only settings, approved journal
+provisioning or the bounded cold-start worker. The ignored local files remain
+outside every release archive. A verified older staged revision in the layout is
+the baseline anchor, not the revision chosen for the next deployment: packaging
+uses current committed HEAD and retains the older runtime.
+
+The finalized profile uses a local SSH alias referencing the existing key,
+`logging=journald`, state/replay-cache links only, and an explicitly approved
+`COLLECTOR_DATA_ROOT/niftyflow/paper_journal`. The paper-journal class accepts this
+absolute root and appends `YYYY-MM-DD.jsonl` observations without changing the
+schema or loading/moving files from another root. Provisioning refuses a nonempty
+legacy root; it creates only the approved missing directory and its `niftyflow`
+parent, owner ubuntu/shared group, mode 0750. Existing directories and records
+are not chmodded, rewritten or migrated.
+
+Bootstrap has an explicit local bootstrap approval token. Deployment retains its
+separate interactive `cutover:CURRENT_HEAD` approval and after-hours checks;
+bootstrap approval does not authorize a service cutover. From Windows Git Bash:
+
+```bash
+cd /d/Projects/Trading/niftyflow-terminal
+bash deploy.sh --bootstrap  # FIRST VPS changes: group/config/approved journal setup; collector keeps running
+bash deploy.sh --preflight  # read-only, after successful bootstrap
+bash deploy.sh             # full release; STOPS original collector only at approved, prevalidated cutover
+```
+
+The 120-second worker uses the configured Miniconda interpreter and only imports
+the release-controller module, never the application or a broker SDK. Its probes
+use local IPC/HTTP and systemd/process metadata. HTTP responses are size-bounded;
+every command/HTTP timeout is clamped by the remaining deadline. The parent
+enforces a hard timeout even if a response trickles or a probe fails to return.
+No late success or stale heartbeat is accepted. Failed first installation also
+handles absent candidate units safely: only a proven not-found/inactive/zero-PID
+unit can be treated as already stopped; ambiguous process state remains a blocker.
+
+Finalization verification: **270 Python tests passed, 1 Windows Unix-socket skip**
+in 21.98 s. Focused deployment suites: **71 passed**. Added regressions cover
+45-second cold startup, deadline expiry, stale/wrong-source rejection, remaining
+I/O budgets, actual validation-worker termination, context cleanup, journald
+schema, missing-unit rollback, approved journal creation, legacy-record refusal,
+symlink refusal and append/deduplication preservation. Compilation, pip check,
+smoke, seven JS suites and real WSL Linux IPC/systemd syntax checks also passed.
+Oracle inspection was read-only; actual unit installation, runtime socket/group
+permissions after bootstrap, service cutover and live feed behavior remain
+operational validation steps. READY for operator bootstrap is not a production
+market-data readiness certification.
