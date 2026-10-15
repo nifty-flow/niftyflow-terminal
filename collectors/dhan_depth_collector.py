@@ -1,0 +1,4761 @@
+import asyncio
+import contextlib
+import fcntl
+import io
+from io import BytesIO
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from datetime import datetime, time as dt_time, timedelta, timezone
+from itertools import count
+from pathlib import Path
+from queue import Empty, Full, Queue
+
+import pandas as pd
+import pyotp
+import requests
+from dotenv import load_dotenv
+from dhanhq import DhanContext, FullDepth, MarketFeed
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
+NSE_HOLIDAY_FILE = BASE_DIR / "nse_holidays.json"
+
+# Load environment variables before evaluating configuration values.
+load_dotenv(ENV_FILE)
+
+DATA_ROOT = BASE_DIR / "data"
+
+# Dhan publishes the instrument master with current Security IDs.  We use it
+# to resolve the nearest active index-futures contract each trading day so
+# that expiry rollover does not require a code change.
+INSTRUMENT_MASTER_URL = os.getenv(
+    "INSTRUMENT_MASTER_URL",
+    "https://images.dhan.co/api-data/api-scrip-master-detailed.csv",
+)
+INSTRUMENT_MASTER_TIMEOUT_SECONDS = int(
+    os.getenv("INSTRUMENT_MASTER_TIMEOUT_SECONDS", "30")
+)
+
+NIFTY_DATA_DIR = DATA_ROOT / "nifty"
+
+# NIFTY is the only actively collected market in this version.
+# Existing BANKNIFTY data on disk is left untouched.
+MARKET_DIRS = {
+    "NIFTY": {
+        "root": NIFTY_DATA_DIR,
+        "depth": NIFTY_DATA_DIR / "depth_200",
+        "futures": NIFTY_DATA_DIR / "futures_full",
+        "spot": NIFTY_DATA_DIR / "spot",
+        "options": NIFTY_DATA_DIR / "options_chain",
+    },
+}
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+MARKET_OPEN = dt_time(9, 15)
+MARKET_CLOSE = dt_time(15, 40)
+
+HEALTH_CHECK_TIME = dt_time(9, 10)
+EOD_REPORT_TIME = dt_time(15, 40)
+
+OPTION_CHAIN_INTERVAL = int(os.getenv("OPTION_CHAIN_INTERVAL", "15"))
+
+# Dhan documents a minimum 3-second interval for unique Option Chain
+# requests. We deliberately stay above that limit even if the interval is
+# configured aggressively.
+OPTION_CHAIN_MIN_INTERVAL_SECONDS = float(
+    os.getenv("OPTION_CHAIN_MIN_INTERVAL_SECONDS", "3.5")
+)
+OPTION_CHAIN_RETRY_ATTEMPTS = int(os.getenv("OPTION_CHAIN_RETRY_ATTEMPTS", "5"))
+OPTION_CHAIN_BACKOFF_BASE_SECONDS = float(
+    os.getenv("OPTION_CHAIN_BACKOFF_BASE_SECONDS", "3")
+)
+OPTION_CHAIN_BACKOFF_MAX_SECONDS = float(
+    os.getenv("OPTION_CHAIN_BACKOFF_MAX_SECONDS", "60")
+)
+OPTION_CHAIN_HTTP_TIMEOUT_SECONDS = int(
+    os.getenv("OPTION_CHAIN_HTTP_TIMEOUT_SECONDS", "20")
+)
+OPTION_EXPIRY_CACHE_SECONDS = int(os.getenv("OPTION_EXPIRY_CACHE_SECONDS", "3600"))
+
+# The SDK's websocket receive call can otherwise wait indefinitely while a
+# feed is already dead. Dhan documents a 40-second server-side keepalive
+# cutoff, so force our own receive timeout below that value.
+FEED_RECEIVE_TIMEOUT_SECONDS = float(os.getenv("FEED_RECEIVE_TIMEOUT_SECONDS", "25"))
+FEED_RECONNECT_INITIAL_SECONDS = float(
+    os.getenv("FEED_RECONNECT_INITIAL_SECONDS", "15")
+)
+FEED_RECONNECT_MAX_SECONDS = float(os.getenv("FEED_RECONNECT_MAX_SECONDS", "300"))
+FEED_429_BACKOFF_INITIAL_SECONDS = float(
+    os.getenv("FEED_429_BACKOFF_INITIAL_SECONDS", "60")
+)
+FEED_429_BACKOFF_MAX_SECONDS = float(os.getenv("FEED_429_BACKOFF_MAX_SECONDS", "300"))
+FEED_CLOSE_TIMEOUT_SECONDS = float(os.getenv("FEED_CLOSE_TIMEOUT_SECONDS", "3"))
+TOKEN_PREFLIGHT_TIMEOUT_SECONDS = float(
+    os.getenv("TOKEN_PREFLIGHT_TIMEOUT_SECONDS", "10")
+)
+TOKEN_PREFLIGHT_RETRIES = int(os.getenv("TOKEN_PREFLIGHT_RETRIES", "3"))
+TOKEN_RECOVERY_COOLDOWN_SECONDS = float(
+    os.getenv("TOKEN_RECOVERY_COOLDOWN_SECONDS", "120")
+)
+
+CHUNK_MINUTES = int(os.getenv("CHUNK_MINUTES", "5"))
+
+MAX_ROWS_PER_PART = int(os.getenv("MAX_ROWS_PER_PART", "100000"))
+
+QUEUE_MAXSIZE = int(os.getenv("QUEUE_MAXSIZE", "100000"))
+
+STALE_AFTER_SECONDS = int(os.getenv("STALE_AFTER_SECONDS", "30"))
+
+OPTION_STALE_AFTER_SECONDS = int(os.getenv("OPTION_STALE_AFTER_SECONDS", "90"))
+
+# 200-level depth integrity checks. The collector evaluates each market
+# continuously during the trading session. A healthy window must contain
+# both Bid and Ask packets, and each side must contain at least one
+# non-zero price/quantity level.
+DEPTH_INTEGRITY_WINDOW_SECONDS = float(
+    os.getenv("DEPTH_INTEGRITY_WINDOW_SECONDS", "15")
+)
+
+DEPTH_INTEGRITY_MIN_PACKETS = int(os.getenv("DEPTH_INTEGRITY_MIN_PACKETS", "20"))
+
+DEPTH_INTEGRITY_MIN_SIDE_PACKETS = int(
+    os.getenv("DEPTH_INTEGRITY_MIN_SIDE_PACKETS", "2")
+)
+
+ERROR_ALERT_COOLDOWN_SECONDS = int(os.getenv("ERROR_ALERT_COOLDOWN_SECONDS", "300"))
+
+# Dhan exchange segment enum:
+# NSE_FNO = 2
+FUTURES_EXCHANGE_SEGMENT = int(os.getenv("FUTURES_EXCHANGE_SEGMENT", "2"))
+
+# Dhan Index Value segment:
+# IDX_I = 0
+INDEX_SEGMENT = os.getenv(
+    "INDEX_SEGMENT",
+    "IDX_I",
+)
+
+# Fixed index Security IDs.  Futures Security IDs are resolved from the
+# current Dhan instrument master each trading day, with optional .env
+# overrides for resilience.
+MARKETS = {
+    "NIFTY": {
+        "index_security_id": int(os.getenv("NIFTY_INDEX_SECURITY_ID", "13")),
+        "index_segment": INDEX_SEGMENT,
+        "futures_security_id": None,
+        "futures_security_id_override": os.getenv(
+            "NIFTY_FUTURES_SECURITY_ID",
+        ),
+    },
+}
+
+
+# ============================================================
+# ENVIRONMENT
+# ============================================================
+
+CLIENT_ID = os.getenv("CLIENT_ID")
+DHAN_PIN = os.getenv("DHAN_PIN")
+DHAN_TOTP_SECRET = os.getenv("DHAN_TOTP_SECRET")
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+
+
+# ============================================================
+# DIRECTORIES
+# ============================================================
+
+for _market_dirs in MARKET_DIRS.values():
+    for _directory in _market_dirs.values():
+        if isinstance(_directory, Path):
+            _directory.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+
+logger = logging.getLogger("nifty_collector")
+COLLECTOR_VERSION = "v5.7.5-nifty-only-token-recovery-fix"
+
+# Cross-process singleton lock. The collector is normally started by
+# systemd, but this also protects against an accidental manual invocation
+# of the same script while the service is already running. The lock is
+# held for the entire lifetime of this Python process and is released by
+# the OS automatically if the process exits unexpectedly.
+INSTANCE_LOCK_FILE = BASE_DIR / "dhan_depth_collector.lock"
+INSTANCE_LOCK_FH = None
+
+# V5.5 data-integrity changes:
+# - Preserve Dhan packet type on normalized market rows.
+# - Futures queue accepts only ``Full Data`` packets; ``OI Data`` packets are
+#   intentionally excluded from the futures dataset.
+# - Extract and store the best bid/ask price, quantity, and order count from
+#   the first Full-feed depth level for later quote-aware aggressor analysis.
+# - Keep raw LTP/LTQ/LTT/volume/depth/raw_payload unchanged.
+# - No Delta calculation is performed in the collector. Delta remains a
+#   separate research-layer reconstruction problem.
+# - Option-chain CE/PE schema is unchanged because CE/PE is already preserved
+#   explicitly as separate ``ce_*`` and ``pe_*`` fields.
+
+
+# ============================================================
+# SINGLE-INSTANCE PROCESS LOCK
+# ============================================================
+
+
+def acquire_single_instance_lock():
+    """Acquire an OS-level advisory lock for the whole collector process."""
+    global INSTANCE_LOCK_FH
+
+    INSTANCE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(INSTANCE_LOCK_FILE, "a+", encoding="utf-8")
+
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder_pid = "unknown"
+        try:
+            fh.seek(0)
+            contents = fh.read().strip()
+            if contents:
+                holder_pid = contents
+        except Exception:
+            pass
+        fh.close()
+        logger.critical(
+            "Another collector process already holds the singleton lock "
+            "(%s, holder PID=%s). Exiting to prevent duplicate market feeds.",
+            INSTANCE_LOCK_FILE,
+            holder_pid,
+        )
+        return False
+    except Exception:
+        fh.close()
+        raise
+
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    os.fsync(fh.fileno())
+
+    INSTANCE_LOCK_FH = fh
+    logger.info(
+        "Single-instance lock acquired: %s (PID=%s).",
+        INSTANCE_LOCK_FILE,
+        os.getpid(),
+    )
+    return True
+
+
+def release_single_instance_lock():
+    """Release the singleton lock during orderly shutdown."""
+    global INSTANCE_LOCK_FH
+
+    if INSTANCE_LOCK_FH is None:
+        return
+
+    try:
+        try:
+            INSTANCE_LOCK_FH.seek(0)
+            INSTANCE_LOCK_FH.truncate()
+            INSTANCE_LOCK_FH.flush()
+        except Exception:
+            pass
+
+        fcntl.flock(INSTANCE_LOCK_FH.fileno(), fcntl.LOCK_UN)
+    except Exception as exc:
+        logger.warning("Failed to release single-instance lock cleanly: %s", exc)
+    finally:
+        try:
+            INSTANCE_LOCK_FH.close()
+        except Exception:
+            pass
+        INSTANCE_LOCK_FH = None
+
+    logger.info("Single-instance lock released.")
+
+
+# ============================================================
+# QUEUES
+# ============================================================
+
+depth_queue = Queue(maxsize=QUEUE_MAXSIZE)
+
+futures_queue = Queue(maxsize=QUEUE_MAXSIZE)
+
+spot_queue = Queue(maxsize=QUEUE_MAXSIZE)
+
+options_queue = Queue(maxsize=QUEUE_MAXSIZE)
+
+
+# ============================================================
+# GLOBAL STATE
+# ============================================================
+
+DHAN_ACCESS_TOKEN = None
+
+STATE = {
+    "last_depth": None,
+    "last_futures": None,
+    "last_spot": None,
+    "last_options": None,
+    "depth_rows": 0,
+    "futures_rows": 0,
+    "spot_rows": 0,
+    "options_rows": 0,
+    "depth_snapshots": 0,
+    "option_requests": 0,
+    "last_health_report_date": None,
+    "last_eod_report_date": None,
+}
+
+MARKET_STATE = {}
+
+for _market in MARKETS:
+    MARKET_STATE[_market] = {
+        "last_depth": None,
+        "last_futures": None,
+        "last_spot": None,
+        "last_options": None,
+        "depth_rows": 0,
+        "futures_rows": 0,
+        "spot_rows": 0,
+        "options_rows": 0,
+        "depth_snapshots": 0,
+        "option_requests": 0,
+        "reported_stale_depth": False,
+        "reported_stale_futures": False,
+        "reported_stale_spot": False,
+        "reported_stale_options": False,
+        "depth_integrity_status": "NOT_CHECKED",
+        "depth_integrity_checked_at": None,
+        "depth_integrity_packets": 0,
+        "depth_integrity_bid_packets": 0,
+        "depth_integrity_ask_packets": 0,
+        "depth_integrity_bid_nonzero_packets": 0,
+        "depth_integrity_ask_nonzero_packets": 0,
+    }
+
+STATE_LOCK = threading.Lock()
+
+ERROR_LAST_SENT = {}
+ERROR_LOCK = threading.Lock()
+
+SNAPSHOT_COUNTER = count(1)
+
+
+# Session supervisor / feed lifecycle.
+SESSION_ACTIVE = threading.Event()
+STOP_EVENT = threading.Event()
+FORCE_FLUSH_EVENT = threading.Event()
+
+FEED_OBJECTS = {}
+FEED_OBJECTS_LOCK = threading.Lock()
+
+# Session collector threads are created once per trading session and must be
+# fully unwound before another session can start. Tracking them explicitly
+# prevents accidental duplicate depth/feed threads and duplicate WebSockets.
+SESSION_FEED_THREADS = []
+SESSION_FEED_THREADS_LOCK = threading.Lock()
+
+# REST Option Chain protection. Expiry is cached for the session so the
+# collector does not make an expiry-list request on every polling cycle.
+OPTION_API_LOCK = threading.Lock()
+OPTION_API_LAST_REQUEST_MONOTONIC = 0.0
+OPTION_EXPIRY_CACHE = {}
+OPTION_EXPIRY_CACHE_LOCK = threading.Lock()
+# Option Chain is supplemental; repeated endpoint 401s must not flood REST or
+# obscure the core Futures/Spot/Depth collector. An explicit 806 disables it
+# for the rest of the session; an ambiguous 401 pauses it before one retry.
+OPTION_CHAIN_STATE_LOCK = threading.Lock()
+OPTION_CHAIN_DISABLED_FOR_SESSION = False
+OPTION_CHAIN_DISABLED_REASON = None
+OPTION_CHAIN_RETRY_NOT_BEFORE = 0.0
+OPTION_CHAIN_AUTH_PAUSE_SECONDS = int(
+    os.getenv("OPTION_CHAIN_AUTH_PAUSE_SECONDS", "300")
+)
+
+DAILY_AUTH_HOUR = int(os.getenv("DAILY_AUTH_HOUR", "8"))
+DAILY_AUTH_MINUTE = int(os.getenv("DAILY_AUTH_MINUTE", "50"))
+AUTH_RETRY_ATTEMPTS = int(os.getenv("AUTH_RETRY_ATTEMPTS", "3"))
+AUTH_RETRY_DELAY_SECONDS = float(os.getenv("AUTH_RETRY_DELAY_SECONDS", "5"))
+TOKEN_RATE_LIMIT_WAIT_SECONDS = float(os.getenv("TOKEN_RATE_LIMIT_WAIT_SECONDS", "125"))
+TOTP_ROLLOVER_SAFETY_SECONDS = float(os.getenv("TOTP_ROLLOVER_SAFETY_SECONDS", "3"))
+DAILY_SESSION_POLL_SECONDS = int(os.getenv("DAILY_SESSION_POLL_SECONDS", "15"))
+
+TOKEN_LOCK = threading.RLock()
+TOKEN_GENERATION = 0
+TOKEN_EXPIRY = None
+AUTHENTICATED_SESSION_DATE = None
+LAST_TOKEN_GENERATION_MONOTONIC = 0.0
+TOKEN_RECOVERY_LOCK = threading.Lock()
+LAST_TOKEN_RECOVERY_MONOTONIC = 0.0
+
+# Feed reconnect state is per logical WebSocket.  Backoff is intentionally
+# much slower than the old 3-second loop so a Dhan-side rejection cannot turn
+# into a connection storm.
+FEED_BACKOFF_LOCK = threading.Lock()
+FEED_BACKOFF_STATE = {}
+
+
+# ============================================================
+# NSE HOLIDAYS
+# ============================================================
+
+DEFAULT_NSE_HOLIDAYS = {
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali-Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+}
+
+
+def ensure_holiday_file():
+    if NSE_HOLIDAY_FILE.exists():
+        return
+
+    with NSE_HOLIDAY_FILE.open(
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(
+            DEFAULT_NSE_HOLIDAYS,
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    logger.info(
+        "Created NSE holiday calendar: %s",
+        NSE_HOLIDAY_FILE,
+    )
+
+
+def load_nse_holidays():
+    ensure_holiday_file()
+
+    try:
+        with NSE_HOLIDAY_FILE.open(
+            "r",
+            encoding="utf-8",
+        ) as file:
+            holidays = json.load(file)
+
+        if not isinstance(
+            holidays,
+            dict,
+        ):
+            raise ValueError("Holiday calendar must be a JSON object.")
+
+        return holidays
+
+    except Exception as exc:
+        logger.error(
+            "Failed to load NSE holiday calendar: %s",
+            exc,
+        )
+
+        send_telegram_error(
+            "NSE holiday calendar failed to load. Using built-in 2026 calendar."
+        )
+
+        return DEFAULT_NSE_HOLIDAYS.copy()
+
+
+NSE_HOLIDAYS = load_nse_holidays()
+
+
+# ============================================================
+# TIME / SESSION HELPERS
+# ============================================================
+
+
+def now_ist():
+    return datetime.now(IST)
+
+
+def to_ist(value):
+    if value is None:
+        return now_ist()
+
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=IST)
+
+        return value.astimezone(IST)
+
+    if isinstance(value, pd.Timestamp):
+        if value.tzinfo is None:
+            return value.tz_localize(IST).to_pydatetime()
+
+        return value.tz_convert(IST).to_pydatetime()
+
+    return now_ist()
+
+
+def get_nse_holiday_name(value=None):
+    current = to_ist(value)
+
+    date_key = current.strftime("%Y-%m-%d")
+
+    return NSE_HOLIDAYS.get(date_key)
+
+
+def is_nse_trading_day(value=None):
+    current = to_ist(value)
+
+    if current.weekday() >= 5:
+        return False
+
+    return get_nse_holiday_name(current) is None
+
+
+def is_trading_session(value=None):
+    current = to_ist(value)
+
+    if not is_nse_trading_day(current):
+        return False
+
+    current_time = current.time()
+
+    return MARKET_OPEN <= current_time <= MARKET_CLOSE
+
+
+def trading_day_status():
+    current = now_ist()
+
+    if current.weekday() >= 5:
+        return False, "Weekend"
+
+    holiday_name = get_nse_holiday_name(current)
+
+    if holiday_name:
+        return False, (f"NSE holiday: {holiday_name}")
+
+    return True, "Trading day"
+
+
+# ============================================================
+# TELEGRAM
+# ============================================================
+
+
+def send_telegram(message):
+    if not TELEGRAM_BOT_TOKEN:
+        return False
+
+    if not TELEGRAM_CHAT_ID:
+        return False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+    }
+
+    try:
+        response = requests.post(
+            url,
+            json=payload,
+            timeout=10,
+        )
+
+        response.raise_for_status()
+
+        return True
+
+    except Exception as exc:
+        logger.error(
+            "Telegram send failed: %s",
+            exc,
+        )
+
+        return False
+
+
+def send_telegram_error(message):
+    send_telegram(f"🚨 NIFTY-ONLY COLLECTOR ERROR\n\n{message}")
+
+
+def send_throttled_error(
+    key,
+    message,
+):
+    current_timestamp = time.time()
+
+    with ERROR_LOCK:
+        last_sent = ERROR_LAST_SENT.get(
+            key,
+            0,
+        )
+
+        if current_timestamp - last_sent < ERROR_ALERT_COOLDOWN_SECONDS:
+            logger.error(message)
+            return
+
+        ERROR_LAST_SENT[key] = current_timestamp
+
+    logger.error(message)
+
+    send_telegram_error(message)
+
+
+# ============================================================
+# MARKET / INSTRUMENT HELPERS
+# ============================================================
+
+
+def _first_existing_column(dataframe, candidates):
+    for candidate in candidates:
+        if candidate in dataframe.columns:
+            return candidate
+    return None
+
+
+def load_instrument_master():
+    """Download and validate Dhan's detailed instrument master once."""
+    try:
+        response = requests.get(
+            INSTRUMENT_MASTER_URL,
+            timeout=INSTRUMENT_MASTER_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+
+        dataframe = pd.read_csv(
+            BytesIO(response.content),
+            low_memory=False,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Unable to download Dhan instrument master: {exc}") from exc
+
+    logger.info(
+        "Instrument master downloaded: rows=%s columns=%s",
+        len(dataframe),
+        len(dataframe.columns),
+    )
+
+    return dataframe
+
+
+def resolve_nearest_futures_security_id(
+    market,
+    dataframe,
+):
+    config = MARKETS[market]
+
+    if config.get("futures_security_id_override"):
+        security_id = int(config["futures_security_id_override"])
+        logger.info(
+            "%s futures Security ID override: %s",
+            market,
+            security_id,
+        )
+        return security_id
+
+    security_col = _first_existing_column(
+        dataframe,
+        ["SECURITY_ID", "SEM_SMST_SECURITY_ID", "SEM_SECURITY_ID"],
+    )
+    exchange_col = _first_existing_column(
+        dataframe,
+        ["EXCH_ID", "SEM_EXM_EXCH_ID"],
+    )
+    segment_col = _first_existing_column(
+        dataframe,
+        ["SEGMENT", "SEM_SEGMENT"],
+    )
+    instrument_col = _first_existing_column(
+        dataframe,
+        ["INSTRUMENT", "SEM_INSTRUMENT_NAME"],
+    )
+    underlying_symbol_col = _first_existing_column(
+        dataframe,
+        ["UNDERLYING_SYMBOL"],
+    )
+    symbol_col = _first_existing_column(
+        dataframe,
+        ["SYMBOL_NAME", "SM_SYMBOL_NAME"],
+    )
+    expiry_col = _first_existing_column(
+        dataframe,
+        ["SM_EXPIRY_DATE", "SEM_EXPIRY_DATE"],
+    )
+
+    required = {
+        "security": security_col,
+        "exchange": exchange_col,
+        "segment": segment_col,
+        "instrument": instrument_col,
+        "symbol": symbol_col,
+        "expiry": expiry_col,
+    }
+
+    missing = [name for name, column in required.items() if column is None]
+
+    if missing:
+        raise RuntimeError(
+            "Dhan instrument master is missing required columns: " + ", ".join(missing)
+        )
+
+    expiry = pd.to_datetime(
+        dataframe[expiry_col],
+        errors="coerce",
+    )
+
+    exchange_values = dataframe[exchange_col].astype(str).str.upper().str.strip()
+    segment_values = dataframe[segment_col].astype(str).str.upper().str.strip()
+    instrument_values = dataframe[instrument_col].astype(str).str.upper().str.strip()
+
+    # In Dhan's detailed master, SYMBOL_NAME is the contract symbol
+    # (for example BANKNIFTY-Sep2026-...-FUT), while UNDERLYING_SYMBOL
+    # identifies the underlying as NIFTY or BANKNIFTY.  Matching the
+    # contract SYMBOL_NAME directly to "NIFTY" yields no futures rows.
+    if underlying_symbol_col is not None:
+        underlying_values = (
+            dataframe[underlying_symbol_col].astype(str).str.upper().str.strip()
+        )
+        symbol_mask = underlying_values == market
+    else:
+        symbol_values = dataframe[symbol_col].astype(str).str.upper().str.strip()
+        symbol_mask = symbol_values.isin(
+            [
+                market,
+                f"{market}-FUT",
+                f"{market} FUT",
+            ]
+        )
+
+    today = pd.Timestamp(now_ist().date())
+
+    mask = (
+        symbol_mask
+        & (exchange_values == "NSE")
+        & (segment_values == "D")
+        & (instrument_values == "FUTIDX")
+        & expiry.notna()
+        & (expiry.dt.normalize() >= today)
+    )
+
+    candidates = dataframe.loc[mask].copy()
+    candidates["_expiry"] = expiry.loc[mask].dt.normalize()
+
+    if candidates.empty:
+        raise RuntimeError(
+            f"No active NSE index-futures contract found for {market}. "
+            "Check Dhan instrument-master column values/filtering."
+        )
+
+    candidates = candidates.sort_values(
+        by=["_expiry", security_col],
+        ascending=[True, True],
+    )
+
+    security_id = int(candidates.iloc[0][security_col])
+    expiry_date = candidates.iloc[0]["_expiry"].date()
+
+    logger.info(
+        "%s nearest futures resolved: Security ID=%s expiry=%s",
+        market,
+        security_id,
+        expiry_date,
+    )
+
+    return security_id
+
+
+def resolve_market_instruments():
+    dataframe = load_instrument_master()
+    futures_id_map = {}
+
+    for market, config in MARKETS.items():
+        security_id = resolve_nearest_futures_security_id(
+            market,
+            dataframe,
+        )
+        config["futures_security_id"] = security_id
+        futures_id_map[str(security_id)] = market
+
+    global FUTURES_ID_TO_MARKET
+    FUTURES_ID_TO_MARKET = futures_id_map
+
+    global INDEX_ID_TO_MARKET
+    INDEX_ID_TO_MARKET = {
+        str(config["index_security_id"]): market for market, config in MARKETS.items()
+    }
+
+    logger.info(
+        "Active instruments: %s",
+        {
+            market: {
+                "futures_security_id": config["futures_security_id"],
+                "index_security_id": config["index_security_id"],
+            }
+            for market, config in MARKETS.items()
+        },
+    )
+
+
+def market_from_security_id(security_id, mapping):
+    if security_id is None:
+        return None
+    return mapping.get(str(security_id))
+
+
+def market_data_dir(market, kind):
+    try:
+        return MARKET_DIRS[market][kind]
+    except KeyError as exc:
+        raise RuntimeError(f"Unknown market/data kind: {market}/{kind}") from exc
+
+
+def reset_market_instrument_maps():
+    global FUTURES_ID_TO_MARKET
+    global INDEX_ID_TO_MARKET
+
+    FUTURES_ID_TO_MARKET = {}
+    INDEX_ID_TO_MARKET = {
+        str(config["index_security_id"]): market for market, config in MARKETS.items()
+    }
+
+
+reset_market_instrument_maps()
+
+
+# ============================================================
+# DHAN AUTHENTICATION
+# ============================================================
+
+
+def generate_access_token():
+    """Generate a Dhan access token with explicit rate-limit discipline."""
+    global LAST_TOKEN_GENERATION_MONOTONIC
+
+    if not CLIENT_ID:
+        raise RuntimeError("CLIENT_ID is missing in .env")
+    if not DHAN_PIN:
+        raise RuntimeError("DHAN_PIN is missing in .env")
+    if not DHAN_TOTP_SECRET:
+        raise RuntimeError("DHAN_TOTP_SECRET is missing in .env")
+
+    url = "https://auth.dhan.co/app/generateAccessToken"
+
+    for attempt in range(1, AUTH_RETRY_ATTEMPTS + 1):
+        try:
+            with TOKEN_LOCK:
+                elapsed = time.monotonic() - LAST_TOKEN_GENERATION_MONOTONIC
+            if (
+                LAST_TOKEN_GENERATION_MONOTONIC > 0
+                and elapsed < TOKEN_RATE_LIMIT_WAIT_SECONDS
+            ):
+                wait_for = TOKEN_RATE_LIMIT_WAIT_SECONDS - elapsed
+                logger.warning(
+                    "Dhan token-generation cooldown active; waiting %.1fs before requesting another token.",
+                    wait_for,
+                )
+                STOP_EVENT.wait(wait_for)
+                if STOP_EVENT.is_set():
+                    raise RuntimeError(
+                        "Collector stopping during token-generation cooldown."
+                    )
+
+            _wait_for_totp_window()
+            totp = pyotp.TOTP(DHAN_TOTP_SECRET).now()
+
+            with TOKEN_LOCK:
+                LAST_TOKEN_GENERATION_MONOTONIC = time.monotonic()
+
+            response = requests.post(
+                url,
+                params={
+                    "dhanClientId": CLIENT_ID,
+                    "pin": DHAN_PIN,
+                    "totp": totp,
+                },
+                timeout=15,
+            )
+            response.raise_for_status()
+
+            payload = response.json()
+            access_token = payload.get("accessToken")
+            expiry_time = payload.get("expiryTime")
+            if not access_token:
+                raise RuntimeError(f"Access token missing in response: {payload}")
+
+            logger.info(
+                "Dhan authentication endpoint accepted token request. Token expiry: %s",
+                expiry_time,
+            )
+            return access_token, expiry_time
+
+        except Exception as exc:
+            logger.error(
+                "Authentication attempt %d/%d failed: %s",
+                attempt,
+                AUTH_RETRY_ATTEMPTS,
+                exc,
+            )
+            if attempt >= AUTH_RETRY_ATTEMPTS:
+                break
+            message = str(exc).lower()
+            if (
+                "once every 2 minutes" in message
+                or "rate limit" in message
+                or "429" in message
+            ):
+                delay = TOKEN_RATE_LIMIT_WAIT_SECONDS
+            else:
+                delay = AUTH_RETRY_DELAY_SECONDS
+            STOP_EVENT.wait(delay)
+
+    raise RuntimeError(
+        f"Unable to generate Dhan access token after {AUTH_RETRY_ATTEMPTS} attempts."
+    )
+
+
+def validate_access_token(token=None):
+    """Validate a token through Profile and preserve HTTP error diagnostics.
+
+    Returns (False, details) only for an explicit 401. Other non-2xx responses
+    include status and response body so a bad request/entitlement/service error
+    is not incorrectly described as an expired token.
+    """
+    if token is None:
+        with TOKEN_LOCK:
+            token = DHAN_ACCESS_TOKEN
+
+    if not token:
+        return False, "missing token"
+
+    url = "https://api.dhan.co/v2/profile"
+    headers = {"access-token": token}
+    last_exc = None
+
+    for attempt in range(1, TOKEN_PREFLIGHT_RETRIES + 1):
+        try:
+            response = requests.get(
+                url,
+                headers=headers,
+                timeout=TOKEN_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+            body = (response.text or "").strip().replace("\n", " ")[:800]
+
+            if response.status_code == 401:
+                return False, f"HTTP 401 Unauthorized; body={body or '<empty>'}"
+
+            # Dhan has also returned explicit invalid-token failures as HTTP 400
+            # with errorCode=DH-906 and errorMessage="Invalid Token". Treat only
+            # that explicit signature as token rejection; other HTTP 400 errors
+            # must remain ordinary Profile/API errors.
+            if response.status_code == 400:
+                compact_body = body.lower().replace(" ", "")
+                if "dh-906" in compact_body and "invalidtoken" in compact_body:
+                    return False, (
+                        "HTTP 400 explicit invalid token (DH-906); "
+                        f"body={body or '<empty>'}"
+                    )
+
+            if not response.ok:
+                detail = (
+                    f"Dhan Profile API returned HTTP {response.status_code}; "
+                    f"body={body or '<empty>'}"
+                )
+                last_exc = RuntimeError(detail)
+                retryable_status = (
+                    response.status_code in (408, 425, 429, 500, 502, 503, 504)
+                    or response.status_code >= 500
+                )
+                if retryable_status and attempt < TOKEN_PREFLIGHT_RETRIES:
+                    STOP_EVENT.wait(2.0 * attempt)
+                    continue
+                raise last_exc
+
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Dhan Profile API returned HTTP {response.status_code} but invalid JSON; "
+                    f"body={body or '<empty>'}"
+                ) from exc
+
+            if not isinstance(payload, dict):
+                raise RuntimeError(
+                    f"Dhan Profile API returned unexpected payload type: {type(payload).__name__}"
+                )
+
+            logger.info(
+                "Dhan Profile OK: token accepted; dataPlan=%s dataValidity=%s activeSegment=%s",
+                payload.get("dataPlan", "UNKNOWN"),
+                payload.get("dataValidity", "UNKNOWN"),
+                payload.get("activeSegment", "UNKNOWN"),
+            )
+            return True, payload
+
+        except requests.RequestException as exc:
+            last_exc = RuntimeError(f"Dhan Profile request transport error: {exc}")
+            if attempt < TOKEN_PREFLIGHT_RETRIES:
+                STOP_EVENT.wait(2.0 * attempt)
+
+    raise RuntimeError(
+        f"Dhan token validation unavailable after {TOKEN_PREFLIGHT_RETRIES} attempts: {last_exc}"
+    )
+
+
+def _is_explicit_data_plan_denial(payload_or_text):
+    text = str(payload_or_text).lower()
+    return (
+        '"806"' in text
+        or "data apis not subscribed" in text
+        or "data api subscription expired" in text
+        or "data plan inactive" in text
+    )
+
+
+def pause_or_disable_option_chain(
+    reason, *, disable_for_session=False, pause_seconds=None
+):
+    """Circuit-break optional Option Chain REST polling after authorization errors."""
+    global OPTION_CHAIN_DISABLED_FOR_SESSION
+    global OPTION_CHAIN_DISABLED_REASON
+    global OPTION_CHAIN_RETRY_NOT_BEFORE
+
+    with OPTION_CHAIN_STATE_LOCK:
+        if disable_for_session:
+            already_disabled = OPTION_CHAIN_DISABLED_FOR_SESSION
+            OPTION_CHAIN_DISABLED_FOR_SESSION = True
+            OPTION_CHAIN_DISABLED_REASON = str(reason)[:500]
+            OPTION_CHAIN_RETRY_NOT_BEFORE = float("inf")
+        else:
+            already_disabled = False
+            seconds = int(pause_seconds or OPTION_CHAIN_AUTH_PAUSE_SECONDS)
+            OPTION_CHAIN_RETRY_NOT_BEFORE = max(
+                OPTION_CHAIN_RETRY_NOT_BEFORE,
+                time.monotonic() + max(30, seconds),
+            )
+
+    if disable_for_session and not already_disabled:
+        message = (
+            "⚠️ NIFTY Option Chain paused for this session.\n\n"
+            f"Reason: {reason}\n\n"
+            "Futures, Spot/Index and 200-level Depth collection continue independently."
+        )
+        logger.error("Option Chain disabled for session: %s", reason)
+        send_telegram(message)
+    elif not disable_for_session:
+        logger.warning(
+            "Option Chain paused for %.0f seconds after authorization error: %s",
+            max(30, int(pause_seconds or OPTION_CHAIN_AUTH_PAUSE_SECONDS)),
+            reason,
+        )
+
+
+def option_chain_pause_state():
+    with OPTION_CHAIN_STATE_LOCK:
+        return (
+            OPTION_CHAIN_DISABLED_FOR_SESSION,
+            OPTION_CHAIN_DISABLED_REASON,
+            OPTION_CHAIN_RETRY_NOT_BEFORE,
+        )
+
+
+def rotate_access_token_for_recovery(reason):
+    """Rotate the current token in-session without resetting collected counters."""
+    global DHAN_ACCESS_TOKEN
+    global TOKEN_EXPIRY
+    global TOKEN_GENERATION
+    global AUTHENTICATED_SESSION_DATE
+    global LAST_TOKEN_RECOVERY_MONOTONIC
+
+    with TOKEN_RECOVERY_LOCK:
+        now_mono = time.monotonic()
+        if now_mono - LAST_TOKEN_RECOVERY_MONOTONIC < TOKEN_RECOVERY_COOLDOWN_SECONDS:
+            logger.warning("Token recovery suppressed by cooldown; reason=%s", reason)
+            return False
+
+        logger.error("Starting Dhan token recovery: %s", reason)
+        LAST_TOKEN_RECOVERY_MONOTONIC = now_mono
+
+        # Stop feed creation/receives before rotating the token so no feed
+        # continues using the old credential during recovery.
+        was_active = SESSION_ACTIVE.is_set()
+        SESSION_ACTIVE.clear()
+        close_active_feeds()
+
+        try:
+            token, expiry_time = generate_access_token()
+            with TOKEN_LOCK:
+                DHAN_ACCESS_TOKEN = token
+                TOKEN_EXPIRY = expiry_time
+                TOKEN_GENERATION += 1
+                AUTHENTICATED_SESSION_DATE = now_ist().date()
+
+            valid, details = validate_access_token(token)
+            if not valid:
+                raise RuntimeError(
+                    f"New Dhan access token failed Profile validation: {details}"
+                )
+
+            logger.info(
+                "Dhan token recovery validated successfully. Generation=%d",
+                TOKEN_GENERATION,
+            )
+            send_telegram(
+                "✅ Dhan token recovered and validated.\n"
+                f"Reason: {reason}\n"
+                f"Token expiry: {expiry_time}"
+            )
+
+            if was_active and not STOP_EVENT.is_set():
+                SESSION_ACTIVE.set()
+            return True
+
+        except Exception:
+            if was_active and not STOP_EVENT.is_set():
+                SESSION_ACTIVE.set()
+            raise
+
+
+def ensure_access_token_valid(context):
+    """Validate the current token; rotate only on explicit token rejection; tolerate temporary Profile outages."""
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            valid, details = validate_access_token()
+        except RuntimeError as exc:
+            last_error = exc
+            logger.warning(
+                "Dhan token preflight unavailable for %s (attempt %d/3): %s",
+                context,
+                attempt,
+                exc,
+            )
+            if attempt < 3:
+                STOP_EVENT.wait(5.0 * attempt)
+                continue
+            raise RuntimeError(
+                f"Dhan token preflight unavailable for {context}: {last_error}"
+            ) from last_error
+
+        if valid:
+            return True
+
+        logger.error(
+            "Dhan token preflight returned unauthorized for %s: %s", context, details
+        )
+        recovered = rotate_access_token_for_recovery(
+            f"token preflight unauthorized for {context}: {details}"
+        )
+        if not recovered:
+            raise RuntimeError(
+                f"Dhan token remains unauthorized for {context}: {details}"
+            )
+        return True
+
+    raise RuntimeError(f"Dhan token preflight failed for {context}")
+
+
+def probe_token_after_feed_error(exc):
+    """Probe Dhan Profile only for errors that can plausibly hide auth rejection."""
+    message = str(exc).lower()
+    auth_like = (
+        "401" in message
+        or "unauthorized" in message
+        or "no close frame" in message
+        or "policy violation" in message
+    )
+    if not auth_like:
+        return False
+
+    try:
+        valid, details = validate_access_token()
+    except RuntimeError as probe_exc:
+        logger.warning(
+            "Dhan token probe unavailable after feed error; using reconnect backoff: %s",
+            probe_exc,
+        )
+        return False
+
+    if valid:
+        logger.info(
+            "Dhan token still validates after feed error; treating it as transport/server-side and using reconnect backoff."
+        )
+        return False
+
+    logger.error("Dhan token probe returned unauthorized after feed error: %s", details)
+    try:
+        return rotate_access_token_for_recovery(
+            f"token invalid after feed error: {exc}"
+        )
+    except Exception as recovery_exc:
+        logger.error("Dhan token recovery after feed error failed: %s", recovery_exc)
+        return False
+
+
+def note_feed_success(feed_key):
+    with FEED_BACKOFF_LOCK:
+        FEED_BACKOFF_STATE[feed_key] = 0
+
+
+def wait_feed_reconnect(feed_key, exc):
+    message = str(exc).lower()
+    with FEED_BACKOFF_LOCK:
+        attempt = FEED_BACKOFF_STATE.get(feed_key, 0) + 1
+        FEED_BACKOFF_STATE[feed_key] = attempt
+
+    if "429" in message or "too many requests" in message:
+        delay = min(
+            FEED_429_BACKOFF_INITIAL_SECONDS * (2 ** (attempt - 1)),
+            FEED_429_BACKOFF_MAX_SECONDS,
+        )
+    else:
+        delay = min(
+            FEED_RECONNECT_INITIAL_SECONDS * (2 ** (attempt - 1)),
+            FEED_RECONNECT_MAX_SECONDS,
+        )
+
+    logger.warning(
+        "FEED BACKOFF | %s | attempt=%d delay=%.1fs | error=%s",
+        feed_key,
+        attempt,
+        delay,
+        exc,
+    )
+    STOP_EVENT.wait(delay)
+
+
+def _wait_for_totp_window():
+    remaining = 30.0 - (time.time() % 30.0)
+    if remaining <= TOTP_ROLLOVER_SAFETY_SECONDS:
+        time.sleep(max(0.25, remaining + 0.75))
+
+
+def reset_session_state(session_date):
+    global OPTION_CHAIN_DISABLED_FOR_SESSION
+    global OPTION_CHAIN_DISABLED_REASON
+    global OPTION_CHAIN_RETRY_NOT_BEFORE
+
+    with OPTION_CHAIN_STATE_LOCK:
+        OPTION_CHAIN_DISABLED_FOR_SESSION = False
+        OPTION_CHAIN_DISABLED_REASON = None
+        OPTION_CHAIN_RETRY_NOT_BEFORE = 0.0
+
+    with OPTION_EXPIRY_CACHE_LOCK:
+        OPTION_EXPIRY_CACHE.clear()
+
+    with STATE_LOCK:
+        STATE["_session_date"] = session_date
+
+        for key in (
+            "last_depth",
+            "last_futures",
+            "last_spot",
+            "last_options",
+        ):
+            STATE[key] = None
+
+        for key in (
+            "depth_rows",
+            "futures_rows",
+            "spot_rows",
+            "options_rows",
+            "depth_snapshots",
+            "option_requests",
+        ):
+            STATE[key] = 0
+
+        STATE["last_health_report_date"] = None
+        STATE["last_eod_report_date"] = None
+
+        for market in MARKETS:
+            market_state = MARKET_STATE[market]
+
+            for key in (
+                "last_depth",
+                "last_futures",
+                "last_spot",
+                "last_options",
+            ):
+                market_state[key] = None
+
+            for key in (
+                "depth_rows",
+                "futures_rows",
+                "spot_rows",
+                "options_rows",
+                "depth_snapshots",
+                "option_requests",
+            ):
+                market_state[key] = 0
+
+            for key in (
+                "reported_stale_depth",
+                "reported_stale_futures",
+                "reported_stale_spot",
+                "reported_stale_options",
+            ):
+                market_state[key] = False
+
+            market_state["depth_integrity_status"] = "NOT_CHECKED"
+            market_state["depth_integrity_checked_at"] = None
+            market_state["depth_integrity_packets"] = 0
+            market_state["depth_integrity_bid_packets"] = 0
+            market_state["depth_integrity_ask_packets"] = 0
+            market_state["depth_integrity_bid_nonzero_packets"] = 0
+            market_state["depth_integrity_ask_nonzero_packets"] = 0
+
+    logger.info(
+        "New NIFTY-only trading session state reset for %s.",
+        session_date,
+    )
+
+
+def authenticate_for_trading_day(force=False):
+    global DHAN_ACCESS_TOKEN
+    global TOKEN_GENERATION
+    global TOKEN_EXPIRY
+    global AUTHENTICATED_SESSION_DATE
+
+    session_date = now_ist().date()
+    trading_day, reason = trading_day_status()
+
+    if not trading_day:
+        logger.info(
+            "Dhan authentication skipped for %s: %s",
+            session_date,
+            reason,
+        )
+        return False
+
+    with TOKEN_LOCK:
+        if (
+            not force
+            and AUTHENTICATED_SESSION_DATE == session_date
+            and DHAN_ACCESS_TOKEN
+        ):
+            return False
+
+        attempts = max(1, AUTH_RETRY_ATTEMPTS)
+        last_exc = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                _wait_for_totp_window()
+
+                token, expiry_time = generate_access_token()
+
+                with TOKEN_LOCK:
+                    DHAN_ACCESS_TOKEN = token
+                    TOKEN_EXPIRY = expiry_time
+                    TOKEN_GENERATION += 1
+                    AUTHENTICATED_SESSION_DATE = session_date
+
+                try:
+                    valid, details = validate_access_token(token)
+                except RuntimeError as validation_exc:
+                    logger.warning(
+                        "Dhan token generated successfully but Profile validation is temporarily unavailable: %s",
+                        validation_exc,
+                    )
+                    valid = True
+                    details = "temporary validation outage"
+
+                if not valid:
+                    raise RuntimeError(
+                        f"New token failed Dhan Profile validation: {details}"
+                    )
+
+                reset_session_state(session_date)
+
+                logger.info(
+                    "Daily Dhan authentication + Profile validation successful. "
+                    "Session=%s Token expiry=%s Generation=%d",
+                    session_date,
+                    expiry_time,
+                    TOKEN_GENERATION,
+                )
+
+                if isinstance(details, dict):
+                    data_plan = details.get("dataPlan", "UNKNOWN")
+                    data_validity = details.get("dataValidity", "UNKNOWN")
+                    active_segment = details.get("activeSegment", "UNKNOWN")
+                else:
+                    data_plan = "UNKNOWN (Profile response unavailable)"
+                    data_validity = "UNKNOWN"
+                    active_segment = "UNKNOWN"
+
+                send_telegram(
+                    "✅ Dhan authentication + token validation successful.\n"
+                    f"Session: {session_date}\n"
+                    f"Token expiry: {expiry_time}\n"
+                    f"Data API plan: {data_plan}\n"
+                    f"Data API validity: {data_validity}\n"
+                    f"Active segments: {active_segment}"
+                )
+
+                return True
+
+            except Exception as exc:
+                last_exc = exc
+                logger.error(
+                    "Dhan authentication attempt %d/%d failed: %s",
+                    attempt,
+                    attempts,
+                    exc,
+                )
+
+                if attempt < attempts:
+                    time.sleep(AUTH_RETRY_DELAY_SECONDS)
+
+        raise last_exc
+
+
+def _register_feed(feed_name, feed):
+    with FEED_OBJECTS_LOCK:
+        FEED_OBJECTS[feed_name] = feed
+
+
+def _unregister_feed(feed_name, feed):
+    with FEED_OBJECTS_LOCK:
+        if FEED_OBJECTS.get(feed_name) is feed:
+            FEED_OBJECTS.pop(feed_name, None)
+
+
+def force_close_feed(feed_name, feed):
+    """Best-effort non-blocking feed close.
+
+    Do not wait for the WebSocket close handshake. A stale Dhan socket can
+    leave ws.close() waiting on the asyncio keepalive/connection state. The
+    transport close is immediate and is enough to wake a blocked recv(),
+    allowing the collector thread to unwind and reconnect/exit cleanly.
+    """
+    if feed is None:
+        return
+
+    ws = getattr(feed, "ws", None)
+
+    try:
+        transport = getattr(ws, "transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+                logger.debug("Closed %s WebSocket transport.", feed_name)
+            except Exception as exc:
+                logger.debug(
+                    "Transport close failed for %s feed: %s",
+                    feed_name,
+                    exc,
+                )
+
+        # Do not call ws.close() here. The close handshake can block on a
+        # stale connection and was the source of shutdown hangs.
+        try:
+            feed.ws = None
+        except Exception:
+            pass
+
+    except Exception as exc:
+        logger.warning(
+            "Force-close failed for %s feed: %s",
+            feed_name,
+            exc,
+        )
+
+
+def close_active_feeds():
+    with FEED_OBJECTS_LOCK:
+        active = list(FEED_OBJECTS.items())
+
+    for feed_name, feed in active:
+        try:
+            force_close_feed(feed_name, feed)
+            logger.info("Closed %s feed.", feed_name)
+        except Exception as exc:
+            logger.warning(
+                "Error closing %s feed: %s",
+                feed_name,
+                exc,
+            )
+
+
+def wait_until_time(target_time):
+    while not STOP_EVENT.is_set():
+        current = now_ist()
+
+        if current.time() >= target_time:
+            return True
+
+        STOP_EVENT.wait(
+            timeout=min(
+                30.0,
+                max(
+                    0.5,
+                    (
+                        current.replace(
+                            hour=target_time.hour,
+                            minute=target_time.minute,
+                            second=target_time.second,
+                            microsecond=0,
+                        )
+                        - current
+                    ).total_seconds(),
+                ),
+            )
+        )
+
+    return False
+
+
+def wait_until_next_daily_auth():
+    while not STOP_EVENT.is_set():
+        current = now_ist()
+
+        if is_nse_trading_day(current):
+            auth_target = current.replace(
+                hour=DAILY_AUTH_HOUR,
+                minute=DAILY_AUTH_MINUTE,
+                second=0,
+                microsecond=0,
+            )
+            close_target = current.replace(
+                hour=MARKET_CLOSE.hour,
+                minute=MARKET_CLOSE.minute,
+                second=MARKET_CLOSE.second,
+                microsecond=0,
+            )
+
+            if current < auth_target:
+                wait_seconds = min(
+                    30.0,
+                    max(0.5, (auth_target - current).total_seconds()),
+                )
+                STOP_EVENT.wait(wait_seconds)
+                continue
+
+            # After market close, do not authenticate or start any feed for
+            # the remainder of the day. The loop remains alive and waits for
+            # the next trading day's authentication time.
+            if current >= close_target:
+                STOP_EVENT.wait(30.0)
+                continue
+
+            return True
+
+        # Weekend/holiday: remain alive and check periodically.
+        STOP_EVENT.wait(60.0)
+
+    return False
+
+
+def wait_for_authenticated_session():
+    while not STOP_EVENT.is_set():
+        current = now_ist()
+
+        if not is_nse_trading_day(current):
+            return False
+
+        if AUTHENTICATED_SESSION_DATE == current.date() and DHAN_ACCESS_TOKEN:
+            return True
+
+        try:
+            authenticate_for_trading_day(force=True)
+            return True
+        except Exception as exc:
+            send_throttled_error(
+                "dhan_daily_auth",
+                f"Dhan authentication failed: {exc}",
+            )
+            STOP_EVENT.wait(30.0)
+
+    return False
+
+
+def _token_rotated(feed_generation):
+    with TOKEN_LOCK:
+        return feed_generation != TOKEN_GENERATION
+
+
+def _wait_for_session_start():
+    while not STOP_EVENT.is_set():
+        current = now_ist()
+
+        if not is_nse_trading_day(current):
+            return False
+
+        # Never start a market WebSocket after the trading session has already
+        # ended. This matters when the systemd service is restarted during the
+        # evening or overnight: the next connection must wait for the next
+        # trading morning.
+        if current.time() >= MARKET_CLOSE:
+            logger.info(
+                "Market session for %s is already closed; no feed connections will be started.",
+                current.date(),
+            )
+            return False
+
+        if current.time() >= MARKET_OPEN:
+            return True
+
+        STOP_EVENT.wait(
+            min(
+                30.0,
+                max(
+                    0.5,
+                    (
+                        current.replace(
+                            hour=MARKET_OPEN.hour,
+                            minute=MARKET_OPEN.minute,
+                            second=MARKET_OPEN.second,
+                            microsecond=0,
+                        )
+                        - current
+                    ).total_seconds(),
+                ),
+            )
+        )
+
+    return False
+
+
+# ============================================================
+# DHAN 200-LEVEL DEPTH
+# ============================================================
+
+
+class SilentFullDepth(FullDepth):
+    """
+    Dhan's default FullDepth implementation can
+    print formatted depth output.
+
+    This class prevents journal/stdout spam and
+    returns the structured packet instead.
+
+    IMPORTANT:
+    A single WebSocket message can contain multiple
+    depth packets (for example Bid followed by Ask).
+    Dhan's process_data() returns the unprocessed bytes
+    in "remaining_data". We must retain those bytes and
+    process them on the next get_data() call; otherwise
+    all but the first packet in a WebSocket message are lost.
+    """
+
+    def combine_and_format_depth(
+        self,
+        bid_data,
+        ask_data,
+    ):
+        return {
+            "bid": bid_data,
+            "ask": ask_data,
+        }
+
+    def get_data(self):
+        """Return one parsed depth packet without dropping stacked packets."""
+        if not hasattr(self, "_remaining_data"):
+            self._remaining_data = None
+
+        if self._remaining_data:
+            data = self._remaining_data
+        else:
+            data = self.loop.run_until_complete(
+                asyncio.wait_for(
+                    self.ws.recv(),
+                    timeout=FEED_RECEIVE_TIMEOUT_SECONDS,
+                )
+            )
+
+        update = self.process_data(data)
+
+        if not update:
+            self._remaining_data = None
+            return None
+
+        self._remaining_data = update.pop("remaining_data", None)
+
+        return update
+
+
+class ResilientMarketFeed(MarketFeed):
+    """MarketFeed with a bounded receive wait.
+
+    Dhan's SDK normally waits directly on ws.recv(). If a socket becomes
+    unhealthy without immediately raising, the collector can otherwise stay
+    stuck for minutes. A bounded wait lets the outer collector reconnect.
+    """
+
+    def get_data(self):
+        response = self.loop.run_until_complete(
+            asyncio.wait_for(
+                self.ws.recv(),
+                timeout=FEED_RECEIVE_TIMEOUT_SECONDS,
+            )
+        )
+        self.data = self.process_data(response)
+        return self.data
+
+
+# ============================================================
+# GENERIC HELPERS
+# ============================================================
+
+
+def safe_float(value):
+    if value is None or value == "":
+        return None
+
+    try:
+        return float(value)
+    except (
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+def safe_int(value):
+    if value is None or value == "":
+        return None
+
+    try:
+        return int(value)
+    except (
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+def json_safe(value):
+    try:
+        json.dumps(value)
+        return value
+
+    except TypeError:
+        try:
+            return json.loads(
+                json.dumps(
+                    value,
+                    default=str,
+                )
+            )
+        except Exception:
+            return str(value)
+
+
+def extract_dict(value):
+    if isinstance(value, dict):
+        return value
+
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                return item
+
+    return {}
+
+
+def get_first(
+    data,
+    keys,
+    default=None,
+):
+    if not isinstance(data, dict):
+        return default
+
+    for key in keys:
+        if key in data:
+            return data[key]
+
+    return default
+
+
+# ============================================================
+# PARQUET
+# ============================================================
+
+
+def get_chunk_start(timestamp):
+    timestamp = to_ist(timestamp)
+
+    minute = (timestamp.minute // CHUNK_MINUTES) * CHUNK_MINUTES
+
+    return timestamp.replace(
+        minute=minute,
+        second=0,
+        microsecond=0,
+    )
+
+
+def write_parquet_atomic(
+    rows,
+    output_path,
+):
+    if not rows:
+        return
+
+    dataframe = pd.DataFrame(rows)
+
+    if dataframe.empty:
+        return
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+
+    dataframe.to_parquet(
+        temp_path,
+        index=False,
+        engine="pyarrow",
+        compression="snappy",
+    )
+
+    temp_path.replace(output_path)
+
+
+def write_rows_to_chunk(
+    rows,
+    directory,
+    prefix,
+):
+    if not rows:
+        return 0
+
+    grouped = {}
+
+    for row in rows:
+        received_at = row.get("received_at")
+
+        if received_at is None:
+            received_at = now_ist()
+
+        chunk_start = get_chunk_start(received_at)
+
+        grouped.setdefault(
+            chunk_start,
+            [],
+        ).append(row)
+
+    total_written = 0
+
+    for chunk_start, chunk_rows in grouped.items():
+        day_directory = (
+            directory
+            / chunk_start.strftime("%Y")
+            / chunk_start.strftime("%m")
+            / chunk_start.strftime("%d")
+        )
+
+        day_directory.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        base_name = f"{prefix}_{chunk_start.strftime('%Y%m%d_%H%M')}"
+
+        existing_parts = list(day_directory.glob(f"{base_name}_part*.parquet"))
+
+        part_number = len(existing_parts)
+
+        for offset in range(
+            0,
+            len(chunk_rows),
+            MAX_ROWS_PER_PART,
+        ):
+            part_rows = chunk_rows[offset : offset + MAX_ROWS_PER_PART]
+
+            output_path = day_directory / (f"{base_name}_part{part_number}.parquet")
+
+            write_parquet_atomic(
+                part_rows,
+                output_path,
+            )
+
+            total_written += len(part_rows)
+
+            part_number += 1
+
+    return total_written
+
+
+# ============================================================
+# DEPTH INTEGRITY
+# ============================================================
+
+
+def inspect_depth_packet(response):
+    """Return (side, has_nonzero_depth) for one parsed Dhan depth packet."""
+    if not isinstance(response, dict):
+        return None, False
+
+    side = str(response.get("type", "")).strip().lower()
+
+    if side not in ("bid", "ask"):
+        return None, False
+
+    depth_data = response.get("depth", [])
+
+    if not isinstance(depth_data, list):
+        return side, False
+
+    has_nonzero_depth = False
+
+    for item in depth_data:
+        if not isinstance(item, dict):
+            continue
+
+        price = safe_float(item.get("price"))
+        quantity = safe_int(item.get("quantity"))
+
+        if price is not None and price > 0 and quantity is not None and quantity > 0:
+            has_nonzero_depth = True
+            break
+
+    return side, has_nonzero_depth
+
+
+def update_depth_integrity(
+    market,
+    status,
+    metrics,
+):
+    """Update per-market integrity state and alert only on status changes."""
+    now = now_ist()
+
+    with STATE_LOCK:
+        market_state = MARKET_STATE[market]
+        previous_status = market_state["depth_integrity_status"]
+
+        market_state["depth_integrity_status"] = status
+        market_state["depth_integrity_checked_at"] = now
+        market_state["depth_integrity_packets"] = metrics["packets"]
+        market_state["depth_integrity_bid_packets"] = metrics["bid_packets"]
+        market_state["depth_integrity_ask_packets"] = metrics["ask_packets"]
+        market_state["depth_integrity_bid_nonzero_packets"] = metrics[
+            "bid_nonzero_packets"
+        ]
+        market_state["depth_integrity_ask_nonzero_packets"] = metrics[
+            "ask_nonzero_packets"
+        ]
+
+    if status == previous_status:
+        return
+
+    if status == "HEALTHY":
+        logger.info(
+            "%s DEPTH INTEGRITY HEALTHY: packets=%s bid=%s ask=%s "
+            "nonzero_bid=%s nonzero_ask=%s",
+            market,
+            metrics["packets"],
+            metrics["bid_packets"],
+            metrics["ask_packets"],
+            metrics["bid_nonzero_packets"],
+            metrics["ask_nonzero_packets"],
+        )
+
+        send_telegram(
+            "✅ DEPTH INTEGRITY HEALTHY\n\n"
+            f"Market: {market}\n"
+            f"Packets: {metrics['packets']}\n"
+            f"Bid packets: {metrics['bid_packets']}\n"
+            f"Ask packets: {metrics['ask_packets']}\n"
+            f"Non-zero Bid packets: {metrics['bid_nonzero_packets']}\n"
+            f"Non-zero Ask packets: {metrics['ask_nonzero_packets']}"
+        )
+
+    elif status == "FAILED":
+        reason = []
+
+        if metrics["bid_packets"] < DEPTH_INTEGRITY_MIN_SIDE_PACKETS:
+            reason.append("missing/insufficient Bid packets")
+
+        if metrics["ask_packets"] < DEPTH_INTEGRITY_MIN_SIDE_PACKETS:
+            reason.append("missing/insufficient Ask packets")
+
+        if metrics["bid_nonzero_packets"] == 0:
+            reason.append("Bid depth is all zero")
+
+        if metrics["ask_nonzero_packets"] == 0:
+            reason.append("Ask depth is all zero")
+
+        reason_text = "; ".join(reason)
+
+        logger.error(
+            "%s DEPTH INTEGRITY FAILED: packets=%s bid=%s ask=%s "
+            "nonzero_bid=%s nonzero_ask=%s | %s",
+            market,
+            metrics["packets"],
+            metrics["bid_packets"],
+            metrics["ask_packets"],
+            metrics["bid_nonzero_packets"],
+            metrics["ask_nonzero_packets"],
+            reason_text,
+        )
+
+        send_telegram(
+            "🚨 DEPTH INTEGRITY FAILED\n\n"
+            f"Market: {market}\n"
+            f"Packets: {metrics['packets']}\n"
+            f"Bid packets: {metrics['bid_packets']}\n"
+            f"Ask packets: {metrics['ask_packets']}\n"
+            f"Non-zero Bid packets: {metrics['bid_nonzero_packets']}\n"
+            f"Non-zero Ask packets: {metrics['ask_nonzero_packets']}\n"
+            f"Reason: {reason_text}\n\n"
+            "Do not use this market's 200-level DOM data until the feed recovers."
+        )
+
+
+def evaluate_depth_integrity(
+    market,
+    window_metrics,
+):
+    """Evaluate one rolling depth-integrity window."""
+    if (
+        window_metrics["packets"] < DEPTH_INTEGRITY_MIN_PACKETS
+        or window_metrics["elapsed_seconds"] < DEPTH_INTEGRITY_WINDOW_SECONDS
+    ):
+        return False
+
+    healthy = (
+        window_metrics["bid_packets"] >= DEPTH_INTEGRITY_MIN_SIDE_PACKETS
+        and window_metrics["ask_packets"] >= DEPTH_INTEGRITY_MIN_SIDE_PACKETS
+        and window_metrics["bid_nonzero_packets"] > 0
+        and window_metrics["ask_nonzero_packets"] > 0
+    )
+
+    update_depth_integrity(
+        market,
+        "HEALTHY" if healthy else "FAILED",
+        window_metrics,
+    )
+
+    return True
+
+
+# ============================================================
+# DEPTH NORMALIZATION
+# ============================================================
+
+
+def normalize_depth_response(
+    response,
+    received_at,
+    market,
+):
+    rows = []
+
+    response_dict = extract_dict(response)
+
+    if not response_dict:
+        return rows
+
+    security_id = get_first(
+        response_dict,
+        [
+            "security_id",
+            "securityId",
+            "SecurityId",
+        ],
+        MARKETS[market]["futures_security_id"],
+    )
+
+    side = (
+        str(
+            get_first(
+                response_dict,
+                [
+                    "type",
+                ],
+                "",
+            )
+        )
+        .strip()
+        .lower()
+    )
+
+    if side not in ("bid", "ask"):
+        return rows
+
+    depth_data = get_first(
+        response_dict,
+        [
+            "depth",
+        ],
+        [],
+    )
+
+    if not isinstance(depth_data, list):
+        return rows
+
+    snapshot_id = next(SNAPSHOT_COUNTER)
+
+    for level, item in enumerate(depth_data, start=1):
+        if not isinstance(item, dict):
+            continue
+
+        price = safe_float(
+            get_first(
+                item,
+                [
+                    "price",
+                ],
+            )
+        )
+
+        quantity = safe_int(
+            get_first(
+                item,
+                [
+                    "quantity",
+                ],
+            )
+        )
+
+        orders = safe_int(
+            get_first(
+                item,
+                [
+                    "orders",
+                ],
+            )
+        )
+
+        if price is None:
+            continue
+
+        rows.append(
+            {
+                "market": market,
+                "snapshot_id": snapshot_id,
+                "received_at": received_at,
+                "security_id": safe_int(security_id),
+                "side": side.title(),
+                "level": level,
+                "price": price,
+                "quantity": quantity,
+                "orders": orders,
+            }
+        )
+
+    return rows
+
+
+# ============================================================
+# MARKET FEED NORMALIZATION
+# ============================================================
+
+
+def normalize_market_response(
+    response,
+    received_at,
+    market=None,
+    required_packet_type=None,
+):
+    response_dict = extract_dict(response)
+
+    if not response_dict:
+        return None
+
+    packet_type = get_first(
+        response_dict,
+        [
+            "type",
+            "packet_type",
+            "packetType",
+        ],
+    )
+
+    if required_packet_type is not None:
+        normalized_required_type = str(required_packet_type).strip().lower()
+        normalized_packet_type = (
+            str(packet_type).strip().lower() if packet_type is not None else ""
+        )
+        if normalized_packet_type != normalized_required_type:
+            return None
+
+    security_id = get_first(
+        response_dict,
+        [
+            "security_id",
+            "securityId",
+            "SecurityId",
+        ],
+    )
+
+    exchange_segment = get_first(
+        response_dict,
+        [
+            "exchange_segment",
+            "exchangeSegment",
+            "ExchangeSegment",
+        ],
+    )
+
+    if market is None:
+        market = market_from_security_id(
+            security_id,
+            FUTURES_ID_TO_MARKET,
+        )
+
+        if market is None:
+            market = market_from_security_id(
+                security_id,
+                INDEX_ID_TO_MARKET,
+            )
+
+    depth_value = get_first(
+        response_dict,
+        [
+            "depth",
+            "depth_data",
+        ],
+    )
+
+    if isinstance(depth_value, list) and depth_value:
+        first_depth = depth_value[0] if isinstance(depth_value[0], dict) else {}
+    else:
+        first_depth = {}
+
+    best_bid_price = safe_float(
+        get_first(
+            first_depth,
+            [
+                "bid_price",
+                "best_bid_price",
+            ],
+        )
+    )
+    best_bid_qty = safe_int(
+        get_first(
+            first_depth,
+            [
+                "bid_quantity",
+                "bid_qty",
+                "best_bid_qty",
+            ],
+        )
+    )
+    best_bid_orders = safe_int(
+        get_first(
+            first_depth,
+            [
+                "bid_orders",
+                "best_bid_orders",
+            ],
+        )
+    )
+    best_ask_price = safe_float(
+        get_first(
+            first_depth,
+            [
+                "ask_price",
+                "best_ask_price",
+            ],
+        )
+    )
+    best_ask_qty = safe_int(
+        get_first(
+            first_depth,
+            [
+                "ask_quantity",
+                "ask_qty",
+                "best_ask_qty",
+            ],
+        )
+    )
+    best_ask_orders = safe_int(
+        get_first(
+            first_depth,
+            [
+                "ask_orders",
+                "best_ask_orders",
+            ],
+        )
+    )
+
+    return {
+        "market": market,
+        "received_at": received_at,
+        "packet_type": (str(packet_type) if packet_type is not None else None),
+        "security_id": (str(security_id) if security_id is not None else None),
+        "exchange_segment": exchange_segment,
+        "ltp": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "ltp",
+                    "LTP",
+                ],
+            )
+        ),
+        "ltq": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "ltq",
+                    "LTQ",
+                ],
+            )
+        ),
+        "ltt": get_first(
+            response_dict,
+            [
+                "ltt",
+                "LTT",
+            ],
+        ),
+        "avg_price": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "avg_price",
+                    "average_price",
+                    "ATP",
+                ],
+            )
+        ),
+        "volume": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "volume",
+                    "Volume",
+                ],
+            )
+        ),
+        "total_buy_quantity": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "total_buy_quantity",
+                    "totalBuyQuantity",
+                ],
+            )
+        ),
+        "total_sell_quantity": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "total_sell_quantity",
+                    "totalSellQuantity",
+                ],
+            )
+        ),
+        "open_interest": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "open_interest",
+                    "OI",
+                ],
+            )
+        ),
+        "oi_day_high": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "oi_day_high",
+                    "OI_Day_High",
+                ],
+            )
+        ),
+        "oi_day_low": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "oi_day_low",
+                    "OI_Day_Low",
+                ],
+            )
+        ),
+        "open": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "open",
+                    "Open",
+                ],
+            )
+        ),
+        "high": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "high",
+                    "High",
+                ],
+            )
+        ),
+        "low": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "low",
+                    "Low",
+                ],
+            )
+        ),
+        "close": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "close",
+                    "Close",
+                ],
+            )
+        ),
+        "prev_close": safe_float(
+            get_first(
+                response_dict,
+                [
+                    "prev_close",
+                    "previous_close",
+                ],
+            )
+        ),
+        "prev_oi": safe_int(
+            get_first(
+                response_dict,
+                [
+                    "prev_oi",
+                    "previous_oi",
+                ],
+            )
+        ),
+        "depth": json_safe(
+            get_first(
+                response_dict,
+                [
+                    "depth",
+                    "depth_data",
+                ],
+            )
+        ),
+        "best_bid_price": best_bid_price,
+        "best_bid_qty": best_bid_qty,
+        "best_bid_orders": best_bid_orders,
+        "best_ask_price": best_ask_price,
+        "best_ask_qty": best_ask_qty,
+        "best_ask_orders": best_ask_orders,
+        "raw_payload": json_safe(response),
+    }
+
+
+# ============================================================
+# OPTION CHAIN
+# ============================================================
+
+
+def _option_api_wait():
+    """Serialize Option Chain calls and enforce Dhan's documented spacing."""
+    global OPTION_API_LAST_REQUEST_MONOTONIC
+
+    with OPTION_API_LOCK:
+        now = time.monotonic()
+        wait_seconds = OPTION_CHAIN_MIN_INTERVAL_SECONDS - (
+            now - OPTION_API_LAST_REQUEST_MONOTONIC
+        )
+
+        if wait_seconds > 0:
+            STOP_EVENT.wait(wait_seconds)
+            if STOP_EVENT.is_set():
+                raise RuntimeError("Collector stopping during option API wait.")
+
+        OPTION_API_LAST_REQUEST_MONOTONIC = time.monotonic()
+
+
+def _option_request(url, payload):
+    """POST to Dhan Option Chain API with auth validation and 429 backoff."""
+    last_exc = None
+
+    for attempt in range(1, OPTION_CHAIN_RETRY_ATTEMPTS + 1):
+        try:
+            with TOKEN_LOCK:
+                token = DHAN_ACCESS_TOKEN
+
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "access-token": token,
+                "client-id": CLIENT_ID,
+            }
+
+            _option_api_wait()
+
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=OPTION_CHAIN_HTTP_TIMEOUT_SECONDS,
+            )
+
+            if response.status_code == 401:
+                # Preserve the original endpoint response before probing Profile;
+                # the probe itself may fail and must not hide the entitlement detail.
+                response_text = (response.text or "").strip().replace("\n", " ")[:800]
+                if _is_explicit_data_plan_denial(response_text):
+                    pause_or_disable_option_chain(
+                        f"Option Chain HTTP 401 entitlement denial: {response_text or '<empty response>'}",
+                        disable_for_session=True,
+                    )
+                    raise RuntimeError(
+                        "Option Chain HTTP 401 indicates Data API entitlement denial; "
+                        f"response={response_text or '<empty>'}"
+                    )
+
+                try:
+                    valid, details = validate_access_token(token)
+                except Exception as probe_exc:
+                    pause_or_disable_option_chain(
+                        f"Option Chain HTTP 401; Profile probe failed: {probe_exc}",
+                        pause_seconds=OPTION_CHAIN_AUTH_PAUSE_SECONDS,
+                    )
+                    raise RuntimeError(
+                        "Option Chain HTTP 401; "
+                        f"Option Chain response={response_text or '<empty>'}; "
+                        f"Profile probe failed={probe_exc}; "
+                        f"polling paused for {OPTION_CHAIN_AUTH_PAUSE_SECONDS}s"
+                    ) from probe_exc
+
+                if not valid:
+                    try:
+                        recovered = rotate_access_token_for_recovery(
+                            f"Option Chain API 401 from {url}"
+                        )
+                    except Exception as recovery_exc:
+                        pause_or_disable_option_chain(
+                            f"Option Chain token recovery failed: {recovery_exc}",
+                            pause_seconds=OPTION_CHAIN_AUTH_PAUSE_SECONDS,
+                        )
+                        raise RuntimeError(
+                            "Option Chain authorization failed; "
+                            f"response={response_text or '<empty>'}; "
+                            f"token recovery failed={recovery_exc}"
+                        ) from recovery_exc
+                    if recovered and attempt < OPTION_CHAIN_RETRY_ATTEMPTS:
+                        continue
+
+                # A globally valid JWT may still have an inactive/expired Data API plan.
+                plan = details.get("dataPlan") if isinstance(details, dict) else None
+                validity = (
+                    details.get("dataValidity") if isinstance(details, dict) else None
+                )
+                plan_inactive = isinstance(plan, str) and plan.strip().lower() in {
+                    "inactive",
+                    "deactive",
+                    "expired",
+                    "false",
+                }
+                validity_expired = False
+                if validity:
+                    try:
+                        validity_ts = pd.to_datetime(validity, errors="coerce")
+                        if pd.notna(validity_ts):
+                            if validity_ts.tzinfo is None:
+                                validity_ts = validity_ts.tz_localize(IST)
+                            else:
+                                validity_ts = validity_ts.tz_convert(IST)
+                            validity_expired = validity_ts.to_pydatetime() <= now_ist()
+                    except (TypeError, ValueError, AttributeError):
+                        validity_expired = False
+                if plan_inactive or validity_expired:
+                    reason = (
+                        f"Profile reports dataPlan={plan or 'UNKNOWN'}, "
+                        f"dataValidity={validity or 'UNKNOWN'} "
+                        f"(validity_expired={validity_expired}); "
+                        f"Option Chain response={response_text or '<empty>'}"
+                    )
+                    pause_or_disable_option_chain(reason, disable_for_session=True)
+                    raise RuntimeError(f"Option Chain rejected: {reason}")
+
+                # Do not rotate a valid token because of an endpoint-only 401.
+                pause_or_disable_option_chain(
+                    f"Option Chain HTTP 401 with Profile token validation={'VALID' if valid else 'INVALID'}; "
+                    f"dataPlan={plan or 'UNKNOWN'} dataValidity={validity or 'UNKNOWN'}; "
+                    f"response={response_text or '<empty>'}",
+                    pause_seconds=OPTION_CHAIN_AUTH_PAUSE_SECONDS,
+                )
+                raise RuntimeError(
+                    "Option Chain API returned HTTP 401 while Dhan Profile token validation="
+                    f"{('VALID' if valid else 'INVALID')}; dataPlan={plan or 'UNKNOWN'}; "
+                    f"dataValidity={validity or 'UNKNOWN'}; response={response_text or '<empty>'}"
+                )
+
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    retry_after_seconds = float(retry_after) if retry_after else 0.0
+                except (TypeError, ValueError):
+                    retry_after_seconds = 0.0
+
+                backoff = max(
+                    retry_after_seconds,
+                    OPTION_CHAIN_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)),
+                )
+                backoff = min(backoff, OPTION_CHAIN_BACKOFF_MAX_SECONDS)
+
+                logger.warning(
+                    "Option API 429: attempt=%d/%d url=%s backoff=%.1fs",
+                    attempt,
+                    OPTION_CHAIN_RETRY_ATTEMPTS,
+                    url,
+                    backoff,
+                )
+
+                if attempt < OPTION_CHAIN_RETRY_ATTEMPTS:
+                    STOP_EVENT.wait(backoff)
+                    continue
+
+            response.raise_for_status()
+            return response.json()
+
+        except Exception as exc:
+            last_exc = exc
+
+            if attempt >= OPTION_CHAIN_RETRY_ATTEMPTS:
+                break
+
+            message = str(exc).lower()
+            retryable = (
+                "429" in message
+                or "too many requests" in message
+                or "sslerror" in message
+                or "unexpected_eof" in message
+                or "max retries exceeded" in message
+                or "connectionpool" in message
+                or "connection reset" in message
+                or "timed out" in message
+                or "timeout" in message
+                or "502" in message
+                or "503" in message
+                or "504" in message
+            )
+
+            if not retryable:
+                raise
+
+            backoff = min(
+                OPTION_CHAIN_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)),
+                OPTION_CHAIN_BACKOFF_MAX_SECONDS,
+            )
+
+            logger.warning(
+                "Option API transport/server error: attempt=%d/%d error=%s backoff=%.1fs",
+                attempt,
+                OPTION_CHAIN_RETRY_ATTEMPTS,
+                exc,
+                backoff,
+            )
+            STOP_EVENT.wait(backoff)
+
+    raise last_exc
+
+
+def get_option_expiry(market, force_refresh=False):
+    current_monotonic = time.monotonic()
+
+    with OPTION_EXPIRY_CACHE_LOCK:
+        cached = OPTION_EXPIRY_CACHE.get(market)
+        if (
+            cached
+            and not force_refresh
+            and current_monotonic - cached["fetched_at"] < OPTION_EXPIRY_CACHE_SECONDS
+        ):
+            return cached["expiry"]
+
+    url = "https://api.dhan.co/v2/optionchain/expirylist"
+
+    payload = {
+        "UnderlyingScrip": MARKETS[market]["index_security_id"],
+        "UnderlyingSeg": MARKETS[market]["index_segment"],
+    }
+
+    result = _option_request(url, payload)
+
+    if not isinstance(result, dict):
+        raise RuntimeError(f"Unexpected expiry response: {result}")
+
+    expiry_dates = result.get("data")
+
+    if not expiry_dates:
+        raise RuntimeError(f"No expiry dates returned: {result}")
+
+    expiry = expiry_dates[0]
+
+    with OPTION_EXPIRY_CACHE_LOCK:
+        OPTION_EXPIRY_CACHE[market] = {
+            "expiry": expiry,
+            "fetched_at": time.monotonic(),
+        }
+
+    logger.info(
+        "%s option expiry cached: %s",
+        market,
+        expiry,
+    )
+
+    return expiry
+
+
+def fetch_option_chain(market):
+    expiry = get_option_expiry(market)
+
+    url = "https://api.dhan.co/v2/optionchain"
+
+    payload = {
+        "UnderlyingScrip": MARKETS[market]["index_security_id"],
+        "UnderlyingSeg": MARKETS[market]["index_segment"],
+        "Expiry": expiry,
+    }
+
+    try:
+        result = _option_request(url, payload)
+    except requests.HTTPError as exc:
+        # If the expiry changed unexpectedly, refresh it once and retry the
+        # complete option-chain request. This does not create a retry loop.
+        status_code = getattr(exc.response, "status_code", None)
+        if status_code in (400, 404):
+            expiry = get_option_expiry(market, force_refresh=True)
+            payload["Expiry"] = expiry
+            result = _option_request(url, payload)
+        else:
+            raise
+
+    return result, expiry
+
+
+def normalize_option_chain(
+    payload,
+    expiry,
+    received_at,
+    market,
+):
+    rows = []
+
+    payload_dict = extract_dict(payload)
+
+    data = payload_dict.get(
+        "data",
+        {},
+    )
+
+    if not isinstance(
+        data,
+        dict,
+    ):
+        return rows
+
+    underlying_ltp = safe_float(
+        get_first(
+            data,
+            [
+                "last_price",
+                "underlying_ltp",
+                "LTP",
+            ],
+        )
+    )
+
+    option_chain = data.get(
+        "oc",
+        {},
+    )
+
+    if not isinstance(
+        option_chain,
+        dict,
+    ):
+        option_chain = data.get(
+            "optionChain",
+            {},
+        )
+
+    if not isinstance(
+        option_chain,
+        dict,
+    ):
+        return rows
+
+    for strike_key, strike_data in option_chain.items():
+        if not isinstance(
+            strike_data,
+            dict,
+        ):
+            continue
+
+        strike = safe_float(strike_key)
+
+        if strike is None:
+            strike = safe_float(
+                get_first(
+                    strike_data,
+                    [
+                        "strike",
+                        "strikePrice",
+                    ],
+                )
+            )
+
+        ce = strike_data.get(
+            "ce",
+            {},
+        )
+
+        pe = strike_data.get(
+            "pe",
+            {},
+        )
+
+        if not isinstance(
+            ce,
+            dict,
+        ):
+            ce = {}
+
+        if not isinstance(
+            pe,
+            dict,
+        ):
+            pe = {}
+
+        ce_greeks = ce.get(
+            "greeks",
+            {},
+        )
+
+        pe_greeks = pe.get(
+            "greeks",
+            {},
+        )
+
+        ce_top = ce.get(
+            "top",
+            {},
+        )
+
+        pe_top = pe.get(
+            "top",
+            {},
+        )
+
+        if not isinstance(
+            ce_greeks,
+            dict,
+        ):
+            ce_greeks = {}
+
+        if not isinstance(
+            pe_greeks,
+            dict,
+        ):
+            pe_greeks = {}
+
+        if not isinstance(
+            ce_top,
+            dict,
+        ):
+            ce_top = {}
+
+        if not isinstance(
+            pe_top,
+            dict,
+        ):
+            pe_top = {}
+
+        rows.append(
+            {
+                "market": market,
+                "received_at": received_at,
+                "expiry": expiry,
+                "strike": strike,
+                "underlying_ltp": underlying_ltp,
+                "ce_security_id": get_first(
+                    ce,
+                    [
+                        "security_id",
+                        "securityId",
+                    ],
+                ),
+                "ce_ltp": safe_float(
+                    get_first(
+                        ce,
+                        [
+                            "last_price",
+                            "ltp",
+                        ],
+                    )
+                ),
+                "ce_avg_price": safe_float(
+                    get_first(
+                        ce,
+                        [
+                            "average_price",
+                            "avg_price",
+                        ],
+                    )
+                ),
+                "ce_oi": safe_int(ce.get("oi")),
+                "ce_prev_oi": safe_int(ce.get("previous_oi")),
+                "ce_volume": safe_int(ce.get("volume")),
+                "ce_prev_volume": safe_int(ce.get("previous_volume")),
+                "ce_iv": safe_float(ce.get("implied_volatility")),
+                "ce_delta": safe_float(ce_greeks.get("delta")),
+                "ce_gamma": safe_float(ce_greeks.get("gamma")),
+                "ce_theta": safe_float(ce_greeks.get("theta")),
+                "ce_vega": safe_float(ce_greeks.get("vega")),
+                "ce_bid_price": safe_float(
+                    get_first(
+                        ce_top,
+                        [
+                            "buy_price",
+                            "bid_price",
+                        ],
+                    )
+                ),
+                "ce_bid_qty": safe_int(
+                    get_first(
+                        ce_top,
+                        [
+                            "buy_quantity",
+                            "bid_quantity",
+                        ],
+                    )
+                ),
+                "ce_ask_price": safe_float(
+                    get_first(
+                        ce_top,
+                        [
+                            "sell_price",
+                            "ask_price",
+                        ],
+                    )
+                ),
+                "ce_ask_qty": safe_int(
+                    get_first(
+                        ce_top,
+                        [
+                            "sell_quantity",
+                            "ask_quantity",
+                        ],
+                    )
+                ),
+                "ce_prev_close": safe_float(
+                    get_first(
+                        ce,
+                        [
+                            "previous_close_price",
+                            "previous_close",
+                        ],
+                    )
+                ),
+                "pe_security_id": get_first(
+                    pe,
+                    [
+                        "security_id",
+                        "securityId",
+                    ],
+                ),
+                "pe_ltp": safe_float(
+                    get_first(
+                        pe,
+                        [
+                            "last_price",
+                            "ltp",
+                        ],
+                    )
+                ),
+                "pe_avg_price": safe_float(
+                    get_first(
+                        pe,
+                        [
+                            "average_price",
+                            "avg_price",
+                        ],
+                    )
+                ),
+                "pe_oi": safe_int(pe.get("oi")),
+                "pe_prev_oi": safe_int(pe.get("previous_oi")),
+                "pe_volume": safe_int(pe.get("volume")),
+                "pe_prev_volume": safe_int(pe.get("previous_volume")),
+                "pe_iv": safe_float(pe.get("implied_volatility")),
+                "pe_delta": safe_float(pe_greeks.get("delta")),
+                "pe_gamma": safe_float(pe_greeks.get("gamma")),
+                "pe_theta": safe_float(pe_greeks.get("theta")),
+                "pe_vega": safe_float(pe_greeks.get("vega")),
+                "pe_bid_price": safe_float(
+                    get_first(
+                        pe_top,
+                        [
+                            "buy_price",
+                            "bid_price",
+                        ],
+                    )
+                ),
+                "pe_bid_qty": safe_int(
+                    get_first(
+                        pe_top,
+                        [
+                            "buy_quantity",
+                            "bid_quantity",
+                        ],
+                    )
+                ),
+                "pe_ask_price": safe_float(
+                    get_first(
+                        pe_top,
+                        [
+                            "sell_price",
+                            "ask_price",
+                        ],
+                    )
+                ),
+                "pe_ask_qty": safe_int(
+                    get_first(
+                        pe_top,
+                        [
+                            "sell_quantity",
+                            "ask_quantity",
+                        ],
+                    )
+                ),
+                "pe_prev_close": safe_float(
+                    get_first(
+                        pe,
+                        [
+                            "previous_close_price",
+                            "previous_close",
+                        ],
+                    )
+                ),
+                "raw_payload": json_safe(strike_data),
+            }
+        )
+
+    return rows
+
+
+# ============================================================
+# QUEUE HELPER
+# ============================================================
+
+
+def safe_queue_put(
+    queue,
+    item,
+    queue_name,
+):
+    try:
+        queue.put(
+            item,
+            timeout=2,
+        )
+
+    except Full:
+        send_throttled_error(
+            f"{queue_name}_queue_full",
+            f"{queue_name} queue is full. Data may be dropped.",
+        )
+
+
+# ============================================================
+# 200-LEVEL DEPTH COLLECTOR
+# ============================================================
+
+
+def depth_collector(market):
+    # Dhan's WebSocket subscription payload expects SecurityId as a string.
+    # The resolver stores it as an integer for REST/API convenience, so cast
+    # explicitly at the WebSocket boundary.
+    security_id = str(MARKETS[market]["futures_security_id"])
+    instruments = [
+        (
+            FUTURES_EXCHANGE_SEGMENT,
+            security_id,
+        )
+    ]
+
+    bid_packets = 0
+    ask_packets = 0
+    packet_count = 0
+    normalized_count = 0
+    first_packets_logged = 0
+    last_diag = time.monotonic()
+    integrity_window_started = None
+    integrity_metrics = {
+        "packets": 0,
+        "bid_packets": 0,
+        "ask_packets": 0,
+        "bid_nonzero_packets": 0,
+        "ask_nonzero_packets": 0,
+        "elapsed_seconds": 0.0,
+    }
+    feed_key = f"depth_{market.lower()}"
+
+    while not STOP_EVENT.is_set():
+        if not SESSION_ACTIVE.wait(timeout=1.0):
+            continue
+
+        # Start a fresh integrity window for each trading session.
+        integrity_window_started = None
+        integrity_metrics = {
+            "packets": 0,
+            "bid_packets": 0,
+            "ask_packets": 0,
+            "bid_nonzero_packets": 0,
+            "ask_nonzero_packets": 0,
+            "elapsed_seconds": 0.0,
+        }
+
+        depth_feed = None
+
+        try:
+            logger.info(
+                "Starting %s 200-level depth...",
+                market,
+            )
+
+            ensure_access_token_valid(f"{market} 200-level depth startup")
+
+            with TOKEN_LOCK:
+                token = DHAN_ACCESS_TOKEN
+                feed_token_generation = TOKEN_GENERATION
+
+            dhan_context = DhanContext(
+                CLIENT_ID,
+                token,
+            )
+
+            depth_feed = SilentFullDepth(
+                dhan_context,
+                instruments,
+                200,
+            )
+
+            logger.info("%s depth WebSocket instrument: %s", market, instruments)
+
+            _register_feed(feed_key, depth_feed)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                depth_feed.run_forever()
+
+            logger.info(
+                "FEED CONNECTED | %s 200-level depth | reconnect complete",
+                market,
+            )
+
+            while SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                if _token_rotated(feed_token_generation):
+                    logger.info(
+                        "%s 200-level depth token rotated; reconnecting.",
+                        market,
+                    )
+                    force_close_feed(feed_key, depth_feed)
+                    break
+
+                response = depth_feed.get_data()
+                note_feed_success(feed_key)
+                if response is None:
+                    raise RuntimeError(
+                        f"{market} depth feed returned no packet; likely server disconnect."
+                    )
+                packet_count += 1
+
+                packet_side = (
+                    str(response.get("type", "")).strip().lower()
+                    if isinstance(response, dict)
+                    else ""
+                )
+
+                if packet_side == "bid":
+                    bid_packets += 1
+                elif packet_side == "ask":
+                    ask_packets += 1
+
+                received_at = now_ist()
+
+                if is_trading_session(received_at):
+                    if integrity_window_started is None:
+                        integrity_window_started = time.monotonic()
+
+                    integrity_metrics["packets"] += 1
+
+                    if packet_side == "bid":
+                        integrity_metrics["bid_packets"] += 1
+                    elif packet_side == "ask":
+                        integrity_metrics["ask_packets"] += 1
+
+                    _, has_nonzero_depth = inspect_depth_packet(response)
+
+                    if packet_side == "bid" and has_nonzero_depth:
+                        integrity_metrics["bid_nonzero_packets"] += 1
+                    elif packet_side == "ask" and has_nonzero_depth:
+                        integrity_metrics["ask_nonzero_packets"] += 1
+
+                    integrity_metrics["elapsed_seconds"] = (
+                        time.monotonic() - integrity_window_started
+                    )
+
+                    if evaluate_depth_integrity(
+                        market,
+                        integrity_metrics,
+                    ):
+                        integrity_window_started = time.monotonic()
+                        integrity_metrics = {
+                            "packets": 0,
+                            "bid_packets": 0,
+                            "ask_packets": 0,
+                            "bid_nonzero_packets": 0,
+                            "ask_nonzero_packets": 0,
+                            "elapsed_seconds": 0.0,
+                        }
+
+                if first_packets_logged < 3:
+                    logger.info(
+                        "%s depth packet #%s: type=%s repr=%s",
+                        market,
+                        packet_count,
+                        type(response).__name__,
+                        str(response)[:1000],
+                    )
+                    first_packets_logged += 1
+
+                if not is_trading_session(received_at):
+                    continue
+
+                rows = normalize_depth_response(
+                    response,
+                    received_at,
+                    market,
+                )
+
+                if rows:
+                    normalized_count += 1
+
+                    safe_queue_put(
+                        depth_queue,
+                        rows,
+                        f"depth_{market.lower()}",
+                    )
+
+                    with STATE_LOCK:
+                        STATE["last_depth"] = received_at
+                        STATE["depth_snapshots"] += 1
+                        STATE["reported_stale_depth"] = False
+
+                        market_state = MARKET_STATE[market]
+                        market_state["last_depth"] = received_at
+                        market_state["depth_snapshots"] += 1
+                        market_state["reported_stale_depth"] = False
+
+                if time.monotonic() - last_diag >= 30:
+                    with STATE_LOCK:
+                        integrity_status = MARKET_STATE[market][
+                            "depth_integrity_status"
+                        ]
+
+                    logger.info(
+                        "%s depth diagnostics: packets=%s bid=%s ask=%s "
+                        "normalized=%s queue=%s integrity=%s",
+                        market,
+                        packet_count,
+                        bid_packets,
+                        ask_packets,
+                        normalized_count,
+                        depth_queue.qsize(),
+                        integrity_status,
+                    )
+                    last_diag = time.monotonic()
+
+        except Exception as exc:
+            if SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                logger.warning(
+                    "FEED RECONNECT | %s depth | error=%s",
+                    market,
+                    exc,
+                )
+                recovered = False
+                if "429" not in str(exc).lower():
+                    recovered = probe_token_after_feed_error(exc)
+
+                if not recovered:
+                    send_throttled_error(
+                        feed_key,
+                        f"{market} depth feed error: {exc}",
+                    )
+                wait_feed_reconnect(feed_key, exc)
+
+        finally:
+            force_close_feed(feed_key, depth_feed)
+            _unregister_feed(feed_key, depth_feed)
+
+
+# ============================================================
+# COMBINED FUTURES + SPOT MARKET FEED
+# ============================================================
+
+
+def combined_market_collector():
+    """One Live Market Feed WebSocket carrying both NIFTY futures and index."""
+    instruments = [
+        (
+            MarketFeed.NSE_FNO,
+            str(MARKETS["NIFTY"]["futures_security_id"]),
+            MarketFeed.Full,
+        ),
+        (
+            MarketFeed.IDX,
+            str(MARKETS["NIFTY"]["index_security_id"]),
+            MarketFeed.Ticker,
+        ),
+    ]
+
+    packet_count = 0
+    normalized_count = 0
+    first_packets_logged = 0
+    last_diag = time.monotonic()
+    feed_key = "combined_market"
+
+    while not STOP_EVENT.is_set():
+        if not SESSION_ACTIVE.wait(timeout=1.0):
+            continue
+
+        market_feed = None
+
+        try:
+            logger.info("Starting combined NIFTY futures + spot/index Market Feed...")
+
+            ensure_access_token_valid("combined futures/spot startup")
+
+            with TOKEN_LOCK:
+                token = DHAN_ACCESS_TOKEN
+                feed_token_generation = TOKEN_GENERATION
+
+            dhan_context = DhanContext(CLIENT_ID, token)
+            market_feed = ResilientMarketFeed(dhan_context, instruments, "v2")
+            logger.info("Combined Market WebSocket instruments: %s", instruments)
+
+            _register_feed(feed_key, market_feed)
+            market_feed.run_forever()
+
+            logger.info(
+                "FEED CONNECTED | NIFTY futures + spot/index | single combined WebSocket"
+            )
+
+            while SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                if _token_rotated(feed_token_generation):
+                    logger.info("Combined market feed token rotated; reconnecting.")
+                    force_close_feed(feed_key, market_feed)
+                    break
+
+                response = market_feed.get_data()
+                note_feed_success(feed_key)
+                if response is None:
+                    raise RuntimeError(
+                        "Combined futures/spot feed returned no packet; likely server disconnect."
+                    )
+
+                packet_count += 1
+                received_at = now_ist()
+
+                if not is_trading_session(received_at):
+                    continue
+
+                if first_packets_logged < 8:
+                    logger.info(
+                        "Combined market packet #%s: type=%s repr=%s",
+                        packet_count,
+                        type(response).__name__,
+                        str(response)[:1000],
+                    )
+                    first_packets_logged += 1
+
+                normalized = normalize_market_response(response, received_at)
+                if normalized is None:
+                    continue
+
+                market = normalized.get("market")
+                security_id = (
+                    str(normalized.get("security_id"))
+                    if normalized.get("security_id") is not None
+                    else None
+                )
+                packet_type = str(normalized.get("packet_type") or "").strip().lower()
+
+                if market != "NIFTY":
+                    logger.warning(
+                        "Ignoring combined market packet for unknown market: %s", market
+                    )
+                    continue
+
+                if security_id == str(MARKETS["NIFTY"]["futures_security_id"]):
+                    if packet_type != "full data":
+                        continue
+                    safe_queue_put(futures_queue, normalized, "futures")
+                    with STATE_LOCK:
+                        STATE["last_futures"] = received_at
+                        STATE["reported_stale_futures"] = False
+                        MARKET_STATE[market]["last_futures"] = received_at
+                        MARKET_STATE[market]["reported_stale_futures"] = False
+                    normalized_count += 1
+
+                elif security_id == str(MARKETS["NIFTY"]["index_security_id"]):
+                    # Official DhanHQ-py returns the type string "Ticker Data".
+                    # The previous allow-list accepted only "ticker" and silently
+                    # discarded every valid NIFTY index packet, leaving Spot=N/A.
+                    if packet_type not in {"ticker data", "ticker", ""}:
+                        logger.warning(
+                            "Ignoring NIFTY index packet with unexpected packet_type=%r; security_id=%s",
+                            packet_type,
+                            security_id,
+                        )
+                        continue
+                    safe_queue_put(spot_queue, normalized, "spot")
+                    with STATE_LOCK:
+                        STATE["last_spot"] = received_at
+                        STATE["reported_stale_spot"] = False
+                        MARKET_STATE[market]["last_spot"] = received_at
+                        MARKET_STATE[market]["reported_stale_spot"] = False
+                    normalized_count += 1
+
+                if time.monotonic() - last_diag >= 30:
+                    logger.info(
+                        "Combined market diagnostics: packets=%s normalized=%s futures_q=%s spot_q=%s",
+                        packet_count,
+                        normalized_count,
+                        futures_queue.qsize(),
+                        spot_queue.qsize(),
+                    )
+                    last_diag = time.monotonic()
+
+        except Exception as exc:
+            if SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                recovered = False
+                if "429" not in str(exc).lower():
+                    recovered = probe_token_after_feed_error(exc)
+
+                if not recovered:
+                    send_throttled_error(
+                        feed_key,
+                        f"Combined futures/spot market feed error: {exc}",
+                    )
+                wait_feed_reconnect(feed_key, exc)
+
+        finally:
+            force_close_feed(feed_key, market_feed)
+            _unregister_feed(feed_key, market_feed)
+
+
+# ============================================================
+# OPTION CHAIN COLLECTOR
+# ============================================================
+
+
+def option_collector():
+    while not STOP_EVENT.is_set():
+        if not SESSION_ACTIVE.wait(timeout=1.0):
+            continue
+
+        disabled, disabled_reason, retry_not_before = option_chain_pause_state()
+        if disabled:
+            STOP_EVENT.wait(30.0)
+            continue
+        remaining_pause = retry_not_before - time.monotonic()
+        if remaining_pause > 0:
+            STOP_EVENT.wait(min(30.0, remaining_pause))
+            continue
+
+        for market in MARKETS:
+            if STOP_EVENT.is_set() or not SESSION_ACTIVE.is_set():
+                break
+
+            try:
+                payload, expiry = fetch_option_chain(market)
+                received_at = now_ist()
+
+                rows = normalize_option_chain(
+                    payload,
+                    expiry,
+                    received_at,
+                    market,
+                )
+
+                if rows:
+                    safe_queue_put(
+                        options_queue,
+                        rows,
+                        f"options_{market.lower()}",
+                    )
+
+                    with STATE_LOCK:
+                        STATE["last_options"] = received_at
+                        STATE["option_requests"] += 1
+                        STATE["reported_stale_options"] = False
+
+                        market_state = MARKET_STATE[market]
+                        market_state["last_options"] = received_at
+                        market_state["option_requests"] += 1
+                        market_state["reported_stale_options"] = False
+
+            except Exception as exc:
+                if SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                    disabled, _, retry_not_before = option_chain_pause_state()
+                    if disabled:
+                        # The explicit pause notification already contains the
+                        # denial reason; avoid sending a duplicate Telegram alert.
+                        logger.error("Option Chain disabled for this session: %s", exc)
+                    else:
+                        send_throttled_error(
+                            f"option_collector_{market.lower()}",
+                            f"{market} option chain error: {exc}",
+                        )
+                STOP_EVENT.wait(
+                    min(
+                        float(OPTION_CHAIN_BACKOFF_MAX_SECONDS),
+                        float(OPTION_CHAIN_BACKOFF_BASE_SECONDS) * 2,
+                    )
+                )
+
+        # Expiry is cached, so each polling cycle now performs one Option
+        # Chain request per market instead of expiry-list + chain. The request
+        # helper additionally enforces Dhan's 3-second spacing and backs off
+        # on 429/transport failures.
+        STOP_EVENT.wait(OPTION_CHAIN_INTERVAL)
+
+
+# ============================================================
+# WRITERS
+# ============================================================
+
+
+def should_force_flush():
+    return FORCE_FLUSH_EVENT.is_set()
+
+
+def _flush_multi_market_buffer(
+    buffer,
+    kind,
+    base_name,
+    state_key,
+):
+    if not buffer:
+        return 0
+
+    grouped = {}
+
+    for row in buffer:
+        if not isinstance(row, dict):
+            continue
+
+        market = row.get("market")
+        if market not in MARKETS:
+            continue
+
+        grouped.setdefault(market, []).append(row)
+
+    total_written = 0
+
+    for market, rows in grouped.items():
+        written = write_rows_to_chunk(
+            rows,
+            market_data_dir(market, kind),
+            base_name,
+        )
+
+        total_written += written
+
+        with STATE_LOCK:
+            STATE[state_key] += written
+            MARKET_STATE[market][state_key] += written
+
+        logger.info(
+            "Flushed %s %s rows to %s",
+            market,
+            written,
+            market_data_dir(market, kind),
+        )
+
+    buffer.clear()
+    return total_written
+
+
+def _multi_market_writer(
+    queue,
+    kind,
+    base_name,
+    state_key,
+    queue_name,
+):
+    """Write rows one completed 5-minute time bucket at a time.
+
+    Rows stay buffered until a newer time bucket arrives. This prevents the
+    writer's wall-clock timer from splitting a single 5-minute market bucket
+    into tiny part files simply because the queue happened to be observed
+    shortly after the bucket boundary.
+
+    A bucket can still legitimately produce multiple part files when it
+    exceeds MAX_ROWS_PER_PART. Explicit force-flush/session-close also writes
+    the currently open bucket so shutdown does not leave data in memory.
+    """
+    buffers = {}
+    latest_bucket = {}
+
+    def flush_bucket(market, chunk_start):
+        bucket_key = (market, chunk_start)
+        rows = buffers.pop(bucket_key, None)
+
+        if not rows:
+            return 0
+
+        written = write_rows_to_chunk(
+            rows,
+            market_data_dir(market, kind),
+            base_name,
+        )
+
+        with STATE_LOCK:
+            STATE[state_key] += written
+            MARKET_STATE[market][state_key] += written
+
+        logger.info(
+            "Flushed %s %s rows for %s bucket %s",
+            market,
+            written,
+            kind,
+            chunk_start.strftime("%Y-%m-%d %H:%M"),
+        )
+
+        return written
+
+    def flush_completed_before(market, chunk_start):
+        """Flush buckets strictly older than the newly observed bucket."""
+        pending = sorted(
+            bucket
+            for (bucket_market, bucket) in buffers
+            if bucket_market == market and bucket < chunk_start
+        )
+
+        total = 0
+        for bucket in pending:
+            total += flush_bucket(market, bucket)
+        return total
+
+    def flush_all():
+        total = 0
+        pending = sorted(
+            list(buffers.keys()),
+            key=lambda item: (item[0], item[1]),
+        )
+
+        for market, bucket in pending:
+            total += flush_bucket(market, bucket)
+
+        return total
+
+    while True:
+        if should_force_flush():
+            try:
+                flush_all()
+            except Exception as exc:
+                send_throttled_error(
+                    f"{queue_name}_force_flush",
+                    f"{queue_name} force-flush error: {exc}",
+                )
+
+        try:
+            # A queue timeout is only a wake-up opportunity. It must never
+            # determine Parquet file boundaries. Bucket transitions and
+            # explicit force-flush/session-close do that.
+            try:
+                item = queue.get(timeout=1.0)
+            except Empty:
+                continue
+
+            if item is None:
+                break
+
+            items = item if isinstance(item, list) else [item]
+
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+
+                market = row.get("market")
+                if market not in MARKETS:
+                    continue
+
+                received_at = row.get("received_at")
+                if received_at is None:
+                    received_at = now_ist()
+
+                chunk_start = get_chunk_start(received_at)
+
+                previous_bucket = latest_bucket.get(market)
+
+                if previous_bucket is not None and chunk_start < previous_bucket:
+                    # Normally impossible for the live queues, but keep late
+                    # rows in their original bucket rather than corrupting the
+                    # timestamp partition. They will be written on the next
+                    # explicit flush.
+                    logger.warning(
+                        "%s writer received out-of-order row: %s < latest %s",
+                        queue_name,
+                        chunk_start,
+                        previous_bucket,
+                    )
+
+                elif previous_bucket is not None and chunk_start > previous_bucket:
+                    # The first row from a new bucket means the previous bucket
+                    # is complete for this live stream. Flush it now, then
+                    # continue accumulating the new bucket.
+                    flush_completed_before(market, chunk_start)
+
+                latest_bucket[market] = (
+                    max(
+                        chunk_start,
+                        previous_bucket,
+                    )
+                    if previous_bucket is not None
+                    else chunk_start
+                )
+
+                buffers.setdefault(
+                    (market, chunk_start),
+                    [],
+                ).append(row)
+
+        except Exception as exc:
+            send_throttled_error(
+                queue_name,
+                f"{queue_name} writer error: {exc}",
+            )
+
+    # Final explicit flush when the writer receives its sentinel.
+    try:
+        flush_all()
+    except Exception as exc:
+        send_throttled_error(
+            f"{queue_name}_final",
+            f"Final {queue_name} write error: {exc}",
+        )
+
+
+def depth_writer():
+    _multi_market_writer(
+        depth_queue,
+        "depth",
+        "depth200",
+        "depth_rows",
+        "depth_writer",
+    )
+
+
+def futures_writer():
+    _multi_market_writer(
+        futures_queue,
+        "futures",
+        "futures",
+        "futures_rows",
+        "futures_writer",
+    )
+
+
+def spot_writer():
+    _multi_market_writer(
+        spot_queue,
+        "spot",
+        "spot",
+        "spot_rows",
+        "spot_writer",
+    )
+
+
+def options_writer():
+    _multi_market_writer(
+        options_queue,
+        "options",
+        "options",
+        "options_rows",
+        "options_writer",
+    )
+
+
+# ============================================================
+# HEALTH REPORT
+# ============================================================
+
+
+def format_timestamp(timestamp):
+    if timestamp is None:
+        return "N/A"
+
+    return to_ist(timestamp).strftime("%H:%M:%S")
+
+
+def calculate_age(
+    current,
+    timestamp,
+):
+    if timestamp is None:
+        return None
+
+    return (current - to_ist(timestamp)).total_seconds()
+
+
+def send_health_report():
+    current = now_ist()
+
+    if not is_nse_trading_day(current):
+        return
+
+    with STATE_LOCK:
+        market_snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
+        totals = {
+            key: STATE[key]
+            for key in (
+                "depth_rows",
+                "futures_rows",
+                "spot_rows",
+                "options_rows",
+                "depth_snapshots",
+                "option_requests",
+            )
+        }
+
+    message = (
+        "🟢 NIFTY-ONLY COLLECTOR HEALTH\n\n"
+        f"Date: {current:%Y-%m-%d}\n"
+        "Session monitoring active\n"
+    )
+
+    for market in MARKETS:
+        snapshot = market_snapshots[market]
+
+        message += f"\n{market}\n"
+
+        for title, key, threshold in (
+            ("200-Level Depth", "last_depth", STALE_AFTER_SECONDS),
+            ("Futures", "last_futures", STALE_AFTER_SECONDS),
+            ("Spot/Index", "last_spot", STALE_AFTER_SECONDS),
+            ("Option Chain", "last_options", OPTION_STALE_AFTER_SECONDS),
+        ):
+            timestamp = snapshot[key]
+            age = calculate_age(current, timestamp)
+            message += (
+                f"{title}: {format_timestamp(timestamp)} (age={age:.1f}s)\n"
+                if age is not None
+                else f"{title}: N/A\n"
+            )
+
+        message += (
+            f"Depth snapshots: {snapshot['depth_snapshots']:,}\n"
+            f"Depth integrity: {snapshot['depth_integrity_status']}\n"
+            f"Integrity packets: {snapshot['depth_integrity_packets']:,} "
+            f"(bid={snapshot['depth_integrity_bid_packets']:,}, "
+            f"ask={snapshot['depth_integrity_ask_packets']:,})\n"
+            f"Non-zero depth packets: "
+            f"(bid={snapshot['depth_integrity_bid_nonzero_packets']:,}, "
+            f"ask={snapshot['depth_integrity_ask_nonzero_packets']:,})\n"
+            f"Data gate: {('FRESH' if market_data_gate(market)[0] else 'BLOCKED')}\n"
+            f"Option requests: {snapshot['option_requests']:,}\n"
+        )
+
+    message += (
+        "\nCollected totals since session reset:\n"
+        f"Depth rows: {totals['depth_rows']:,}\n"
+        f"Futures rows: {totals['futures_rows']:,}\n"
+        f"Spot rows: {totals['spot_rows']:,}\n"
+        f"Option rows: {totals['options_rows']:,}\n"
+        f"Depth snapshots: {totals['depth_snapshots']:,}\n"
+        f"Option requests: {totals['option_requests']:,}"
+    )
+
+    send_telegram(message)
+
+
+# ============================================================
+# STREAM HEARTBEAT
+# ============================================================
+
+
+def stream_heartbeat():
+    """Log independent feed state every 30 seconds."""
+    while not STOP_EVENT.is_set():
+        if SESSION_ACTIVE.is_set():
+            with STATE_LOCK:
+                snapshots = {
+                    market: {
+                        "depth": MARKET_STATE[market]["last_depth"],
+                        "futures": MARKET_STATE[market]["last_futures"],
+                        "spot": MARKET_STATE[market]["last_spot"],
+                        "depth_integrity_status": MARKET_STATE[market][
+                            "depth_integrity_status"
+                        ],
+                    }
+                    for market in MARKETS
+                }
+                queues = {
+                    "depth": depth_queue.qsize(),
+                    "futures": futures_queue.qsize(),
+                    "spot": spot_queue.qsize(),
+                    "options": options_queue.qsize(),
+                }
+
+            logger.info(
+                "STREAM HEARTBEAT | markets=%s | queues=%s | depth_integrity=%s",
+                snapshots,
+                queues,
+                {
+                    market: snapshots[market].get("depth_integrity_status")
+                    for market in MARKETS
+                },
+            )
+
+        STOP_EVENT.wait(30.0)
+
+
+# ============================================================
+# DATA FRESHNESS / TRADE GATE
+# ============================================================
+
+
+def market_data_gate(market):
+    """Return (is_fresh, reasons) for future strategy/trading consumers."""
+    current = now_ist()
+
+    with STATE_LOCK:
+        snapshot = dict(MARKET_STATE[market])
+
+    reasons = []
+
+    feed_specs = (
+        ("depth", "200-Level Depth", STALE_AFTER_SECONDS),
+        ("futures", "Futures", STALE_AFTER_SECONDS),
+        ("spot", "Spot/Index", STALE_AFTER_SECONDS),
+    )
+
+    for key, name, threshold in feed_specs:
+        timestamp = snapshot[f"last_{key}"]
+        age = calculate_age(current, timestamp)
+
+        if age is None or age > threshold:
+            reasons.append(
+                f"{name} stale (age={age:.1f}s)"
+                if age is not None
+                else f"{name} has no data"
+            )
+
+    if snapshot["depth_integrity_status"] != "HEALTHY":
+        reasons.append(
+            f"200-Level Depth integrity={snapshot['depth_integrity_status']}"
+        )
+
+    # Option Chain is supplemental. It must not block the futures/DOM core
+    # research gate when its separate REST endpoint is temporarily unavailable.
+    return (not reasons), reasons
+
+
+# ============================================================
+# STALE FEED CHECK
+# ============================================================
+
+
+def check_stale_feed(
+    market,
+    feed_name,
+    last_timestamp,
+    stale_after_seconds,
+    state_key,
+):
+    if last_timestamp is None:
+        return
+
+    current = now_ist()
+    age = calculate_age(
+        current,
+        last_timestamp,
+    )
+
+    if age is None or age <= stale_after_seconds:
+        return
+
+    with STATE_LOCK:
+        market_state = MARKET_STATE[market]
+        if market_state[state_key]:
+            return
+        market_state[state_key] = True
+
+    send_telegram(
+        "⚠️ DATA FEED STALE\n\n"
+        f"Market: {market}\n"
+        f"Feed: {feed_name}\n"
+        f"Last update: {format_timestamp(last_timestamp)}\n"
+        f"Age: {age:.1f} seconds"
+    )
+
+
+def monitor_stale_feeds():
+    while True:
+        current = now_ist()
+
+        if is_trading_session(current):
+            with STATE_LOCK:
+                snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
+
+            for market in MARKETS:
+                snapshot = snapshots[market]
+
+                check_stale_feed(
+                    market,
+                    "200-Level Depth",
+                    snapshot["last_depth"],
+                    STALE_AFTER_SECONDS,
+                    "reported_stale_depth",
+                )
+
+                check_stale_feed(
+                    market,
+                    "Futures",
+                    snapshot["last_futures"],
+                    STALE_AFTER_SECONDS,
+                    "reported_stale_futures",
+                )
+
+                check_stale_feed(
+                    market,
+                    "Spot/Index",
+                    snapshot["last_spot"],
+                    STALE_AFTER_SECONDS,
+                    "reported_stale_spot",
+                )
+
+                check_stale_feed(
+                    market,
+                    "Option Chain",
+                    snapshot["last_options"],
+                    OPTION_STALE_AFTER_SECONDS,
+                    "reported_stale_options",
+                )
+
+        time.sleep(5)
+
+
+# ============================================================
+# RECOVERY MONITOR
+# ============================================================
+
+
+def monitor_recovery():
+    previous_states = {
+        market: {
+            "depth": False,
+            "futures": False,
+            "spot": False,
+            "options": False,
+        }
+        for market in MARKETS
+    }
+
+    while True:
+        current = now_ist()
+
+        if is_trading_session(current):
+            with STATE_LOCK:
+                snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
+
+            thresholds = {
+                "depth": STALE_AFTER_SECONDS,
+                "futures": STALE_AFTER_SECONDS,
+                "spot": STALE_AFTER_SECONDS,
+                "options": OPTION_STALE_AFTER_SECONDS,
+            }
+
+            names = {
+                "depth": "200-Level Depth",
+                "futures": "Futures",
+                "spot": "Spot/Index",
+                "options": "Option Chain",
+            }
+
+            state_keys = {
+                "depth": "reported_stale_depth",
+                "futures": "reported_stale_futures",
+                "spot": "reported_stale_spot",
+                "options": "reported_stale_options",
+            }
+
+            for market in MARKETS:
+                snapshot = snapshots[market]
+
+                for feed_key in ("depth", "futures", "spot", "options"):
+                    timestamp = snapshot[f"last_{feed_key}"]
+
+                    if timestamp is None:
+                        stale = True
+                    else:
+                        age = calculate_age(current, timestamp)
+                        stale = age is None or age > thresholds[feed_key]
+
+                    if previous_states[market][feed_key] and not stale:
+                        send_telegram(
+                            "✅ DATA FEED RECOVERED\n\n"
+                            f"Market: {market}\n"
+                            f"Feed: {names[feed_key]}"
+                        )
+
+                        with STATE_LOCK:
+                            MARKET_STATE[market][state_keys[feed_key]] = False
+
+                    previous_states[market][feed_key] = stale
+
+        time.sleep(5)
+
+
+# ============================================================
+# SCHEDULED REPORTS
+# ============================================================
+#
+# Daily health/EOD timing is handled by session_supervisor().
+# The standalone legacy scheduler is intentionally not started.
+#
+
+# ============================================================
+# EOD REPORT
+# ============================================================
+
+
+def send_eod_report():
+    current = now_ist()
+
+    with STATE_LOCK:
+        market_snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
+        totals = {
+            key: STATE[key]
+            for key in (
+                "depth_rows",
+                "futures_rows",
+                "spot_rows",
+                "options_rows",
+                "depth_snapshots",
+                "option_requests",
+            )
+        }
+
+    message = (
+        "📊 NIFTY-ONLY COLLECTOR EOD REPORT\n\n"
+        f"Date: {current:%Y-%m-%d}\n"
+        "Session: 09:15–15:40 IST\n"
+    )
+
+    for market in MARKETS:
+        snapshot = market_snapshots[market]
+        message += (
+            f"\n{market}\n"
+            f"Depth rows: {snapshot['depth_rows']:,}\n"
+            f"Futures rows: {snapshot['futures_rows']:,}\n"
+            f"Spot rows: {snapshot['spot_rows']:,}\n"
+            f"Option rows: {snapshot['options_rows']:,}\n"
+            f"Depth snapshots: {snapshot['depth_snapshots']:,}\n"
+            f"Depth integrity: {snapshot['depth_integrity_status']}\n"
+            f"Option requests: {snapshot['option_requests']:,}\n"
+            f"Last depth: {format_timestamp(snapshot['last_depth'])}\n"
+            f"Last futures: {format_timestamp(snapshot['last_futures'])}\n"
+            f"Last spot: {format_timestamp(snapshot['last_spot'])}\n"
+            f"Last options: {format_timestamp(snapshot['last_options'])}\n"
+            f"Data root: {MARKET_DIRS[market]['root']}\n"
+        )
+
+    message += (
+        "\nTotals\n"
+        f"Depth rows: {totals['depth_rows']:,}\n"
+        f"Futures rows: {totals['futures_rows']:,}\n"
+        f"Spot rows: {totals['spot_rows']:,}\n"
+        f"Option rows: {totals['options_rows']:,}\n"
+        f"Depth snapshots: {totals['depth_snapshots']:,}\n"
+        f"Option requests: {totals['option_requests']:,}"
+    )
+
+    send_telegram(message)
+
+
+# ============================================================
+# SHUTDOWN
+# ============================================================
+
+
+def shutdown():
+    logger.info("Shutdown requested.")
+
+    STOP_EVENT.set()
+    SESSION_ACTIVE.clear()
+    close_active_feeds()
+    FORCE_FLUSH_EVENT.set()
+
+    logger.info("Shutdown feed-close phase completed.")
+
+    for queue in (
+        depth_queue,
+        futures_queue,
+        spot_queue,
+        options_queue,
+    ):
+        try:
+            queue.put(
+                None,
+                timeout=2,
+            )
+        except Exception:
+            pass
+
+
+# ============================================================
+# STARTUP SELF-TEST
+# ============================================================
+
+
+def run_reliability_self_test():
+    if FEED_RECEIVE_TIMEOUT_SECONDS >= 40:
+        raise RuntimeError(
+            "FEED_RECEIVE_TIMEOUT_SECONDS must remain below Dhan's 40-second keepalive cutoff."
+        )
+
+    if (
+        FEED_RECONNECT_INITIAL_SECONDS <= 0
+        or FEED_RECONNECT_MAX_SECONDS < FEED_RECONNECT_INITIAL_SECONDS
+    ):
+        raise RuntimeError("Invalid feed reconnect backoff configuration.")
+
+    if (
+        FEED_429_BACKOFF_INITIAL_SECONDS <= 0
+        or FEED_429_BACKOFF_MAX_SECONDS < FEED_429_BACKOFF_INITIAL_SECONDS
+    ):
+        raise RuntimeError("Invalid HTTP 429 backoff configuration.")
+
+    if TOKEN_PREFLIGHT_RETRIES < 1:
+        raise RuntimeError("TOKEN_PREFLIGHT_RETRIES must be >= 1.")
+
+    # NIFTY-only core must remain at two live market WebSockets: one combined
+    # futures+index feed and one 200-level depth feed. This keeps headroom
+    # below Dhan's five-connection-per-user limit for other infrastructure.
+    if len(MARKETS) != 1:
+        raise RuntimeError("This collector is intentionally NIFTY-only.")
+
+    if OPTION_CHAIN_MIN_INTERVAL_SECONDS < 3.0:
+        raise RuntimeError(
+            "OPTION_CHAIN_MIN_INTERVAL_SECONDS must be at least 3 seconds."
+        )
+
+    if OPTION_CHAIN_RETRY_ATTEMPTS < 1:
+        raise RuntimeError("OPTION_CHAIN_RETRY_ATTEMPTS must be >= 1.")
+
+    logger.info("Reliability configuration self-test: PASSED.")
+    logger.info("Single-instance protection: OS-level advisory lock enabled.")
+    logger.info(
+        "Writer policy: bucket-aware 5-minute Parquet writes; queue timeouts do not flush; completed buckets flush on bucket transition; current bucket flushes only on force-flush/session-close."
+    )
+
+
+def run_depth_integrity_self_test():
+    """Verify integrity detection logic without connecting to Dhan."""
+    healthy_bid = {
+        "type": "Bid",
+        "depth": [
+            {"price": 100.0, "quantity": 10, "orders": 1},
+        ],
+    }
+    healthy_ask = {
+        "type": "Ask",
+        "depth": [
+            {"price": 100.5, "quantity": 12, "orders": 1},
+        ],
+    }
+    zero_ask = {
+        "type": "Ask",
+        "depth": [
+            {"price": 0.0, "quantity": 0, "orders": 0},
+        ],
+    }
+
+    if inspect_depth_packet(healthy_bid) != ("bid", True):
+        raise RuntimeError("Depth integrity self-test failed for healthy Bid.")
+
+    if inspect_depth_packet(healthy_ask) != ("ask", True):
+        raise RuntimeError("Depth integrity self-test failed for healthy Ask.")
+
+    if inspect_depth_packet(zero_ask) != ("ask", False):
+        raise RuntimeError("Depth integrity self-test failed for zero Ask.")
+
+    logger.info("Depth integrity parser self-test: PASSED.")
+
+
+# ============================================================
+# STARTUP
+# ============================================================
+
+
+def log_startup_status():
+    current = now_ist()
+    trading_day, reason = trading_day_status()
+
+    logger.info(
+        "Current IST time: %s",
+        current.strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+    logger.info(
+        "Trading day: %s (%s)",
+        trading_day,
+        reason,
+    )
+
+    logger.info(
+        "Session window: %s - %s IST",
+        MARKET_OPEN,
+        MARKET_CLOSE,
+    )
+
+    logger.info(
+        "Depth integrity check: every %.1fs window, min packets=%d, min side packets=%d",
+        DEPTH_INTEGRITY_WINDOW_SECONDS,
+        DEPTH_INTEGRITY_MIN_PACKETS,
+        DEPTH_INTEGRITY_MIN_SIDE_PACKETS,
+    )
+
+    logger.info(
+        "Reliability: websocket receive timeout=%.1fs reconnect backoff=%.1fs option min interval=%.1fs option retry attempts=%d",
+        FEED_RECEIVE_TIMEOUT_SECONDS,
+        FEED_RECONNECT_INITIAL_SECONDS,
+        OPTION_CHAIN_MIN_INTERVAL_SECONDS,
+        OPTION_CHAIN_RETRY_ATTEMPTS,
+    )
+
+    logger.info(
+        "Daily authentication: %02d:%02d IST",
+        DAILY_AUTH_HOUR,
+        DAILY_AUTH_MINUTE,
+    )
+
+    logger.info(
+        "Collection scope: NIFTY only. BANKNIFTY feeds are disabled.",
+    )
+
+    logger.info(
+        "WebSocket architecture: 1 combined futures+spot Live Market Feed + 1 Full Market Depth socket = 2 sockets total.",
+    )
+    logger.info(
+        "Pre-session token validation: Dhan /v2/profile before 09:15 feed startup.",
+    )
+
+    logger.info(
+        "Instrument master: %s",
+        INSTRUMENT_MASTER_URL,
+    )
+
+    for market, config in MARKETS.items():
+        logger.info(
+            "%s index Security ID: %s",
+            market,
+            config["index_security_id"],
+        )
+        logger.info(
+            "%s futures Security ID: %s",
+            market,
+            config.get("futures_security_id_override"),
+        )
+        logger.info(
+            "%s data root: %s",
+            market,
+            MARKET_DIRS[market]["root"],
+        )
+
+
+def start_background_threads():
+    writer_threads = [
+        threading.Thread(
+            target=depth_writer,
+            name="depth-writer",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=futures_writer,
+            name="futures-writer",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=spot_writer,
+            name="spot-writer",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=options_writer,
+            name="options-writer",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=monitor_stale_feeds,
+            name="stale-monitor",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=monitor_recovery,
+            name="recovery-monitor",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=stream_heartbeat,
+            name="stream-heartbeat",
+            daemon=True,
+        ),
+    ]
+
+    for thread in writer_threads:
+        thread.start()
+
+    return writer_threads
+
+
+def start_session_feed_threads():
+    """Start exactly one set of collector threads for the active session."""
+    global SESSION_FEED_THREADS
+
+    with SESSION_FEED_THREADS_LOCK:
+        alive_threads = [thread for thread in SESSION_FEED_THREADS if thread.is_alive()]
+
+        if alive_threads:
+            logger.warning(
+                "Session feed threads already running; refusing to start duplicates: %s",
+                [thread.name for thread in alive_threads],
+            )
+            return alive_threads
+
+        SESSION_FEED_THREADS = []
+
+        collector_threads = []
+
+        for market in MARKETS:
+            collector_threads.append(
+                threading.Thread(
+                    target=depth_collector,
+                    args=(market,),
+                    name=f"depth-{market.lower()}",
+                    daemon=True,
+                )
+            )
+
+        collector_threads.extend(
+            [
+                threading.Thread(
+                    target=combined_market_collector,
+                    name="combined-market-collector",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=option_collector,
+                    name="option-collector",
+                    daemon=True,
+                ),
+            ]
+        )
+
+        SESSION_FEED_THREADS = collector_threads
+
+        for thread in collector_threads:
+            thread.start()
+
+        logger.info(
+            "Started %d session feed threads: %s",
+            len(collector_threads),
+            [thread.name for thread in collector_threads],
+        )
+
+        return list(collector_threads)
+
+
+def stop_session_feeds():
+    """Stop all session feed connections and wait for their threads to exit."""
+    global SESSION_FEED_THREADS
+
+    logger.info(
+        "Stopping NIFTY-only market feeds at session close (%s IST).",
+        MARKET_CLOSE.strftime("%H:%M:%S"),
+    )
+
+    # First prevent collectors from creating/reconnecting any new WebSocket.
+    SESSION_ACTIVE.clear()
+
+    # Then force-close every currently registered feed. The transport close is
+    # intentionally non-blocking and wakes receive() so collector threads can
+    # reach their finally blocks.
+    close_active_feeds()
+
+    with SESSION_FEED_THREADS_LOCK:
+        session_threads = list(SESSION_FEED_THREADS)
+
+    # Wait for every session collector to unwind, with one shared deadline.
+    # This is important: we do not want a previous day's depth thread/socket
+    # still alive when the next morning creates a new one.
+    join_deadline = time.monotonic() + 5.0
+    for thread in session_threads:
+        remaining = max(0.0, join_deadline - time.monotonic())
+        if remaining <= 0.0:
+            break
+        thread.join(timeout=remaining)
+
+    for thread in session_threads:
+        if thread.is_alive():
+            logger.warning(
+                "Session feed thread did not exit within shutdown deadline: %s",
+                thread.name,
+            )
+
+    # One final close handles any feed that was registered during the race
+    # between the initial snapshot and thread teardown.
+    close_active_feeds()
+
+    with FEED_OBJECTS_LOCK:
+        remaining_feeds = list(FEED_OBJECTS.keys())
+
+    if remaining_feeds:
+        logger.warning(
+            "Feed objects still registered after session shutdown: %s",
+            remaining_feeds,
+        )
+
+    with SESSION_FEED_THREADS_LOCK:
+        SESSION_FEED_THREADS = [
+            thread for thread in SESSION_FEED_THREADS if thread.is_alive()
+        ]
+
+    logger.info(
+        "NIFTY-only market feeds stopped for the session. Active feed objects=%s",
+        remaining_feeds or "none",
+    )
+
+
+def run_one_trading_session():
+    session_date = now_ist().date()
+
+    if not wait_for_authenticated_session():
+        logger.warning(
+            "Skipping trading session for %s because authentication is not ready.",
+            session_date,
+        )
+        return
+
+    if not _wait_for_session_start():
+        return
+
+    reset_session_state(session_date)
+
+    # A successful generateAccessToken response is not enough for a data
+    # session: validate the token through Dhan's Profile API immediately
+    # before opening market WebSockets. This catches account/session token
+    # invalidation before it becomes a feed storm at 09:15.
+    ensure_access_token_valid("pre-session 09:15 startup")
+
+    SESSION_ACTIVE.set()
+
+    start_session_feed_threads()
+
+    send_telegram(
+        "🚀 NIFTY-only trading session started.\n\n"
+        "Feeds:\n"
+        "• NIFTY Futures 200-Level Depth\n"
+        "• NIFTY Futures Full Feed + Spot/Index (combined WebSocket)\n"
+        "• NIFTY Option Chain\n\n"
+        "Collection: 09:15–15:40 IST\n"
+        "Market WebSockets: 2 total (1 combined futures+spot + 1 depth)\n"
+        "Core data gate: futures + spot + 200-level depth must be fresh; Option Chain is supplemental.\n"
+        "Daily authentication: 08:50 IST"
+    )
+
+    health_target = now_ist().replace(
+        hour=9,
+        minute=20,
+        second=0,
+        microsecond=0,
+    )
+
+    while not STOP_EVENT.is_set() and SESSION_ACTIVE.is_set():
+        current = now_ist()
+
+        if current >= health_target:
+            with STATE_LOCK:
+                health_already_sent = STATE["last_health_report_date"] == (
+                    session_date,
+                    "health",
+                )
+
+            if not health_already_sent:
+                send_health_report()
+
+                with STATE_LOCK:
+                    STATE["last_health_report_date"] = (
+                        session_date,
+                        "health",
+                    )
+
+            health_target = current + timedelta(days=1)
+
+        if current.time() >= MARKET_CLOSE:
+            break
+
+        STOP_EVENT.wait(1.0)
+
+    stop_session_feeds()
+
+    logger.info(
+        "MARKET CLOSE | All session WebSocket feeds closed. "
+        "No new market-feed connections will be started until the next trading session.",
+    )
+
+    send_telegram(
+        "🛑 MARKET CLOSE - SESSION FEEDS CLOSED\n\n"
+        f"Date: {session_date}\n"
+        f"All market WebSocket feeds closed at {MARKET_CLOSE.strftime('%H:%M:%S')} IST.\n"
+        "No new market-feed connections will be started until the next trading session."
+    )
+
+    FORCE_FLUSH_EVENT.set()
+    time.sleep(3.0)
+    FORCE_FLUSH_EVENT.clear()
+
+    with STATE_LOCK:
+        eod_already_sent = STATE["last_eod_report_date"] == (
+            session_date,
+            "eod",
+        )
+
+    if not eod_already_sent:
+        send_eod_report()
+
+        with STATE_LOCK:
+            STATE["last_eod_report_date"] = (
+                session_date,
+                "eod",
+            )
+
+    logger.info(
+        "Trading session completed for %s.",
+        session_date,
+    )
+
+
+def main():
+    if not acquire_single_instance_lock():
+        return 1
+
+    log_startup_status()
+    run_reliability_self_test()
+    run_depth_integrity_self_test()
+
+    start_background_threads()
+
+    send_telegram(
+        f"🟢 NIFTY-only collector service online ({COLLECTOR_VERSION}).\n"
+        "The process will remain running overnight.\n\n"
+        f"Daily authentication: {DAILY_AUTH_HOUR:02d}:{DAILY_AUTH_MINUTE:02d} IST\n"
+        f"Market collection: {MARKET_OPEN.strftime('%H:%M')}–"
+        f"{MARKET_CLOSE.strftime('%H:%M')} IST"
+    )
+
+    try:
+        while not STOP_EVENT.is_set():
+            if not wait_until_next_daily_auth():
+                break
+
+            current_date = now_ist().date()
+
+            # Resolve the public instrument master before generating a token.
+            # This prevents a bad/changed master schema from consuming Dhan's
+            # token-generation slot and then triggering the 2-minute rate limit.
+            instruments_ready = False
+
+            while not STOP_EVENT.is_set() and not instruments_ready:
+                try:
+                    resolve_market_instruments()
+                    instruments_ready = True
+                except Exception as exc:
+                    send_throttled_error(
+                        "instrument_resolution",
+                        f"Instrument resolution failed for {current_date}: {exc}",
+                    )
+                    STOP_EVENT.wait(30.0)
+
+            if STOP_EVENT.is_set():
+                break
+
+            # Authenticate once before the session. If the process was
+            # started after 08:50 on a trading day, authentication happens
+            # immediately rather than waiting for the next day.
+            while (
+                not STOP_EVENT.is_set() and AUTHENTICATED_SESSION_DATE != current_date
+            ):
+                try:
+                    authenticate_for_trading_day(force=True)
+                except Exception as exc:
+                    send_throttled_error(
+                        "dhan_daily_auth",
+                        f"Dhan authentication failed for {current_date}: {exc}",
+                    )
+                    STOP_EVENT.wait(30.0)
+
+            if STOP_EVENT.is_set():
+                break
+
+            completed_date = now_ist().date()
+            run_one_trading_session()
+
+            # Stay idle until the next calendar day.  Without this guard,
+            # the supervisor would see that today's 08:50 authentication
+            # is already valid and could immediately start a second session.
+            while not STOP_EVENT.is_set() and now_ist().date() == completed_date:
+                STOP_EVENT.wait(30.0)
+
+    except KeyboardInterrupt:
+        logger.info("Keyboard interrupt received.")
+
+    except Exception as exc:
+        send_telegram_error(f"Main session supervisor error: {exc}")
+        raise
+
+    finally:
+        shutdown()
+        release_single_instance_lock()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
