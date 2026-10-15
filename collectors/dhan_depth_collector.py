@@ -20,6 +20,8 @@ import requests
 from dotenv import load_dotenv
 from dhanhq import DhanContext, FullDepth, MarketFeed
 
+from unified_market import EquityQuotes, EquityWriter, market_route, resolve_equities, split_packets
+
 
 # ============================================================
 # CONFIGURATION
@@ -33,6 +35,12 @@ NSE_HOLIDAY_FILE = BASE_DIR / "nse_holidays.json"
 load_dotenv(ENV_FILE)
 
 DATA_ROOT = BASE_DIR / "data"
+UNIFIED_EQUITIES = os.getenv("UNIFIED_EQUITIES_ENABLED", "0") == "1"
+EQUITY_ROOT = Path(os.getenv("CONSTITUENTS_DATA_DIR", "./data/dhan/nifty/constituents"))
+if not EQUITY_ROOT.is_absolute():
+    EQUITY_ROOT = BASE_DIR / EQUITY_ROOT
+EQUITY_WRITER = EquityWriter(EQUITY_ROOT)
+EQUITY_QUOTES = None
 
 # Dhan publishes the instrument master with current Security IDs.  We use it
 # to resolve the nearest active index-futures contract each trading day so
@@ -1716,13 +1724,26 @@ class ResilientMarketFeed(MarketFeed):
     """
 
     def get_data(self):
+        if UNIFIED_EQUITIES:
+            pending = getattr(self, "_unified_pending", None)
+            if pending:
+                return pending.pop(0)
         response = self.loop.run_until_complete(
             asyncio.wait_for(
                 self.ws.recv(),
                 timeout=FEED_RECEIVE_TIMEOUT_SECONDS,
             )
         )
-        self.data = self.process_data(response)
+        if UNIFIED_EQUITIES:
+            self._unified_pending = []
+            for packet in split_packets(response):
+                decoded = self.process_data(packet)
+                if isinstance(decoded, dict):
+                    decoded["_wire_packet"] = packet
+                self._unified_pending.append(decoded)
+            self.data = self._unified_pending.pop(0)
+        else:
+            self.data = self.process_data(response)
         return self.data
 
 
@@ -3343,6 +3364,16 @@ def combined_market_collector():
         ),
     ]
 
+    global EQUITY_QUOTES
+    if UNIFIED_EQUITIES:
+        mapping = resolve_equities(load_instrument_master())
+        EQUITY_QUOTES = EquityQuotes(mapping)
+        EQUITY_ROOT.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([{"symbol": symbol, "security_id": sid, "exchange_segment": "NSE_EQ"}
+                      for sid, symbol in mapping.items()]).to_csv(
+                          EQUITY_ROOT / f"instrument_mapping-{now_ist().date().isoformat()}.csv", index=False)
+        instruments.extend((MarketFeed.NSE, sid, MarketFeed.Quote) for sid in mapping)
+
     packet_count = 0
     normalized_count = 0
     first_packets_logged = 0
@@ -3403,6 +3434,17 @@ def combined_market_collector():
                     )
                     first_packets_logged += 1
 
+                if UNIFIED_EQUITIES:
+                    route = market_route(response, MARKETS["NIFTY"]["futures_security_id"],
+                                         MARKETS["NIFTY"]["index_security_id"], EQUITY_QUOTES.mapping)
+                    if route == "equity_quote":
+                        row = EQUITY_QUOTES.parse(response.pop("_wire_packet"), received_at)
+                        if row is not None:
+                            EQUITY_WRITER.put(row)
+                        continue
+                    if route is None:
+                        continue
+                    response.pop("_wire_packet", None)
                 normalized = normalize_market_response(response, received_at)
                 if normalized is None:
                     continue
@@ -4441,6 +4483,9 @@ def start_background_threads():
         ),
     ]
 
+    if UNIFIED_EQUITIES:
+        writer_threads.append(threading.Thread(target=EQUITY_WRITER.run, args=(STOP_EVENT,),
+                                               name="equity-writer", daemon=True))
     for thread in writer_threads:
         thread.start()
 

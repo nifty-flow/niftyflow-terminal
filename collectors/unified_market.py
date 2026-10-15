@@ -1,0 +1,174 @@
+"""Side-effect-free unified feed contracts. No authentication or sockets here."""
+from __future__ import annotations
+
+from collections import Counter, deque
+from datetime import datetime
+import math
+from pathlib import Path
+from queue import Queue, Full, Empty
+import struct
+import time
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo('Asia/Kolkata')
+SYMBOLS = ('RELIANCE BHARTIARTL HDFCBANK ICICIBANK SBIN TCS BAJFINANCE LT '
+           'KOTAKBANK HINDUNILVR SUNPHARMA INFY ADANIPORTS AXISBANK TITAN MARUTI '
+           'ADANIENT M&M ITC HCLTECH ULTRACEMCO ETERNAL NTPC JSWSTEEL ONGC '
+           'BAJAJFINSV BEL BAJAJ-AUTO NESTLEIND COALINDIA POWERGRID ASIANPAINT '
+           'SHRIRAMFIN TATASTEEL HINDALCO GRASIM EICHERMOT INDIGO SBILIFE TRENT '
+           'TECHM JIOFIN BSE HDFCLIFE APOLLOHOSP CIPLA TMPV DRREDDY TATACONSUM MAXHEALTH').split()
+
+
+def resolve_equities(master):
+    """Resolve exactly one cash-EQ security per current symbol; fail closed."""
+    columns = {str(c).strip().lstrip('\ufeff').upper(): c for c in master.columns}
+    def col(*names):
+        return next((columns[n] for n in names if n in columns), None)
+    sid = col('SEM_SMST_SECURITY_ID', 'SECURITY_ID', 'SECURITYID')
+    exchange = col('SEM_EXM_EXCH_ID', 'EXCH_ID')
+    segment = col('SEM_SEGMENT', 'SEGMENT')
+    series = col('SEM_SERIES', 'SERIES')
+    symbols = [columns[n] for n in ('SEM_TRADING_SYMBOL', 'TRADING_SYMBOL', 'SM_SYMBOL_NAME',
+               'SYMBOL_NAME', 'SEM_CUSTOM_SYMBOL', 'CUSTOM_SYMBOL', 'DISPLAY_NAME', 'SEM_SYMBOL_NAME') if n in columns]
+    if not all((sid, exchange, segment, symbols)):
+        raise ValueError('Instrument master lacks required equity identity columns')
+    result = {}
+    for symbol in SYMBOLS:
+        ids = set()
+        for _, row in master.iterrows():
+            if str(row[exchange]).strip().upper() != 'NSE' or str(row[segment]).strip().upper() not in {'E', 'EQ', 'EQUITY'}:
+                continue
+            if series and str(row[series]).strip().upper() not in {'EQ', '', 'NAN'}:
+                continue
+            if any(str(row[c]).strip().upper() == symbol for c in symbols):
+                value = str(row[sid]).strip().removesuffix('.0')
+                if not value.isdigit() or int(value) <= 0:
+                    raise ValueError('Invalid equity security ID')
+                ids.add(str(int(value)))
+        if len(ids) != 1:
+            raise ValueError(f'Expected unique NSE cash mapping for {symbol}: {len(ids)} matches')
+        value = ids.pop()
+        if value in result:
+            raise ValueError('Equity security ID collision')
+        result[value] = symbol
+    return result
+
+
+def split_packets(data):
+    """Validate a complete market frame before returning any constituent packet."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) > 1024 * 1024:
+        raise ValueError('Invalid market frame')
+    packets = []
+    offset = 0
+    minimum = {2: 16, 3: 112, 4: 50, 5: 12, 6: 16, 7: 8, 8: 162, 50: 10}
+    while offset < len(data):
+        if len(data) - offset < 8:
+            raise ValueError('Truncated market header')
+        code, size = struct.unpack_from('<BH', data, offset)
+        if size < minimum.get(code, 8) or offset + size > len(data):
+            raise ValueError('Invalid market packet length')
+        packets.append(bytes(data[offset:offset + size]))
+        offset += size
+    if not packets:
+        raise ValueError('Empty market frame')
+    return packets
+
+
+def market_route(response, futures_id, spot_id, equities):
+    if not isinstance(response, dict):
+        return None
+    identity = (str(response.get('exchange_segment')), str(response.get('security_id')), response.get('type'))
+    if identity == ('2', str(futures_id), 'Full Data'):
+        return 'futures'
+    if identity == ('0', str(spot_id), 'Ticker Data'):
+        return 'spot'
+    if identity[0] == '1' and identity[1] in equities and identity[2] in {'Quote Data', 'Previous Close'}:
+        return 'equity_quote'
+    return None
+
+
+class EquityQuotes:
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.previous_close = {}
+        self.session = None
+        self.ages = {}
+        self.counters = Counter()
+
+    def parse(self, packet, received_at):
+        day = received_at.astimezone(IST).date().isoformat()
+        if day != self.session:
+            self.session = day
+            self.previous_close.clear()
+            self.ages.clear()
+        code, size, segment, sid = struct.unpack_from('<BHBI', packet)
+        if segment != 1 or str(sid) not in self.mapping:
+            self.counters['unknown'] += 1
+            return None
+        if code == 6:
+            if len(packet) < 16:
+                raise ValueError('Short previous-close packet')
+            value = struct.unpack_from('<f', packet, 8)[0]
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError('Invalid previous close')
+            self.previous_close[str(sid)] = value
+            return None
+        if code != 4 or len(packet) < 50:
+            return None
+        # Preserve the existing reference collector's field types/precision,
+        # including signed LTQ/volume semantics, rather than SDK display strings.
+        ltp, ltq, epoch, atp, volume, sell, buy, op, close, high, low = struct.unpack_from('<fhifiiiffff', packet, 8)
+        if not all(math.isfinite(v) for v in (ltp, atp, op, close, high, low)) or ltp <= 0:
+            raise ValueError('Invalid equity prices')
+        row = dict(received_at=received_at.isoformat(), received_at_epoch_ms=int(received_at.timestamp()*1000),
+                   session_date=day, symbol=self.mapping[str(sid)], security_id=str(sid), exchange_segment='NSE_EQ',
+                   ltp=float(ltp), ltq=int(ltq), ltt=datetime.fromtimestamp(epoch, IST).isoformat() if epoch > 0 else None,
+                   atp=float(atp), volume=int(volume), total_sell_qty=int(sell), total_buy_qty=int(buy),
+                   day_open=float(op), day_close=float(close), day_high=float(high), day_low=float(low),
+                   previous_close=self.previous_close.get(str(sid)), feed_response_code=code)
+        self.ages[str(sid)] = row['received_at_epoch_ms']
+        self.counters['quotes'] += 1
+        return row
+
+
+class EquityWriter:
+    """Bounded independent writer; acquisition only performs put_nowait."""
+    def __init__(self, root, maxsize=100000):
+        self.root = Path(root)
+        self.queue = Queue(maxsize=maxsize)
+        self.drops = 0
+        self.errors = 0
+        self.parts = 0
+
+    def put(self, row):
+        try:
+            self.queue.put_nowait(row)
+        except Full:
+            self.drops += 1
+
+    def run(self, stop):
+        import pandas as pd
+        pending = []
+        last = time.monotonic()
+        while not stop.is_set() or not self.queue.empty() or pending:
+            try:
+                pending.append(self.queue.get(timeout=.25))
+            except Empty:
+                pass
+            if pending and (len(pending) >= 500 or time.monotonic()-last >= 5 or stop.is_set()):
+                # Never mix trading sessions in a partition, including at shutdown.
+                for day in sorted({r['session_date'] for r in pending}):
+                    rows = [r for r in pending if r['session_date'] == day]
+                    directory = self.root / f'date={day}'
+                    try:
+                        directory.mkdir(parents=True, exist_ok=True)
+                        self.parts += 1
+                        path = directory / f'part-{time.time_ns()}-{self.parts:05d}.parquet'
+                        temp = path.with_suffix('.parquet.tmp')
+                        pd.DataFrame(rows).to_parquet(temp, index=False, engine='pyarrow', compression='snappy')
+                        temp.replace(path)
+                    except Exception:
+                        self.errors += 1
+                        self.drops += len(rows)
+                pending.clear()
+                last = time.monotonic()
