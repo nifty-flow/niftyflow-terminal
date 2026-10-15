@@ -20,7 +20,7 @@ import requests
 from dotenv import load_dotenv
 from dhanhq import DhanContext, FullDepth, MarketFeed
 
-from unified_market import EquityQuotes, EquityWriter, market_route, resolve_equities, split_packets
+from unified_market import EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities, split_packets, safe_error, verify_sdk_artifact
 from local_ipc import Publisher
 
 
@@ -29,13 +29,13 @@ from local_ipc import Publisher
 # ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent
-ENV_FILE = BASE_DIR / ".env"
-NSE_HOLIDAY_FILE = BASE_DIR / "nse_holidays.json"
+ENV_FILE = Path(os.getenv("COLLECTOR_ENV_FILE", str(BASE_DIR / ".env")))
+NSE_HOLIDAY_FILE = Path(os.getenv("NSE_HOLIDAY_FILE", str(BASE_DIR / "nse_holidays.json")))
 
 # Load environment variables before evaluating configuration values.
 load_dotenv(ENV_FILE)
 
-DATA_ROOT = BASE_DIR / "data"
+DATA_ROOT = Path(os.getenv("COLLECTOR_DATA_ROOT", str(BASE_DIR / "data")))
 UNIFIED_EQUITIES = os.getenv("UNIFIED_EQUITIES_ENABLED", "0") == "1"
 EQUITY_ROOT = Path(os.getenv("CONSTITUENTS_DATA_DIR", "./data/dhan/nifty/constituents"))
 if not EQUITY_ROOT.is_absolute():
@@ -43,6 +43,8 @@ if not EQUITY_ROOT.is_absolute():
 EQUITY_WRITER = EquityWriter(EQUITY_ROOT)
 EQUITY_QUOTES = None
 IPC_PUBLISHER = None
+UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
+UNIFIED_RETRY = None
 
 
 def publish_local(stream, payload, received_at, security_id=None, segment=None):
@@ -59,8 +61,11 @@ def ipc_monitor():
         metrics = IPC_PUBLISHER.health()
         if EQUITY_QUOTES is not None:
             current_ms = int(now_ist().timestamp()*1000)
-            metrics.update(equity_ages_ms={sid: current_ms - EQUITY_QUOTES.ages[sid]
-                           if sid in EQUITY_QUOTES.ages else None for sid in EQUITY_QUOTES.mapping},
+            ages = dict(EQUITY_QUOTES.ages)
+            metrics.update(equity_ages_ms={sid: current_ms - ages[sid]
+                           if sid in ages else None for sid in EQUITY_QUOTES.mapping},
+                           equity_fresh_count=sum(0 <= current_ms-ts <= 120000 for ts in ages.values()),
+                           equity_packet_counters=dict(EQUITY_QUOTES.counters),
                            equity_writer_drops=EQUITY_WRITER.drops, equity_writer_errors=EQUITY_WRITER.errors,
                            equity_backlog=EQUITY_WRITER.queue.qsize())
         publish_local("control", {"state": "RECEIVING" if fresh else "STALE", "reason": str(reason),
@@ -237,7 +242,7 @@ COLLECTOR_VERSION = "v5.7.5-nifty-only-token-recovery-fix"
 # of the same script while the service is already running. The lock is
 # held for the entire lifetime of this Python process and is released by
 # the OS automatically if the process exits unexpectedly.
-INSTANCE_LOCK_FILE = BASE_DIR / "dhan_depth_collector.lock"
+INSTANCE_LOCK_FILE = Path(os.getenv("COLLECTOR_LOCK_FILE", str(BASE_DIR / "dhan_depth_collector.lock")))
 INSTANCE_LOCK_FH = None
 
 # V5.5 data-integrity changes:
@@ -1145,6 +1150,7 @@ def rotate_access_token_for_recovery(reason):
         # Stop feed creation/receives before rotating the token so no feed
         # continues using the old credential during recovery.
         was_active = SESSION_ACTIVE.is_set()
+        publish_local("control", {"state": "RECOVERING", "feed": "authentication"}, now_ist())
         SESSION_ACTIVE.clear()
         close_active_feeds()
 
@@ -1251,7 +1257,7 @@ def probe_token_after_feed_error(exc):
     logger.error("Dhan token probe returned unauthorized after feed error: %s", details)
     try:
         return rotate_access_token_for_recovery(
-            f"token invalid after feed error: {exc}"
+            f"token invalid after feed error: {safe_error(exc)}"
         )
     except Exception as recovery_exc:
         logger.error("Dhan token recovery after feed error failed: %s", recovery_exc)
@@ -1259,6 +1265,10 @@ def probe_token_after_feed_error(exc):
 
 
 def note_feed_success(feed_key):
+    if UNIFIED_ACTIVE:
+        if UNIFIED_RETRY is not None:
+            UNIFIED_RETRY.success(feed_key)
+        return
     with FEED_BACKOFF_LOCK:
         FEED_BACKOFF_STATE[feed_key] = 0
 
@@ -1266,6 +1276,15 @@ def note_feed_success(feed_key):
 def wait_feed_reconnect(feed_key, exc):
     publish_local("control", {"state": "RATE_LIMITED" if "429" in str(exc) else "RECONNECTING",
                               "feed": feed_key}, now_ist())
+    if UNIFIED_ACTIVE:
+        global UNIFIED_RETRY
+        if UNIFIED_RETRY is None:
+            UNIFIED_RETRY = RetryPolicy(FEED_RECONNECT_INITIAL_SECONDS, FEED_RECONNECT_MAX_SECONDS,
+                                        FEED_429_BACKOFF_INITIAL_SECONDS, FEED_429_BACKOFF_MAX_SECONDS)
+        delay = UNIFIED_RETRY.failure(feed_key, exc)
+        logger.warning("Unified feed retry: feed=%s delay=%.1fs error=%s", feed_key, delay, safe_error(exc))
+        STOP_EVENT.wait(delay)
+        return
     message = str(exc).lower()
     with FEED_BACKOFF_LOCK:
         attempt = FEED_BACKOFF_STATE.get(feed_key, 0) + 1
@@ -1751,8 +1770,13 @@ class ResilientMarketFeed(MarketFeed):
     stuck for minutes. A bounded wait lets the outer collector reconnect.
     """
 
+    def utc_time(self, epoch_time):
+        # Exact SDK display format, using timezone-aware UTC without globally
+        # suppressing deprecation warnings or changing any other errors.
+        return datetime.fromtimestamp(epoch_time, timezone.utc).strftime('%H:%M:%S')
+
     def get_data(self):
-        if UNIFIED_EQUITIES:
+        if UNIFIED_ACTIVE:
             pending = getattr(self, "_unified_pending", None)
             if pending:
                 return pending.pop(0)
@@ -1762,7 +1786,7 @@ class ResilientMarketFeed(MarketFeed):
                 timeout=FEED_RECEIVE_TIMEOUT_SECONDS,
             )
         )
-        if UNIFIED_EQUITIES:
+        if UNIFIED_ACTIVE:
             self._unified_pending = []
             for packet in split_packets(response):
                 decoded = self.process_data(packet)
@@ -3236,7 +3260,8 @@ def depth_collector(market):
                     break
 
                 response = depth_feed.get_data()
-                note_feed_success(feed_key)
+                if not UNIFIED_ACTIVE:
+                    note_feed_success(feed_key)
                 if response is None:
                     raise RuntimeError(
                         f"{market} depth feed returned no packet; likely server disconnect."
@@ -3312,6 +3337,7 @@ def depth_collector(market):
                 )
 
                 if rows:
+                    note_feed_success(feed_key)
                     normalized_count += 1
 
                     safe_queue_put(
@@ -3357,7 +3383,7 @@ def depth_collector(market):
                 logger.warning(
                     "FEED RECONNECT | %s depth | error=%s",
                     market,
-                    exc,
+                    safe_error(exc),
                 )
                 recovered = False
                 if "429" not in str(exc).lower():
@@ -3366,7 +3392,7 @@ def depth_collector(market):
                 if not recovered:
                     send_throttled_error(
                         feed_key,
-                        f"{market} depth feed error: {exc}",
+                        f"{market} depth feed error: {safe_error(exc)}",
                     )
                 wait_feed_reconnect(feed_key, exc)
 
@@ -3444,7 +3470,8 @@ def combined_market_collector():
                     break
 
                 response = market_feed.get_data()
-                note_feed_success(feed_key)
+                if not UNIFIED_ACTIVE:
+                    note_feed_success(feed_key)
                 if response is None:
                     raise RuntimeError(
                         "Combined futures/spot feed returned no packet; likely server disconnect."
@@ -3465,9 +3492,9 @@ def combined_market_collector():
                     )
                     first_packets_logged += 1
 
-                if UNIFIED_EQUITIES:
+                if UNIFIED_ACTIVE:
                     route = market_route(response, MARKETS["NIFTY"]["futures_security_id"],
-                                         MARKETS["NIFTY"]["index_security_id"], EQUITY_QUOTES.mapping)
+                                         MARKETS["NIFTY"]["index_security_id"], EQUITY_QUOTES.mapping if EQUITY_QUOTES else {})
                     if route == "equity_quote":
                         row = EQUITY_QUOTES.parse(response.pop("_wire_packet"), received_at)
                         if row is not None:
@@ -3475,6 +3502,8 @@ def combined_market_collector():
                             publish_local("equity_quote", row, received_at, row["security_id"], 1)
                         continue
                     if route is None:
+                        if EQUITY_QUOTES:
+                            EQUITY_QUOTES.counters["unknown_packets"] += 1
                         continue
                     response.pop("_wire_packet", None)
                 normalized = normalize_market_response(response, received_at)
@@ -3499,6 +3528,7 @@ def combined_market_collector():
                     if packet_type != "full data":
                         continue
                     safe_queue_put(futures_queue, normalized, "futures")
+                    note_feed_success(feed_key)
                     publish_local("futures", response, received_at, security_id, 2)
                     with STATE_LOCK:
                         STATE["last_futures"] = received_at
@@ -3519,6 +3549,7 @@ def combined_market_collector():
                         )
                         continue
                     safe_queue_put(spot_queue, normalized, "spot")
+                    note_feed_success(feed_key)
                     publish_local("spot", response, received_at, security_id, 0)
                     with STATE_LOCK:
                         STATE["last_spot"] = received_at
@@ -3546,7 +3577,7 @@ def combined_market_collector():
                 if not recovered:
                     send_throttled_error(
                         feed_key,
-                        f"Combined futures/spot market feed error: {exc}",
+                        f"Combined futures/spot market feed error: {safe_error(exc)}",
                     )
                 wait_feed_reconnect(feed_key, exc)
 
@@ -4325,6 +4356,8 @@ def shutdown():
 
 
 def run_reliability_self_test():
+    if UNIFIED_ACTIVE:
+        verify_sdk_artifact(MarketFeed)
     if FEED_RECEIVE_TIMEOUT_SECONDS >= 40:
         raise RuntimeError(
             "FEED_RECEIVE_TIMEOUT_SECONDS must remain below Dhan's 40-second keepalive cutoff."

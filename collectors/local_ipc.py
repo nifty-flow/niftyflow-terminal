@@ -12,6 +12,7 @@ from datetime import datetime
 import json
 import math
 import os
+import random
 from pathlib import Path
 from queue import Queue, Empty, Full
 import socket
@@ -225,6 +226,7 @@ class Subscriber:
         try:
             return self._consume(event, now_ms)
         except (ValueError, KeyError, TypeError, OverflowError):
+            self.counters['invalid_events'] += 1
             self._reset('invalid_or_gap')
             raise
 
@@ -245,6 +247,7 @@ class Subscriber:
             raise ValueError('Stale IPC session')
         if not 0 <= now_ms-ts <= self.max_lag_ms:
             raise ValueError('Stale or future IPC event')
+        self.counters['last_lag_ms'] = now_ms-ts
         if self.session != day:
             self.session = day; self._reset('session')
         stream, payload = event['stream'], event['payload']
@@ -252,8 +255,9 @@ class Subscriber:
             self._reset('stream_stale')
         if stream == 'control':
             self.upstream_state = payload.get('state', 'DISCONNECTED')
-            self.on_status({**payload, 'state': self.upstream_state if not self.ready or self.upstream_state != 'RECEIVING' else 'RECEIVING'}
-                           if self.ready else {**payload, 'state': self.upstream_state if self.upstream_state != 'RECEIVING' else 'RECOVERING'})
+            state = self.upstream_state
+            if state == 'RECEIVING' and not self.ready: state = 'RECOVERING'
+            self.on_status({**payload, 'state':state})
             if payload.get('state') not in {'RECEIVING'}:
                 if self.ready or self.freshness: self._reset('upstream')
             return
@@ -300,12 +304,12 @@ class Subscriber:
 
     def run(self):
         failures = 0
+        valid_since = None
         while not self.stop_event.is_set():
             self.on_status({'state': 'CONNECTING' if failures == 0 else 'RECONNECTING'})
-            valid_since = time.monotonic()
             try:
                 self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.sock.settimeout(1)
+                self.sock.settimeout(max(1, self.max_lag_ms/1000))
                 self.sock.connect(self.path)
                 self.sock.sendall(encode(dict(schema_version=VERSION, event_type='subscribe')))
                 hello = receive(self.sock)
@@ -315,15 +319,18 @@ class Subscriber:
                     self.consume(receive(self.sock))
                     if self.ready:
                         self.on_status({'state':'RECEIVING'})
+                        if valid_since is None: valid_since = time.monotonic()
                         if time.monotonic()-valid_since >= 30: failures = 0
+                    else: valid_since = None
             except (OSError, ValueError, KeyError, TypeError, EOFError):
                 failures += 1
+                valid_since = None
                 self.counters['reconnects'] += 1
                 self._reset('disconnect_or_gap')
                 self.on_status({'state':'STALE'})
             finally:
                 if self.sock: self.sock.close()
-            self.stop_event.wait(min(30, 2 ** min(failures, 5)))
+            self.stop_event.wait(min(30, 2 ** min(failures, 5)) * (1 + .2*random.random()))
 
     def stop(self):
         self.stop_event.set()
@@ -331,3 +338,4 @@ class Subscriber:
             try: self.sock.shutdown(socket.SHUT_RDWR)
             except OSError: pass
         if self.thread: self.thread.join(timeout=3)
+        self.on_status({'state':'DISCONNECTED'})

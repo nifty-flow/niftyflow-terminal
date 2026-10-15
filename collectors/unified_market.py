@@ -4,6 +4,10 @@ from __future__ import annotations
 from collections import Counter, deque
 from datetime import datetime
 import math
+import hashlib
+import inspect
+import random
+import re
 from pathlib import Path
 from queue import Queue, Full, Empty
 import struct
@@ -11,6 +15,40 @@ import time
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo('Asia/Kolkata')
+
+
+def verify_sdk_artifact(marketfeed_class):
+    path = Path(inspect.getfile(marketfeed_class))
+    if hashlib.sha256(path.read_bytes()).hexdigest() != 'ffa0b8d131b9912e2e620e17902153ffd184d57a84dd1bba95a7d520d5fb46b7':
+        raise RuntimeError('Unified acquisition requires the verified production MarketFeed artifact')
+
+
+def safe_error(error):
+    """Never expose authentication query strings in feed error messages."""
+    return re.sub(r'(wss?://|https?://)[^\s\'\"]+', '<redacted-url>', str(error))[:500]
+
+
+class RetryPolicy:
+    def __init__(self, initial=15, maximum=300, rate_initial=60, rate_maximum=300,
+                 sustained_seconds=30, clock=time.monotonic, jitter=random.random):
+        self.initial, self.maximum = initial, maximum
+        self.rate_initial, self.rate_maximum = rate_initial, rate_maximum
+        self.sustained_seconds, self.clock, self.jitter = sustained_seconds, clock, jitter
+        self.streaks, self.valid_since = {}, {}
+
+    def success(self, key):
+        now = self.clock()
+        since = self.valid_since.setdefault(key, now)
+        if now - since >= self.sustained_seconds:
+            self.streaks[key] = 0
+
+    def failure(self, key, error):
+        self.valid_since.pop(key, None)
+        count = self.streaks.get(key, 0) + 1
+        self.streaks[key] = count
+        rate_limited = '429' in str(error) or 'too many requests' in str(error).lower()
+        initial, maximum = (self.rate_initial, self.rate_maximum) if rate_limited else (self.initial, self.maximum)
+        return min(maximum, initial * 2 ** min(count-1, 16)) * (1 + .2*self.jitter())
 SYMBOLS = ('RELIANCE BHARTIARTL HDFCBANK ICICIBANK SBIN TCS BAJFINANCE LT '
            'KOTAKBANK HINDUNILVR SUNPHARMA INFY ADANIPORTS AXISBANK TITAN MARUTI '
            'ADANIENT M&M ITC HCLTECH ULTRACEMCO ETERNAL NTPC JSWSTEEL ONGC '

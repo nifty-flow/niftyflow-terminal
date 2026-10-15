@@ -390,7 +390,7 @@ def combined_health_snapshot() -> dict[str, Any]:
     if FEED_SOURCE == "local" and adapter is not None:
         sub = adapter.subscriber
         base["local_feed"] = dict(sub.counters, ready=sub.ready, session_date=sub.session,
-                                  source_timestamps_ms=dict(sub.freshness))
+                                  source_timestamps_ms=dict(sub.freshness), collector=adapter.collector_health)
     return base
 
 
