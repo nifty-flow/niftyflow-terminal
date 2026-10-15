@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 from dhanhq import DhanContext, FullDepth, MarketFeed
 
 from unified_market import EquityQuotes, EquityWriter, market_route, resolve_equities, split_packets
+from local_ipc import Publisher
 
 
 # ============================================================
@@ -41,6 +42,31 @@ if not EQUITY_ROOT.is_absolute():
     EQUITY_ROOT = BASE_DIR / EQUITY_ROOT
 EQUITY_WRITER = EquityWriter(EQUITY_ROOT)
 EQUITY_QUOTES = None
+IPC_PUBLISHER = None
+
+
+def publish_local(stream, payload, received_at, security_id=None, segment=None):
+    if IPC_PUBLISHER is not None:
+        IPC_PUBLISHER.publish(stream, payload, int(received_at.timestamp()*1000),
+                              security_id, segment)
+
+
+def ipc_monitor():
+    while not STOP_EVENT.wait(1):
+        if IPC_PUBLISHER is None:
+            continue
+        fresh, reason = market_data_gate("NIFTY")
+        metrics = IPC_PUBLISHER.health()
+        if EQUITY_QUOTES is not None:
+            current_ms = int(now_ist().timestamp()*1000)
+            metrics.update(equity_ages_ms={sid: current_ms - EQUITY_QUOTES.ages[sid]
+                           if sid in EQUITY_QUOTES.ages else None for sid in EQUITY_QUOTES.mapping},
+                           equity_writer_drops=EQUITY_WRITER.drops, equity_writer_errors=EQUITY_WRITER.errors,
+                           equity_backlog=EQUITY_WRITER.queue.qsize())
+        publish_local("control", {"state": "RECEIVING" if fresh else "STALE", "reason": str(reason),
+                                  "collector": metrics}, now_ist())
+        if not fresh or metrics.get("publisher_drops") or metrics.get("subscriber_drops") or EQUITY_WRITER.errors:
+            send_throttled_error("unified-ipc-health", "Unified feed/IPC health degraded; inspect local counters")
 
 # Dhan publishes the instrument master with current Security IDs.  We use it
 # to resolve the nearest active index-futures contract each trading day so
@@ -1238,6 +1264,8 @@ def note_feed_success(feed_key):
 
 
 def wait_feed_reconnect(feed_key, exc):
+    publish_local("control", {"state": "RATE_LIMITED" if "429" in str(exc) else "RECONNECTING",
+                              "feed": feed_key}, now_ist())
     message = str(exc).lower()
     with FEED_BACKOFF_LOCK:
         attempt = FEED_BACKOFF_STATE.get(feed_key, 0) + 1
@@ -3291,6 +3319,9 @@ def depth_collector(market):
                         rows,
                         f"depth_{market.lower()}",
                     )
+                    publish_local("depth", {"side": packet_side, "rows": [
+                        {"price": r["price"], "quantity": r["quantity"], "orders": r["orders"]} for r in rows]},
+                        received_at, MARKETS[market]["futures_security_id"], 2)
 
                     with STATE_LOCK:
                         STATE["last_depth"] = received_at
@@ -3441,6 +3472,7 @@ def combined_market_collector():
                         row = EQUITY_QUOTES.parse(response.pop("_wire_packet"), received_at)
                         if row is not None:
                             EQUITY_WRITER.put(row)
+                            publish_local("equity_quote", row, received_at, row["security_id"], 1)
                         continue
                     if route is None:
                         continue
@@ -3467,6 +3499,7 @@ def combined_market_collector():
                     if packet_type != "full data":
                         continue
                     safe_queue_put(futures_queue, normalized, "futures")
+                    publish_local("futures", response, received_at, security_id, 2)
                     with STATE_LOCK:
                         STATE["last_futures"] = received_at
                         STATE["reported_stale_futures"] = False
@@ -3486,6 +3519,7 @@ def combined_market_collector():
                         )
                         continue
                     safe_queue_put(spot_queue, normalized, "spot")
+                    publish_local("spot", response, received_at, security_id, 0)
                     with STATE_LOCK:
                         STATE["last_spot"] = received_at
                         STATE["reported_stale_spot"] = False
@@ -4265,6 +4299,8 @@ def shutdown():
     SESSION_ACTIVE.clear()
     close_active_feeds()
     FORCE_FLUSH_EVENT.set()
+    if IPC_PUBLISHER is not None:
+        IPC_PUBLISHER.stop()
 
     logger.info("Shutdown feed-close phase completed.")
 
@@ -4445,6 +4481,15 @@ def log_startup_status():
 
 
 def start_background_threads():
+    global IPC_PUBLISHER
+    if os.getenv("UNIFIED_IPC_ENABLED", "0") == "1":
+        try:
+            IPC_PUBLISHER = Publisher(os.getenv("NIFTYFLOW_IPC_PATH", "/run/niftyflow-feed/market.sock"))
+            IPC_PUBLISHER.start()
+        except Exception:
+            IPC_PUBLISHER = None
+            logger.exception("Local IPC unavailable; acquisition and Parquet remain independent")
+            send_throttled_error("ipc-startup", "Local IPC failed to start; inspect socket ownership/path")
     writer_threads = [
         threading.Thread(
             target=depth_writer,
@@ -4486,6 +4531,8 @@ def start_background_threads():
     if UNIFIED_EQUITIES:
         writer_threads.append(threading.Thread(target=EQUITY_WRITER.run, args=(STOP_EVENT,),
                                                name="equity-writer", daemon=True))
+    if IPC_PUBLISHER is not None:
+        writer_threads.append(threading.Thread(target=ipc_monitor, name="ipc-monitor", daemon=True))
     for thread in writer_threads:
         thread.start()
 

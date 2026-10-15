@@ -17,7 +17,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
-from .dhan_adapter import DhanAdapter, MARKET_CLOSE, MARKET_OPEN
+from .local_adapter import create_adapter
+from datetime import time as dt_time
+MARKET_OPEN, MARKET_CLOSE = dt_time(9, 15), dt_time(15, 40)
 from .amt_context_engine import AMTContextConfig, AMTContextEngineV1
 from .engine import LiveState, OrderBookEngine, TradeEngine, safe_float
 from .event_engine import EventEngineConfig, NIFTYFlowEventEngineV1
@@ -35,7 +37,9 @@ from .paper_signal_journal import PaperSignalJournal
 from .analyst_level_trail import AnalystLevelTrail
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+if os.getenv("NIFTYFLOW_FEED_SOURCE", "dhan") != "local":
+    load_dotenv(BASE_DIR / ".env")
+FEED_SOURCE = os.getenv("NIFTYFLOW_FEED_SOURCE", "dhan")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -146,7 +150,7 @@ amt_context_engine = AMTContextEngineV1(
         session_close=os.getenv("AMT_SESSION_CLOSE", "15:30"),
         profile_refresh_ms=env_int("AMT_PROFILE_REFRESH_MS", 1000),
     ),
-    state_path=Path(os.getenv("AMT_STATE_PATH", str(BASE_DIR / "state" / "amt_context_v1.json"))),
+    state_path=Path(os.getenv("AMT_STATE_PATH", str(BASE_DIR / "state" / "amt_context_v1.json"))) if FEED_SOURCE != "local" else None,
 )
 
 
@@ -185,7 +189,8 @@ def _seed_live_amt_previous_session() -> None:
         logger.exception("AMT prior-session warm start failed; current-session metrics remain available")
 
 
-_seed_live_amt_previous_session()
+if FEED_SOURCE != "local":
+    _seed_live_amt_previous_session()
 
 # Replay the CURRENT day's recorded futures before live subscriptions begin.
 # Never attach the historical backfill to TradeEngine/Event/Liquidity engines.
@@ -202,7 +207,8 @@ def _restore_live_amt_current_session() -> None:
     except Exception:
         logger.exception("AMT current-session recovery failed; live context will be partial")
 
-_restore_live_amt_current_session()
+if FEED_SOURCE != "local":
+    _restore_live_amt_current_session()
 
 # Phase 10.2: sampled AMT trails share one read-only in-memory session cache.
 # Recovery provides true closed-5m checkpoints only (not invented 1m history).
@@ -211,7 +217,7 @@ analyst_amt_trail = AnalystLevelTrail(
     storage_dir=Path(os.getenv("ANALYST_AMT_TRAIL_ROOT", str(Path(os.getenv(
         "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "analyst_amt_trails"))))
 try:
-    trail_restored = analyst_amt_trail.load_day(datetime.now(IST).date().isoformat())
+    trail_restored = analyst_amt_trail.load_day(datetime.now(IST).date().isoformat()) if FEED_SOURCE != "local" else 0
     logger.info("Analyst AMT observed trail journal restored: %s samples", trail_restored)
     recovered_bars = amt_context_engine.chart_bars(limit=100)["bars"]
     recovered_day = amt_context_engine.chart_bars(limit=1)["session_date"]
@@ -304,7 +310,40 @@ with state.lock:
 clients: set[WebSocket] = set()
 clients_lock = asyncio.Lock()
 main_loop: asyncio.AbstractEventLoop | None = None
-adapter: DhanAdapter | None = None
+adapter: Any = None
+
+
+def reset_local_state(reason: str) -> None:
+    """Conservative warm-up after transport loss; never bridge missing flow.
+
+    Keep configuration and persisted paper dedup/cooldowns. Local AMT restarts
+    partial, without loading potentially later historical values or old bars.
+    """
+    global event_engine, liquidity_zone_engine, feature_engine, amt_context_engine
+    global execution_context_engine, major_liquidity_engine, setup_engine, signal_engine
+    global analyst_amt_trail
+    with state.lock, event_engine_lock, liquidity_zone_lock, event_history_lock:
+        book = state.orderbook
+        state.orderbook = OrderBookEngine(book.security_id, book.history_size, book.heatmap_levels, book.dom_levels)
+        state.trade = TradeEngine()
+        event_engine = NIFTYFlowEventEngineV1(event_engine.config)
+        liquidity_zone_engine = LiquidityZoneEngineV1(liquidity_zone_engine.config)
+        feature_engine = UnifiedFeatureEngineV1(feature_engine.config)
+        amt_context_engine = AMTContextEngineV1(amt_context_engine.config)
+        execution_context_engine = ExecutionContextEngineV1(execution_context_engine.config)
+        major_liquidity_engine = MajorLiquidityZoneEngineV1(major_liquidity_engine.config)
+        setup_engine = SetupEngineV1(setup_engine.config)
+        signal_engine = SignalEngineV1(signal_engine.config)
+        day = datetime.now(IST).date().isoformat()
+        signal_engine.restore_paper_observations(day, paper_signal_journal.load_day(day))
+        event_history.clear()
+        analyst_amt_trail = AnalystLevelTrail(interval_ms=analyst_amt_trail.interval_ms,
+                                             max_points=analyst_amt_trail.points.maxlen)
+        for key in ("last_depth_ms", "last_futures_ms", "last_spot_ms"):
+            state.health[key] = 0
+        state.health["spot_ltp"] = None
+        state.health["local_reset_reason"] = reason
+    schedule_broadcast({"type": "feed_reset", "reason": reason})
 
 
 async def broadcast(payload: dict[str, Any]) -> None:
@@ -347,6 +386,11 @@ def combined_health_snapshot() -> dict[str, Any]:
     base["major_liquidity"] = major_liquidity_engine.health()
     base["setup_engine"] = setup_engine.health()
     base["signal_engine"] = signal_engine.health()
+    base["feed_source"] = FEED_SOURCE
+    if FEED_SOURCE == "local" and adapter is not None:
+        sub = adapter.subscriber
+        base["local_feed"] = dict(sub.counters, ready=sub.ready, session_date=sub.session,
+                                  source_timestamps_ms=dict(sub.freshness))
     return base
 
 
@@ -386,10 +430,10 @@ def on_feed_status(
     """Publish feed state without hiding a recent rate-limit/error condition."""
     with state.lock:
         if feed_name == "depth":
-            state.health["depth_connected"] = status == "connected"
+            state.health["depth_connected"] = status in {"connected", "receiving"}
             state.health["depth_state"] = status
         elif feed_name == "market":
-            connected = status == "connected"
+            connected = status in {"connected", "receiving"}
             state.health["market_feed_connected"] = connected
             state.health["market_feed_state"] = status
             # The combined socket carries both logical streams. Keep the
@@ -450,10 +494,13 @@ def on_depth(
 
 
 def on_futures(response: dict[str, Any]) -> None:
+    if FEED_SOURCE == "local":
+        response = dict(response)
+        response["__replay_timestamp_ms"] = response.pop("__local_received_ts_ms")
     with state.lock:
         state.health["futures_connected"] = True
         state.health["futures_updates"] += 1
-        state.health["last_futures_ms"] = int(time.time() * 1000)
+        state.health["last_futures_ms"] = response.get("__replay_timestamp_ms", int(time.time() * 1000)) if FEED_SOURCE == "local" else int(time.time() * 1000)
         state.health["last_error"] = None
 
     payload = state.trade.apply(response)
@@ -528,7 +575,7 @@ def on_spot(response: dict[str, Any]) -> None:
             response.get("ltp", response.get("last_price")),
         )
     )
-    ts = int(time.time() * 1000)
+    ts = int(response["__local_received_ts_ms"]) if FEED_SOURCE == "local" else int(time.time() * 1000)
     with state.lock:
         state.health["spot_connected"] = True
         state.health["spot_state"] = "connected"
@@ -564,11 +611,13 @@ async def lifespan(app: FastAPI):
         state.health["market_close_time"] = MARKET_CLOSE.strftime("%H:%M")
 
     try:
-        adapter = DhanAdapter(
+        adapter = create_adapter(
+            source=FEED_SOURCE,
             on_depth=on_depth,
             on_futures=on_futures,
             on_spot=on_spot,
             on_status=on_feed_status,
+            on_reset=reset_local_state,
         )
         adapter.start()
         logger.info("NIFTYFlow live adapter started")

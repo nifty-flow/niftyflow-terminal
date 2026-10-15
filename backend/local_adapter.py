@@ -1,0 +1,62 @@
+"""Credential-free local feed adapter. Importing this never imports the Dhan SDK."""
+import os
+from collectors.local_ipc import Subscriber
+
+
+def normalize_futures(response):
+    normalized = dict(response)
+    normalized.update(ltp=response.get('LTP', response.get('ltp')),
+                      ltq=response.get('LTQ', response.get('ltq')),
+                      ltt=response.get('LTT', response.get('ltt')),
+                      volume=response.get('volume', response.get('Volume')),
+                      open_interest=response.get('OI', response.get('open_interest')))
+    bids, asks = [], []
+    for row in response.get('depth', []) or []:
+        if not isinstance(row, dict): continue
+        for key, prices in (('bid_price', bids), ('ask_price', asks)):
+            try:
+                value = float(row.get(key))
+                if value > 0: prices.append(value)
+            except (TypeError, ValueError): pass
+    normalized.update(best_bid_price=max(bids) if bids else None,
+                      best_ask_price=min(asks) if asks else None)
+    return normalized
+
+
+class LocalAdapter:
+    def __init__(self, on_depth, on_futures, on_spot, on_status, on_reset):
+        self.on_depth, self.on_futures, self.on_spot = on_depth, on_futures, on_spot
+        self.on_status = on_status
+        self.subscriber = Subscriber(os.getenv('NIFTYFLOW_IPC_PATH', '/run/niftyflow-feed/market.sock'),
+                                     self.on_event, on_reset, self.status)
+
+    def status(self, payload):
+        state = payload.get('state', 'DISCONNECTED').lower()
+        for stream in ('depth', 'market'):
+            self.on_status(stream, state, None)
+
+    def on_event(self, event):
+        stream, payload, ts = event['stream'], event['payload'], event['received_ts_ms']
+        if stream == 'depth':
+            self.on_depth(payload['side'], payload['rows'], ts)
+        elif stream == 'futures':
+            row = normalize_futures(payload)
+            # Trusted transport timestamp is passed only by this adapter; the
+            # app uses the existing replay timestamp seam without engine edits.
+            row['__local_received_ts_ms'] = ts
+            self.on_futures(row)
+        elif stream == 'spot':
+            self.on_spot({**payload, '__local_received_ts_ms': ts})
+
+    def start(self): self.subscriber.start()
+    def stop(self): self.subscriber.stop()
+
+
+def create_adapter(*, source, **callbacks):
+    if source == 'local':
+        return LocalAdapter(**callbacks)
+    if source == 'dhan':
+        from .dhan_adapter import DhanAdapter
+        callbacks.pop('on_reset', None)
+        return DhanAdapter(**callbacks)
+    raise ValueError('NIFTYFLOW_FEED_SOURCE must be local or dhan')
