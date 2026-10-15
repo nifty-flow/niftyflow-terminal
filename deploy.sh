@@ -4,6 +4,16 @@ set -Eeuo pipefail
 umask 077
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
+# Dispatch before legacy argument parsing; the legacy path below stays intact.
+if git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
+  unified_python="${PYTHON_BIN:-}"
+  if [[ -z "$unified_python" ]]; then
+    if [[ -f .venv-unified/Scripts/python.exe ]]; then unified_python=.venv-unified/Scripts/python.exe
+    elif [[ -x .venv-unified/bin/python ]]; then unified_python=.venv-unified/bin/python
+    else unified_python=python3; fi
+  fi
+  exec "$unified_python" -m tools.ops.unified_deploy "$@"
+fi
 usage() {
   cat <<'HELP'
 Usage: bash deploy.sh [--dry-run]
@@ -34,10 +44,9 @@ for command_name in git tar mktemp; do command -v "$command_name" >/dev/null || 
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || fail 'Commit your changes and use a clean checkout before deploying'
 REVISION="$(git rev-parse HEAD)"
 [[ "$REVISION" =~ ^[0-9a-f]{40,64}$ ]] || fail 'Invalid Git revision'
-# Unified app imports collectors even in local mode. This legacy allowlist and
-# service activation cannot safely deploy any revision carrying that contract.
+# Refuse incomplete unified source rather than falling through to legacy packing.
 if git cat-file -e HEAD:backend/local_adapter.py 2>/dev/null || git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
-  fail 'Unified infrastructure revision: legacy deploy.sh is forbidden. Use tools/ops/unified_release.py and the approved cutover plan.'
+  fail 'Incomplete unified infrastructure revision: legacy deploy.sh is forbidden.'
 fi
 # Explicit committed-source allowlist; .gitignore is not a deployment filter.
 SOURCE_FILES=()

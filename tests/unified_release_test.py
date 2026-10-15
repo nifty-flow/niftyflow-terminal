@@ -25,10 +25,11 @@ def commit_unified_fixture(checkout):
 
 
 @pytest.mark.parametrize('dry', [False,True])
-def test_legacy_deploy_cannot_partially_deploy_unified(checkout,dry):
+def test_legacy_deploy_dispatches_unified_without_legacy_packaging(checkout,dry):
     commit_unified_fixture(checkout)
     result=invoke(checkout,*(['--dry-run'] if dry else []))
-    assert result.returncode != 0 and 'legacy deploy.sh is forbidden' in result.stderr
+    # Fixture Python is a no-op: dispatch must bypass every legacy action.
+    assert result.returncode == 0
     assert not (checkout[2]/'network.log').exists()
     assert not (checkout[2]/'copied.tar').exists()
 

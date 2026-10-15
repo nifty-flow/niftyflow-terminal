@@ -1,0 +1,16 @@
+{
+  "plan_template": "/etc/niftyflow-deploy/layout.json",
+  "collector_env": "/etc/niftyflow-deploy/collector.env",
+  "terminal_env": "/etc/niftyflow-deploy/terminal.env",
+  "state_file": "/etc/niftyflow-deploy/state.json",
+  "persistent_paths": {
+    "state": "/REPLACE_WITH_EXISTING/state",
+    "replay_cache": "/REPLACE_WITH_EXISTING/replay_cache",
+    "logs": "/REPLACE_WITH_EXISTING/logs"
+  },
+  "terminal_paths": {
+    "PAPER_SIGNAL_JOURNAL_ROOT": "/REPLACE_WITH_EXISTING/paper_signals",
+    "NIFTY_DATA_ROOT": "/REPLACE_WITH_EXISTING/data/nifty",
+    "ANALYST_AMT_TRAIL_ROOT": "/REPLACE_WITH_EXISTING/analyst_amt_trails"
+  }
+}

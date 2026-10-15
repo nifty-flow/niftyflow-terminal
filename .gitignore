@@ -52,6 +52,10 @@ logs/
 tmp/
 temp/
 backups/
+.env.deploy
+!.env.deploy.example
+.deploy-settings.json
+.deploy-layout.json
 *.zip
 *.tar
 *.tar.gz

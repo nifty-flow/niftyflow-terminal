@@ -118,16 +118,17 @@ def stage(archive, manifest, destination):
         (destination/'RELEASE.json').write_text(json.dumps(manifest,indent=2)+'\n')
 
 
-def prepare_environment(release, python):
+def prepare_environment(release, python, quiet=False):
     release=Path(release)
     manifest=json.loads((release/'RELEASE.json').read_text())
     if manifest.get('role') not in {'collector','terminal'}: raise ValueError('Unknown release role')
     env=release/('.venv-'+manifest['role'])
     if env.exists(): raise ValueError('Never modify an existing environment')
-    subprocess.run([python,'-m','venv',str(env)],check=True)
+    output=dict(stdout=subprocess.PIPE,stderr=subprocess.PIPE) if quiet else {}
+    subprocess.run([python,'-m','venv',str(env)],check=True,**output)
     executable=env/'bin/python'
-    subprocess.run([str(executable),'-m','pip','install','--no-deps','-r',str(release/'requirements-unified.lock')],check=True)
-    subprocess.run([str(executable),'-m','pip','check'],check=True)
+    subprocess.run([str(executable),'-m','pip','install','--no-deps','-r',str(release/'requirements-unified.lock')],check=True,**output)
+    subprocess.run([str(executable),'-m','pip','check'],check=True,**output)
 
 
 def render_units(plan, collector_env, terminal_env, output, source=None):
@@ -190,7 +191,8 @@ def transition(plan, action, approval, journal, services=None):
         for key in ('terminal_service','collector_service'):
             services.action('stop',plan[key])
             if services.active(plan[key]): raise RuntimeError('Candidate still active; refusing duplicate acquisition')
-        for key in ('legacy_collector_service','legacy_terminal_service','constituents_service'):
+        if hasattr(services,'restore_configuration'): services.restore_configuration(record)
+        for key in keys:
             desired=record['baseline'][plan[key]]
             if desired: services.action('start',plan[key])
             elif services.active(plan[key]): services.action('stop',plan[key])
@@ -211,13 +213,21 @@ def transition(plan, action, approval, journal, services=None):
     # Exact lock identity is mandatory, not merely a matching string.
     verify_lock_identity(plan)
     baseline={plan[k]:services.active(plan[k]) for k in keys}
-    if not baseline[plan['legacy_collector_service']]: raise ValueError('Expected known-good collector active')
-    if baseline[plan['collector_service']] or baseline[plan['terminal_service']]: raise ValueError('Candidate already active')
+    upgrade = bool(plan.get('previous_release'))
+    if upgrade:
+        if any(baseline[plan[k]] for k in keys[:3]) or not all(baseline[plan[k]] for k in keys[3:]):
+            raise ValueError('Upgrade requires only both known-good unified services active')
+    else:
+        if not baseline[plan['legacy_collector_service']]: raise ValueError('Expected known-good collector active')
+        if baseline[plan['collector_service']] or baseline[plan['terminal_service']]: raise ValueError('Candidate already active')
     record={'revision':plan['revision'],'plan':plan,'baseline':baseline,'status':'preparing'}; save(record)
+    if hasattr(services,'snapshot_configuration'):
+        services.snapshot_configuration(record); save(record)
     try:
-        for key in ('legacy_terminal_service','constituents_service','legacy_collector_service'):
+        for key in ('terminal_service','collector_service','legacy_terminal_service','constituents_service','legacy_collector_service'):
             if services.active(plan[key]): services.action('stop',plan[key])
             if services.active(plan[key]): raise RuntimeError('Old consumer remains active')
+        if hasattr(services,'install_configuration'): services.install_configuration(record)
         services.action('start',plan['collector_service'])
         if not services.active(plan['collector_service']): raise RuntimeError('Candidate collector failed')
         services.action('start',plan['terminal_service'])

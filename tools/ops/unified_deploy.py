@@ -1,0 +1,128 @@
+"""Windows/Git Bash entry point. Remote execution is explicit; dry-run is offline."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from tools.ops import unified_release as release
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def configuration(path):
+    config = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', config['ssh_host']) or config['ssh_host'].startswith('-'):
+        raise ValueError('Use an existing SSH alias or hostname')
+    if config.get('ssh_user', 'ubuntu') != 'ubuntu': raise ValueError('Expected ubuntu SSH user')
+    for key, default in [('remote_python','/home/ubuntu/miniconda/bin/python'),
+                         ('staging_root','/home/ubuntu/trading-bot/unified-staging'),
+                         ('remote_config','/etc/niftyflow-deploy/config.json')]:
+        config.setdefault(key, default)
+        if not re.fullmatch(r'/[A-Za-z0-9_./-]+', config[key]) or '..' in Path(config[key]).parts:
+            raise ValueError('Unsafe '+key)
+    if config['remote_python'] != '/home/ubuntu/miniconda/bin/python':
+        raise ValueError('Release manager must use the production Miniconda Python')
+    if config['staging_root'] != '/home/ubuntu/trading-bot/unified-staging':
+        raise ValueError('Unexpected staging root')
+    return config
+
+
+def remote(config, action, **values):
+    # A single shell-quoted command, code through stdin: no multiline shell interpolation.
+    request = dict(action=action, config=config['remote_config'], staging=config['staging_root'], **values)
+    source = 'import types,sys\nrelease=types.ModuleType("release")\nexec('+repr((ROOT/'tools/ops/unified_release.py').read_text())+',release.__dict__)\n'
+    source += (ROOT/'tools/ops/unified_deploy_remote.py').read_text()
+    source += '\ntry:\n    entry('+repr(request)+')\nexcept Exception as exc:\n    print(json.dumps({"state":"FAILED","error":public_error(exc)}))\n    sys.exit(1)\n'
+    command = shlex.join(['sudo','-n',config['remote_python'],'-'])
+    try:
+        result = run(['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=15',
+                      '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
+                      'ubuntu@'+config['ssh_host'], command], input=source, capture_output=True)
+    except subprocess.CalledProcessError as exc:
+        try: message=json.loads(exc.stdout)['error']
+        except (ValueError,TypeError,KeyError): message='SSH/privilege/controller failure; inspect --status before retrying'
+        raise ValueError('Remote: '+message) from None
+    return json.loads(result.stdout)
+
+
+def verify_local():
+    run([sys.executable,'-m','pytest','-q'], cwd=ROOT)
+    run([sys.executable,'-m','tests.smoke_test'], cwd=ROOT)
+    run([sys.executable,'-m','compileall','-q','backend','collectors','tools'], cwd=ROOT)
+    run([sys.executable,'-m','pip','check'], cwd=ROOT)
+    if not shutil.which('node'): raise ValueError('Node.js is required')
+    for test in sorted((ROOT/'tests').glob('*test.js')): run(['node',str(test)], cwd=ROOT)
+
+
+def approve(config, action, revision):
+    expected = action+':'+revision
+    if os.getenv('NIFTYFLOW_DEPLOY_APPROVAL', config.get('maintenance_approval','')) == expected:
+        return expected
+    if not sys.stdin.isatty(): raise ValueError('Explicit approval required: '+expected)
+    if input('After-hours maintenance: type '+expected+' to proceed: ').strip() != expected:
+        raise ValueError('Approval declined')
+    return expected
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    group=parser.add_mutually_exclusive_group()
+    for action in ('dry-run','status','logs','rollback','preflight','deploy','bootstrap'):
+        group.add_argument('--'+action, dest='action', action='store_const', const=action)
+    parser.add_argument('--config',default='.env.deploy')
+    args=parser.parse_args(argv); action=args.action or 'deploy'
+    if action == 'dry-run':
+        verify_local()
+        output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
+        manifests=release.package(ROOT,output)
+        for m in manifests: release.stage(output/m['archive'],m,output/m['role'])
+        print(json.dumps(dict(state='STAGED_OFFLINE',revision=manifests[0]['revision'],artifacts=str(output),vps_modified=False),indent=2))
+        return
+    config=configuration(args.config)
+    if not shutil.which('ssh'): raise ValueError('OpenSSH is required')
+    if action == 'bootstrap':
+        if config.get('bootstrap_approval') != 'bootstrap:niftyflow-unified-v1':
+            raise ValueError('Explicit bootstrap:niftyflow-unified-v1 approval required in local config')
+        settings=json.loads(Path(config['bootstrap_settings_file']).read_text())
+        plan=json.loads(Path(config['bootstrap_layout_file']).read_text())
+        result=remote(config,'bootstrap',settings=settings,plan=plan,approval=config['bootstrap_approval'])
+    elif action in ('status','logs','preflight'):
+        result=remote(config,action)
+    elif action == 'rollback':
+        status=remote(config,'status')
+        revision=status.get('rollback_revision')
+        if not revision: raise ValueError('No rollback transaction available')
+        result=remote(config,'rollback',approval=approve(config,'rollback',revision))
+    else:
+        verify_local()
+        output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
+        manifests=release.package(ROOT,output); revision=manifests[0]['revision']
+        approval=approve(config,'cutover',revision)
+        remote(config,'preflight')
+        incoming=remote(config,'receive',revision=revision,approval=approval)['incoming']
+        if incoming != config['staging_root']+'/incoming-'+revision: raise ValueError('Unexpected upload destination')
+        for m in manifests:
+            for file in (output/m['archive'], (output/m['archive']).with_suffix('.json')):
+                # Relative basename avoids scp interpreting Windows C: as a host.
+                run(['scp','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',file.name,
+                     'ubuntu@'+config['ssh_host']+':'+incoming+'/'],cwd=output)
+        result=remote(config,'deploy',revision=revision,approval=approval)
+    print(json.dumps(result,indent=2))
+
+
+if __name__ == '__main__':
+    try: main()
+    except (ValueError,OSError,KeyError,TypeError,subprocess.CalledProcessError) as exc:
+        # Do not print remote stderr: SDK errors can contain credential-bearing URLs.
+        print('DEPLOYMENT FAILED: '+(str(exc) if not isinstance(exc,subprocess.CalledProcessError) else 'command failed; inspect protected VPS diagnostics'),file=sys.stderr)
+        sys.exit(1)
