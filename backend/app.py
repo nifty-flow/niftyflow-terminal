@@ -375,6 +375,10 @@ async def broadcast(payload: dict[str, Any]) -> None:
     async with clients_lock:
         for ws in dead:
             clients.discard(ws)
+    async def close(ws):
+        try: await asyncio.wait_for(ws.close(code=1013, reason='Slow UI consumer; reconnect'), .5)
+        except Exception: pass
+    await asyncio.gather(*(close(ws) for ws in dead))
 
 
 async def resync_ui_clients():
@@ -840,7 +844,11 @@ async def api_paper_signal_history(limit: int = 25) -> dict[str, Any]:
 async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     async with clients_lock:
-        clients.add(websocket)
+        admitted = len(clients) < 32
+        if admitted: clients.add(websocket)
+    if not admitted:
+        await asyncio.wait_for(websocket.close(code=1013, reason='UI capacity reached'), .5)
+        return
 
     await websocket.send_text(
         json.dumps(

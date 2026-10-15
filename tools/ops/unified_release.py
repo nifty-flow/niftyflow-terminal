@@ -32,7 +32,8 @@ def validate_plan(plan):
             raise ValueError('Unresolved or unsafe absolute path: '+key)
         if path != plan['baseline_paths'][key]: raise ValueError('Baseline path mismatch: '+key)
     envs = [plan[key] for key in ('collector_venv','terminal_venv','legacy_collector_venv','legacy_terminal_venv')]
-    if len(set(envs)) != 4: raise ValueError('Candidate collector/terminal and rollback environments must be distinct')
+    if envs[0] == envs[1] or any(e in envs[2:] for e in envs[:2]):
+        raise ValueError('Candidate environments must be separate from each other and all rollback environments')
     for key in ('collector_venv','terminal_venv','collector_release','terminal_release','layout_manifest'):
         value = plan[key]
         if not re.fullmatch(r'/[A-Za-z0-9_./-]+',value) or '..' in PurePosixPath(value).parts or 'REPLACE' in value: raise ValueError('Invalid '+key)

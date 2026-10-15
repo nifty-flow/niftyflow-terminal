@@ -42,13 +42,16 @@ class BoundedBroadcaster:
                     try: payload = self.queue.get_nowait()
                     except Empty:
                         if not overflow:
-                            self.scheduled = False
                             return
                         payload = None
                 if overflow: await self.resync()
                 if payload is not None: await self.send(payload)
         finally:
-            with self.lock: self.scheduled = False
+            with self.lock:
+                self.scheduled = False
+                if not self.closed and (not self.queue.empty() or self.overflow):
+                    self.scheduled = True
+                    self.loop.call_soon(self._start)
 
     async def stop(self):
         with self.lock: self.closed = True

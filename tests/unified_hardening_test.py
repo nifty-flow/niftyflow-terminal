@@ -84,12 +84,12 @@ def test_p1_missing_heartbeat_and_slow_callback_fail_closed():
     assert not s.ready and s.counters['slow_callbacks'] == 1
 
 
-@pytest.mark.parametrize('sid', [13,99])
-def test_p1_equity_fault_isolation_and_p2_complete_tuple_dispatch(sid):
+def _run_market_session(sid, at=None):
     from tests.unified_golden_test import contracts, AT
     from collectors.unified_market import source_timestamp
     import struct
     mapping={str(sid+i):symbol for i,symbol in enumerate(SYMBOLS)}
+    at=at or AT
     ns = contracts()
     frames = [dict(type='Quote Data',exchange_segment=1,security_id=sid,
                    _wire_packet=quote_packet(sid=sid)),
@@ -108,7 +108,7 @@ def test_p1_equity_fault_isolation_and_p2_complete_tuple_dispatch(sid):
         DhanContext=lambda *a:None, ResilientMarketFeed=Mock(return_value=feed),
         CLIENT_ID='SYNTHETIC', DHAN_ACCESS_TOKEN='SYNTHETIC', TOKEN_GENERATION=1,TOKEN_LOCK=threading.Lock(),
         STOP_EVENT=stop, SESSION_STOP_EVENT=threading.Event(), SESSION_ACTIVE=active,
-        logger=logging.getLogger('test'), time=time, now_ist=lambda:AT, is_trading_session=lambda _:True,
+        logger=logging.getLogger('test'), time=time, now_ist=lambda:at, is_trading_session=lambda _:True,
         ensure_access_token_valid=Mock(), _register_feed=Mock(), _unregister_feed=Mock(), _token_rotated=lambda _:False,
         source_timestamp=source_timestamp, market_route=market_route, EQUITY_WRITER=SimpleNamespace(put=Mock()),
         publish_local=Mock(), safe_queue_put=Mock(), futures_queue='futures',spot_queue='spot',
@@ -125,6 +125,24 @@ def test_p1_equity_fault_isolation_and_p2_complete_tuple_dispatch(sid):
     assert len(instruments) == 52
     assert (2,str(sid),21) in instruments and (0,str(sid),15) in instruments
     assert (1,str(sid),17) in instruments
+    return ns
+
+
+@pytest.mark.parametrize('sid', [13,99])
+def test_p1_equity_fault_isolation_and_p2_complete_tuple_dispatch(sid):
+    _run_market_session(sid)
+
+
+def test_two_calendar_days_actual_market_loop_changed_contract_and_all_equity_ids():
+    from collectors.unified_market import IST
+    first=_run_market_session(99,datetime(2026,10,15,9,15,tzinfo=IST))
+    second=_run_market_session(100,datetime(2026,10,16,9,15,tzinfo=IST))
+    assert first['EQUITY_QUOTES'].mapping != second['EQUITY_QUOTES'].mapping
+    for ns,day,sid in ((first,'2026-10-15',99),(second,'2026-10-16',100)):
+        rows=ns['EQUITY_WRITER'].put.call_args.args[0]
+        assert rows['session_date'] == day
+        assert ns['ResilientMarketFeed'].call_count == 1
+        assert ns['safe_queue_put'].call_args_list[0].args[1]['security_id'] == sid
 
 
 def test_mapping_performance_realistic_master_without_row_iteration(monkeypatch):
@@ -136,6 +154,21 @@ def test_mapping_performance_realistic_master_without_row_iteration(monkeypatch)
     started = time.perf_counter()
     result = resolve_equities(master)
     assert len(result) == 50 and time.perf_counter()-started < 5
+
+
+def test_runtime_absolute_paths_and_original_lock_inode(tmp_path):
+    import json
+    from collectors.unified_market import RUNTIME_PATH_KEYS, verify_runtime_layout
+    env={key:str(tmp_path/key.lower()) for key in RUNTIME_PATH_KEYS}
+    lock=Path(env['COLLECTOR_LOCK_FILE']); lock.write_text('synthetic lock')
+    info=lock.stat()
+    layout={'paths':dict(env),'baseline_paths':dict(env),'baseline_lock_identity':[info.st_dev,info.st_ino]}
+    path=tmp_path/'layout.json'; path.write_text(json.dumps(layout)); env['UNIFIED_LAYOUT_MANIFEST']=str(path)
+    verify_runtime_layout(env)
+    bad=dict(env,COLLECTOR_DATA_ROOT='relative/data')
+    with pytest.raises(ValueError): verify_runtime_layout(bad)
+    layout['baseline_lock_identity']=[0,0]; path.write_text(json.dumps(layout))
+    with pytest.raises(ValueError): verify_runtime_layout(env)
 
 
 def test_p1_bounded_browser_work_and_slow_client_resync():
@@ -150,6 +183,24 @@ def test_p1_bounded_browser_work_and_slow_client_resync():
         await asyncio.sleep(.02)
         assert resets == [True] and b.queue.empty()
         await b.stop()
+    asyncio.run(run())
+
+
+def test_p1_real_broadcast_timeout_closes_stalled_browser():
+    import json
+    from unittest.mock import AsyncMock
+    tree=ast.parse(Path('backend/app.py').read_text(encoding='utf-8'))
+    node=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='broadcast')
+    async def run():
+        async def stuck(*args): await asyncio.sleep(10)
+        client=SimpleNamespace()
+        # Namespace is unhashable; use a regular synthetic WebSocket object.
+        class Client: pass
+        client=Client(); client.send_text=stuck; client.close=AsyncMock()
+        ns=dict(asyncio=asyncio,json=json,Any=object,WebSocket=object,clients={client},clients_lock=asyncio.Lock())
+        exec(compile(ast.Module(body=[node],type_ignores=[]),'<broadcast regression>','exec'),ns)
+        await ns['broadcast']({'type':'health'})
+        assert not ns['clients']; client.close.assert_awaited_once()
     asyncio.run(run())
 
 

@@ -6,6 +6,7 @@ from datetime import datetime
 import math
 import hashlib
 import inspect
+import json
 import random
 import re
 from pathlib import Path
@@ -15,6 +16,27 @@ import time
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo('Asia/Kolkata')
+RUNTIME_PATH_KEYS = ('COLLECTOR_DATA_ROOT','CONSTITUENTS_DATA_DIR','COLLECTOR_ENV_FILE',
+                     'NSE_HOLIDAY_FILE','COLLECTOR_LOCK_FILE')
+
+
+def validate_absolute_overrides(environ):
+    for key in RUNTIME_PATH_KEYS:
+        if key in environ and not Path(environ[key]).is_absolute():
+            raise ValueError('Explicit absolute override required: '+key)
+
+
+def verify_runtime_layout(environ):
+    """Read only the operator's sanitized layout, never credential contents."""
+    validate_absolute_overrides(environ)
+    manifest=environ.get('UNIFIED_LAYOUT_MANIFEST','')
+    if not manifest or not Path(manifest).is_absolute(): raise ValueError('Absolute UNIFIED_LAYOUT_MANIFEST required')
+    plan=json.loads(Path(manifest).read_text(encoding='utf-8'))
+    for key in RUNTIME_PATH_KEYS:
+        if not environ.get(key) or environ[key] != plan['paths'][key] or environ[key] != plan['baseline_paths'][key]:
+            raise ValueError('Original runtime path mismatch: '+key)
+    info=Path(environ['COLLECTOR_LOCK_FILE']).stat()
+    if [info.st_dev,info.st_ino] != plan['baseline_lock_identity']: raise ValueError('Singleton lock identity mismatch')
 
 
 def verify_sdk_artifact(marketfeed_class):

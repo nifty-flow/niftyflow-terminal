@@ -22,11 +22,13 @@ from dhanhq import DhanContext, FullDepth, MarketFeed
 
 if __package__:
     from .unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
-                                split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame)
+                                split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
+                                validate_absolute_overrides, verify_runtime_layout)
     from .local_ipc import Publisher
 else:
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
-                                split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame)
+                                split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
+                                validate_absolute_overrides, verify_runtime_layout)
     from local_ipc import Publisher
 
 
@@ -39,7 +41,11 @@ ENV_FILE = Path(os.getenv("COLLECTOR_ENV_FILE", str(BASE_DIR / ".env")))
 NSE_HOLIDAY_FILE = Path(os.getenv("NSE_HOLIDAY_FILE", str(BASE_DIR / "nse_holidays.json")))
 
 # Load environment variables before evaluating configuration values.
+if os.getenv('COLLECTOR_ENV_FILE'):
+    validate_absolute_overrides({'COLLECTOR_ENV_FILE':os.environ['COLLECTOR_ENV_FILE']})
 load_dotenv(ENV_FILE)
+if os.getenv('UNIFIED_EQUITIES_ENABLED','0') == '1' or os.getenv('UNIFIED_IPC_ENABLED','0') == '1':
+    verify_runtime_layout(os.environ)
 
 DATA_ROOT = Path(os.getenv("COLLECTOR_DATA_ROOT", str(BASE_DIR / "data")))
 UNIFIED_EQUITIES = os.getenv("UNIFIED_EQUITIES_ENABLED", "0") == "1"
@@ -1303,7 +1309,7 @@ def wait_feed_reconnect(feed_key, exc):
                                         FEED_429_BACKOFF_INITIAL_SECONDS, FEED_429_BACKOFF_MAX_SECONDS)
         delay = UNIFIED_RETRY.failure(feed_key, exc)
         logger.warning("Unified feed retry: feed=%s delay=%.1fs error=%s", feed_key, delay, safe_error(exc))
-        STOP_EVENT.wait(delay)
+        SESSION_STOP_EVENT.wait(delay)
         return
     message = str(exc).lower()
     with FEED_BACKOFF_LOCK:
@@ -4351,6 +4357,7 @@ def shutdown():
     logger.info("Shutdown requested.")
 
     STOP_EVENT.set()
+    SESSION_STOP_EVENT.set()
     SESSION_ACTIVE.clear()
     close_active_feeds()
     FORCE_FLUSH_EVENT.set()
