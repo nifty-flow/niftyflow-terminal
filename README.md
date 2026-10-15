@@ -1,4 +1,12 @@
-# NIFTYFlow Terminal v0.9.1 — Phase 3.0.1 Unified Feature Engine correctness pass
+# NIFTYFlow Terminal v0.15.4.3
+
+The current analytical architecture is documented in [the master roadmap](docs/NIFTYFlow_Master_Roadmap_and_Architecture.md). Phase 9 provides historical replay research tools; execution modelling and out-of-sample strategy validation remain pending.
+
+See [repository layout and commands](docs/REPOSITORY_LAYOUT.md), [Phase 9 guide](docs/phases/phase9/PHASE9_GUIDE.md), and [phase documents](docs/phases/).
+
+## Historical implementation notes — v0.9.1
+
+The following notes describe earlier releases. Use `VERSION` and the master roadmap for current status.
 
 NIFTYFlow is a live NIFTY microstructure terminal with a deterministic historical replay path. The live system uses Dhan 200-level DOM + NIFTY Futures Full + Spot. The research path uses recorded Parquet data and feeds the **same Event Engine V1 and Liquidity Zone Engine V1**.
 
@@ -110,13 +118,13 @@ The first cache build may take time because the full historical session is repla
 The CLI replay is still available for research artifacts:
 
 ```bash
-./.venv/bin/python replay_engine_v1.py --date 2026-10-05
+./.venv/bin/python -m tools.replay.replay_engine_v1 --date 2026-10-05
 ```
 
 Windowed replay:
 
 ```bash
-./.venv/bin/python replay_engine_v1.py \
+./.venv/bin/python -m tools.replay.replay_engine_v1 \
   --date 2026-10-05 \
   --start-time 09:15 \
   --end-time 10:30
@@ -157,12 +165,12 @@ Options-chain files are not consumed by Replay Engine V1 yet.
 Run before deployment:
 
 ```bash
-./.venv/bin/python phase1_event_engine_test.py
-./.venv/bin/python phase2_liquidity_zone_test.py
-./.venv/bin/python replay_engine_v1_test.py
-./.venv/bin/python replay_depth_reader_test.py
-./.venv/bin/python replay_ui_cache_test.py
-./.venv/bin/python replay_ui_integration_test.py
+./.venv/bin/python -m tests.phase1_event_engine_test
+./.venv/bin/python -m tests.phase2_liquidity_zone_test
+./.venv/bin/python -m tests.replay_engine_v1_test
+./.venv/bin/python -m tests.replay_depth_reader_test
+./.venv/bin/python -m tests.replay_ui_cache_test
+./.venv/bin/python -m tests.replay_ui_integration_test
 ./.venv/bin/python -m py_compile backend/*.py
 ```
 
@@ -198,7 +206,7 @@ v0.8.1 hardens the Liquidity Zone lifecycle. `zones_removed` is a true lifecycle
 Run the offline comparison on a recorded day:
 
 ```bash
-./.venv/bin/python phase2_1_replay_compare.py --date 2026-10-06
+./.venv/bin/python -m tools.research.phase2_1_replay_compare --date 2026-10-06
 ```
 
 Use `--start`, `--end`, and `--max-files` to scope the replay for quick experiments. The comparator uses the same reconstructed depth books for legacy and hardened engines and writes a machine-readable summary plus CSV lifecycle diagnostics.
@@ -258,15 +266,15 @@ FEATURE_ENGINE_SPREAD_CRITICAL_TICKS=20
 Run from the project root:
 
 ```bash
-python feature_engine_v1_test.py
-python phase1_event_engine_test.py
-python phase2_liquidity_zone_test.py
-python replay_engine_v1_test.py
-python replay_depth_reader_test.py
-python replay_ui_cache_test.py
-python replay_ui_integration_test.py
-python phase2_1_lifecycle_test.py
-python phase2_1_replay_compare_test.py
+python -m tests.feature_engine_v1_test
+python -m tests.phase1_event_engine_test
+python -m tests.phase2_liquidity_zone_test
+python -m tests.replay_engine_v1_test
+python -m tests.replay_depth_reader_test
+python -m tests.replay_ui_cache_test
+python -m tests.replay_ui_integration_test
+python -m tests.phase2_1_lifecycle_test
+python -m tests.phase2_1_replay_compare_test
 python -m py_compile backend/*.py
 ```
 
