@@ -272,12 +272,15 @@ No late success or stale heartbeat is accepted. Failed first installation also
 handles absent candidate units safely: only a proven not-found/inactive/zero-PID
 unit can be treated as already stopped; ambiguous process state remains a blocker.
 
-Finalization verification: **270 Python tests passed, 1 Windows Unix-socket skip**
-in 21.98 s. Focused deployment suites: **71 passed**. Added regressions cover
+Finalization verification through the actual Git Bash `bash deploy.sh --dry-run`:
+**271 Python tests passed, 1 Windows Unix-socket skip** in 26.73 s; state
+`STAGED_OFFLINE`, `vps_modified=false`, functional revision `18fce51`.
+Focused deployment suites: **72 passed**. Added regressions cover
 45-second cold startup, deadline expiry, stale/wrong-source rejection, remaining
 I/O budgets, actual validation-worker termination, context cleanup, journald
 schema, missing-unit rollback, approved journal creation, legacy-record refusal,
-symlink refusal and append/deduplication preservation. Compilation, pip check,
+symlink refusal, Windows/Linux POSIX-path schema parity and append/deduplication
+preservation. Compilation, pip check,
 smoke, seven JS suites and real WSL Linux IPC/systemd syntax checks also passed.
 Oracle inspection was read-only; actual unit installation, runtime socket/group
 permissions after bootstrap, service cutover and live feed behavior remain
