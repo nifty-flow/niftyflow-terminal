@@ -164,8 +164,8 @@ def verify_lock_identity(plan):
 
 class SystemServices:
     def active(self, name):
-        return subprocess.run(['systemctl','is-active','--quiet',name],capture_output=True).returncode == 0
-    def action(self, action, name): subprocess.run(['systemctl',action,name],check=True,capture_output=True)
+        return subprocess.run(['systemctl','is-active','--quiet',name],capture_output=True,timeout=5).returncode == 0
+    def action(self, action, name): subprocess.run(['systemctl',action,name],check=True,capture_output=True,timeout=120)
     def local_health(self):
         for _ in range(25):
             try:

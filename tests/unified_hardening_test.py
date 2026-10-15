@@ -142,7 +142,7 @@ def test_two_calendar_days_actual_market_loop_changed_contract_and_all_equity_id
         rows=ns['EQUITY_WRITER'].put.call_args.args[0]
         assert rows['session_date'] == day
         assert ns['ResilientMarketFeed'].call_count == 1
-        assert ns['safe_queue_put'].call_args_list[0].args[1]['security_id'] == sid
+        assert ns['safe_queue_put'].call_args_list[0].args[1]['security_id'] == str(sid)
 
 
 def test_mapping_performance_realistic_master_without_row_iteration(monkeypatch):

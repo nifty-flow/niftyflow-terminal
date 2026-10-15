@@ -42,6 +42,7 @@ def inventory(root, inactive=(), protected=(), now=None, min_age_days=30):
     rows=[]
     def walk(path, category, inherited_protected=False):
         rel=path.relative_to(root).as_posix()
+        parent_category=category
         category_here=classify(path)
         if category_here != 'other': category=category_here
         keep=inherited_protected or category_here in {'market_data','rollback_asset','environment','protected_config'} or any(
@@ -72,7 +73,7 @@ def inventory(root, inactive=(), protected=(), now=None, min_age_days=30):
         else: total['protected']=True
         # Report recognized entries at every depth, but select only disjoint
         # candidates later so recoverable byte totals never double-count.
-        if category_here != 'other':
+        if category_here != 'other' and (category_here != parent_category or category_here == 'overlay_zip'):
             old=now-total['latest_mtime'] >= min_age_days*86400
             reviewed_inactive=rel in inactive
             candidate=old and not total['protected'] and not total['errors'] and (
