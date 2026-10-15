@@ -34,6 +34,11 @@ for command_name in git tar mktemp; do command -v "$command_name" >/dev/null || 
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || fail 'Commit your changes and use a clean checkout before deploying'
 REVISION="$(git rev-parse HEAD)"
 [[ "$REVISION" =~ ^[0-9a-f]{40,64}$ ]] || fail 'Invalid Git revision'
+# Unified app imports collectors even in local mode. This legacy allowlist and
+# service activation cannot safely deploy any revision carrying that contract.
+if git cat-file -e HEAD:backend/local_adapter.py 2>/dev/null || git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
+  fail 'Unified infrastructure revision: legacy deploy.sh is forbidden. Use tools/ops/unified_release.py and the approved cutover plan.'
+fi
 # Explicit committed-source allowlist; .gitignore is not a deployment filter.
 SOURCE_FILES=()
 while IFS= read -r -d '' entry; do
