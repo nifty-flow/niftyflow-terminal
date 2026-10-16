@@ -127,6 +127,9 @@ def main():
             assert len(dropped)==1 and dropped[0]['consumer']=='validation_observer' and dropped[0]['pid']==os.getpid()
             checks.append('slow_validation_observer_attributed_without_terminal_loss')
         finally: slow.close(); terminal.stop(); p.stop()
+        from tools.ops.unified_ipc_load_verify import run_load
+        report['sustained_load']=run_load(path)
+        checks.append('sustained_200_level_50_equity_engines_read_ahead_and_reconnect')
         # Exercise the actual emergency observer against a private real socket.
         # Replace only its runuser launcher/path; no service or broker is used.
         from tools.ops import unified_deploy_remote as emergency

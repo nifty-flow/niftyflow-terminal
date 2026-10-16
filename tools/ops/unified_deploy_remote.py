@@ -234,6 +234,21 @@ def validate_health(health):
     return 'RECEIVING'
 
 
+def validate_installation_health(health):
+    """Closed-market installation needs live IPC control, not market packets."""
+    feed=validate_health(health); local=health.get('local_feed',{})
+    if local.get('collector_metrics_current') is not True:
+        raise ValueError('Installation IPC control metrics are not current')
+    bad={key:local.get(key,0) for key in ('slow_callbacks','invalid_events','callback_errors','processing_overflows','processing_discarded','unfinished_readers','unfinished_processing') if local.get(key,0)}
+    maximum=local.get('max_callback_ms',0)
+    if type(maximum) not in (int,float) or not 0<=maximum<=2500:
+        bad['max_callback_ms']=maximum
+    collector=local.get('collector',{})
+    bad.update({'collector_'+key:collector.get(key,0) for key in ('publisher_drops','subscriber_drops','subscriber_send_timeouts','invalid_events','equity_writer_errors','equity_writer_drops') if collector.get(key,0)})
+    if bad: raise ValueError('Installation IPC integrity failed: '+json.dumps(bad,separators=(',',':')))
+    return feed
+
+
 def check_ipc():
     # Under the real service identity/group, negotiate hello only: no market SDK.
     return as_user('''import socket,struct,json,os,stat,grp,pwd
@@ -248,7 +263,7 @@ assert stat.S_ISSOCK(os.stat(p).st_mode)
 with socket.socket(socket.AF_UNIX) as sock:
     sock.settimeout(3)
     sock.connect(p)
-    body=json.dumps({'schema_version':1,'event_type':'subscribe'}).encode()
+    body=json.dumps({'schema_version':1,'event_type':'inspect'}).encode()
     sock.sendall(struct.pack('!I',len(body))+body)
     with sock.makefile('rb') as stream:
         size=struct.unpack('!I',stream.read(4))[0]
@@ -259,6 +274,47 @@ print('HANDSHAKE_PASS')''')
 
 
 class ManagedServices(release.SystemServices):
+    def installation_precheck(self):
+        release.assert_after_market()
+        current=installation_baseline(self.settings,self.plan,self.installation_previous)
+        if current!=self.installation_evidence: raise ValueError('Installation baseline changed before service action')
+        if time.time()>=self.approval_expires: raise ValueError('Installation approval expired before service changes')
+        release.assert_after_market()
+
+    def installation_restore_precheck(self,record):
+        self.installation_evidence=record['installation_evidence']
+        check_process_owners(); release.verify_lock_identity(self.plan)
+        allowed=[]
+        for name in SERVICES:
+            pid=int(command(['systemctl','show',name,'-p','MainPID','--value']))
+            if not pid: continue
+            cwd=Path('/proc/'+str(pid)+'/cwd').resolve(strict=True)
+            baseline=self.installation_evidence['identities'].get(name,{})
+            candidate=self.plan['collector_release' if name==SERVICES[3] else 'terminal_release'] if name in SERVICES[3:] else None
+            if str(cwd) not in (baseline.get('cwd'),candidate): raise ValueError('Unrelated owner appeared during rollback')
+            if name!=SERVICES[4]: allowed.append(pid)
+        holders=singleton_holders(self.plan)
+        if any(pid not in allowed for pid in holders): raise ValueError('Unknown singleton owner during rollback')
+        no_dhan_socket_owner(allowed)
+
+    def verify_stopped(self):
+        if not hasattr(self,'installation_evidence'): return
+        release.verify_lock_identity(self.plan); check_process_owners()
+        for name in SERVICES:
+            if self.active(name) or int(command(['systemctl','show',name,'-p','MainPID','--value'])):
+                raise ValueError('Old service PID remains before installation: '+name)
+        if singleton_holders(self.plan): raise ValueError('Singleton lock remains held')
+        with open(self.plan['paths']['COLLECTOR_LOCK_FILE'],'r') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB); fcntl.flock(lock,fcntl.LOCK_UN)
+        if ipc_listeners(Path('/proc/net/unix').read_text()): raise ValueError('IPC listener remains after stop')
+        old=set(self.installation_evidence['collector_sockets'])
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit(): continue
+            try:
+                if old.intersection(process_sockets(int(proc.name))): raise ValueError('Old upstream socket inherited by another process')
+            except FileNotFoundError: pass
+        no_dhan_socket_owner()
+
     def __init__(self, plan, settings, rendered):
         self.plan,self.settings,self.rendered=plan,settings,Path(rendered)
 
@@ -287,7 +343,9 @@ class ManagedServices(release.SystemServices):
             target.write_text((self.rendered/name).read_text()); target.chmod(0o644)
         command(['systemctl','daemon-reload'])
         self.verify_units()
-        for name in SERVICES[:3]: command(['systemctl','disable',name])
+        for name in SERVICES[:3]:
+            if command(['systemctl','show',name,'-p','LoadState','--value'])!='not-found':
+                command(['systemctl','disable',name])
         for name in SERVICES[3:]: command(['systemctl','enable',name])
 
     def restore_configuration(self, record):
@@ -334,19 +392,23 @@ request=json.load(sys.stdin)
 sys.path.insert(0,request['source'])
 from tools.ops.unified_deploy_remote import ManagedServices
 service=ManagedServices(request['plan'],request['settings'],request['rendered'])
+service.installation_check=request.get('installation_check',False)
 accepted=service._health_loop(deadline=request['deadline'])
-print(json.dumps(dict(accepted=accepted,feed=getattr(service,'feed_state',None))))
+print(json.dumps(dict(accepted=accepted,feed=getattr(service,'feed_state',None),failure=getattr(service,'last_health_failure',None))))
 '''
-        request=dict(source=self.plan['collector_release'],plan=self.plan,settings=self.settings,rendered=str(self.rendered),deadline=deadline)
+        request=dict(source=self.plan['collector_release'],plan=self.plan,settings=self.settings,rendered=str(self.rendered),deadline=deadline,
+                     installation_check=hasattr(self,'installation_evidence'))
         try:
             result=subprocess.run([sys.executable,'-B','-c',worker],input=json.dumps(request),capture_output=True,text=True,
                                   check=True,timeout=max(.001,deadline-time.monotonic()))
             payload=json.loads(result.stdout)
+            self.last_health_failure=payload.get('failure')
             if payload.get('accepted') is not True or time.monotonic()>=deadline: return False
             if payload.get('feed') not in ('MARKET_CLOSED','RECEIVING'): return False
             self.feed_state=payload['feed']
             return True
-        except (OSError,ValueError,subprocess.SubprocessError): return False
+        except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            self.last_health_failure=public_error(exc); return False
 
     def _health_loop(self,deadline=None):
         deadline=deadline if deadline is not None else time.monotonic()+HEALTH_STARTUP_SECONDS
@@ -365,14 +427,20 @@ print(json.dumps(dict(accepted=accepted,feed=getattr(service,'feed_state',None))
                     if not self.active(name) or pid <= 0 or Path('/proc/'+str(pid)+'/cwd').resolve() != Path(self.plan[role+'_release']): raise ValueError('Service process/path mismatch')
                 check_ipc()
                 check_process_owners()
-                self.feed_state=validate_health(get_json('/health'))
+                if getattr(self,'installation_check',False):
+                    identity=collector_identity(self.plan,self.plan['revision'])
+                    no_dhan_socket_owner(identity['pid'])
+                    self.verify_units()
+                health=get_json('/health')
+                self.feed_state=(validate_installation_health if getattr(self,'installation_check',False) else validate_health)(health)
                 for endpoint in ('/api/market-state','/api/amt-context','/api/events'):
                     if not isinstance(get_json(endpoint),dict): raise ValueError('Browser API invalid')
                 with urllib.request.urlopen('http://127.0.0.1:8090/',timeout=io_timeout(2)) as response:
                     if response.status != 200 or b'<html' not in response.read(4096).lower(): raise ValueError('Browser page unavailable')
                 io_timeout(2)
                 return True
-            except (OSError,ValueError,subprocess.SubprocessError):
+            except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                self.last_health_failure=public_error(exc)
                 time.sleep(min(.5,max(0,deadline-time.monotonic())))
         return False
 
@@ -417,18 +485,19 @@ def uploaded_manifest(incoming,role,revision):
 def deploy(request, settings, template, state):
     revision=request['revision']
     emergency=request.get('action') == 'emergency-stage'
+    installation=state.get('installation') if not emergency else None
     if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned revision required')
     if not emergency:
-        if request['approval'] != 'cutover:'+revision: raise ValueError('Pinned cutover approval required')
+        if not installation and request['approval'] != 'cutover:'+revision: raise ValueError('Pinned cutover approval required')
         release.assert_after_market()
     preflight(settings,template)
     state['last_result']='STAGING'
     save(settings['state_file'],state)
-    root=Path(STAGING)/revision
-    root.mkdir(mode=0o700,exist_ok=False)
+    root=Path(installation['root']) if installation else Path(STAGING)/revision
+    if not installation: root.mkdir(mode=0o700,exist_ok=False)
     plan=copy.deepcopy(template); plan['revision']=revision
     for role in ('collector','terminal'):
-        destination=root/role; incoming=Path(STAGING)/('incoming-'+revision)
+        destination=root/role; incoming=Path(installation['incoming']) if installation else Path(STAGING)/('incoming-'+revision)
         manifest=uploaded_manifest(incoming,role,revision)
         release.stage(incoming/manifest['archive'],manifest,destination)
         plan[role+'_release']=str(destination); plan[role+'_venv']=str(destination/('.venv-'+role))
@@ -474,6 +543,9 @@ def deploy(request, settings, template, state):
         original='EnvironmentFile='+settings[role+'_env']
         path.write_text(text.replace(original,original+'\nEnvironmentFile='+str(override)))
     command(['systemd-analyze','verify',*[str(rendered/plan[k]) for k in ('collector_service','terminal_service')]])
+    if installation:
+        installation.update(plan=plan,journal=str(root/'transaction.json'))
+        return prevalidate_installation(settings,template,state)
     if emergency:
         release.verify_staged_inputs(plan)
         evidence=recovery_evidence(settings,template,state)
@@ -516,12 +588,12 @@ def emergency_inventory(settings, state):
     """Read-only reconciliation: never remove abandoned uploads/releases."""
     folders=[]
     for path in Path(STAGING).iterdir():
-        if path.is_dir() and re.fullmatch(r'(incoming-)?[0-9a-f]{40}',path.name):
+        if path.is_dir() and re.fullmatch(r'(incoming-)?[0-9a-f]{40}(?:-[0-9a-f]{16})?',path.name):
             journal=path/'transaction.json'
             folders.append(dict(name=path.name,transaction=json.loads(journal.read_text()).get('status')
                                 if journal.exists() else None))
     return dict(last_result=state.get('last_result'),pending=state.get('pending'),
-                emergency=state.get('emergency'),staging=folders)
+                emergency=state.get('emergency'),installation=state.get('installation'),staging=folders)
 
 
 def collector_identity(plan, expected_revision):
@@ -768,6 +840,7 @@ def no_dhan_socket_owner(allowed_pid=None):
     DNS alone cannot identify connections to a previously resolved address, so
     Python TLS owners are rejected too. Never emit process arguments or URLs.
     """
+    allowed=set(allowed_pid) if isinstance(allowed_pid,(list,tuple,set)) else {allowed_pid}
     addresses=set()
     for host in ('api.dhan.co','auth.dhan.co','api-feed.dhan.co','depth-api-feed.dhan.co','full-depth-api.dhan.co'):
         addresses.update(ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM))
@@ -787,7 +860,7 @@ def no_dhan_socket_owner(allowed_pid=None):
             sockets=set(process_sockets(int(proc.name))) & connections.keys()
             if not sockets: continue
             owned.update(sockets)
-            if int(proc.name)==allowed_pid: continue  # independently verified candidate identity/lock
+            if int(proc.name) in allowed: continue  # independently verified service identities
             executable=(proc/'exe').resolve(strict=True).name.lower()
             if 'python' in executable or any(connections[s] in addresses for s in sockets):
                 raise ValueError('Unknown possible Dhan TLS owner; inactive recovery refused (PID '+proc.name+')')
@@ -895,6 +968,195 @@ def prepare_inactive(request,settings,template,state):
                            reconciliation=reference,evidence=evidence,used=False)
     state['last_result']='EMERGENCY_UPLOADING'; save(settings['state_file'],state)
     return dict(incoming=str(path),evidence=evidence)
+
+
+def completed_transactions(state):
+    """Reconcile completed operations without erasing their state or journals."""
+    result={}
+    pending=[state]; visited=set()
+    while pending:
+        current=pending.pop()
+        for key in ('emergency','installation','pending','deployment'):
+            item=current.get(key) or {}
+            references=[]
+            if item.get('reconciliation'): references.append(item['reconciliation'])
+            if item.get('archive'): references.append(dict(path=item['archive'],sha256=item['archive_sha256']))
+            for reference in references:
+                archive=Path(reference['path'])
+                if not archive.is_relative_to(Path(STAGING)): raise ValueError('Unexpected reconciliation path')
+                raw=archive.read_bytes(); digest=hashlib.sha256(raw).hexdigest()
+                if digest!=reference['sha256']: raise ValueError('Retained reconciliation evidence changed')
+                result[str(archive)]=digest
+                if str(archive) not in visited:
+                    visited.add(str(archive)); prior=json.loads(raw)
+                    if reference.get('journal_sha256'):
+                        old=Path(prior['emergency']['journal'])
+                        if hashlib.sha256(old.read_bytes()).hexdigest()!=reference['journal_sha256']:
+                            raise ValueError('Reconciled journal changed')
+                    pending.append(prior)
+            if not item.get('journal'): continue
+            path=Path(item['journal'])
+            if not path.is_relative_to(Path(STAGING)) or path.name!='transaction.json':
+                raise ValueError('Unexpected retained transaction path')
+            if not path.exists():
+                if key=='pending' and current.get('last_result') in ('CUTOVER_PENDING','FAILED_SEE_TRANSACTION'):
+                    raise ValueError('Interrupted activation has no journal; refusing ambiguous service changes')
+                continue
+            record=json.loads(path.read_text())
+            if record.get('revision')!=item['revision'] or record.get('plan')!=item['plan']:
+                raise ValueError('Retained transaction identity mismatch')
+            if record.get('status') not in ('rolled_back','rolled_back_degraded','emergency_live_verified','started_acceptance_pending'):
+                raise ValueError('Unfinished transaction '+record.get('status','UNKNOWN')+'; no automatic replacement')
+            result[str(path)]=hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def installation_baseline(settings,plan,state):
+    """Read-only ordinary installation eligibility, including stopped acquisition."""
+    release.verify_lock_identity(plan); check_process_owners()
+    journals=completed_transactions(state)
+    states=service_states()
+    pids={n:int(command(['systemctl','show',n,'-p','MainPID','--value'])) for n in SERVICES}
+    for n in SERVICES:
+        if states[n]['active'] not in ('active','inactive','failed') or states[n]['enabled'] not in ('enabled','disabled','','not-found'):
+            raise ValueError('Ambiguous service state: '+n)
+        if (states[n]['active']=='active')!=(pids[n]>0): raise ValueError('Service PID/state mismatch: '+n)
+    unified=pids[SERVICES[3]]; legacy=[pids[n] for n in SERVICES[:3] if pids[n]]
+    if unified and legacy: raise ValueError('Competing unified and legacy owners; installation refused')
+    known={item.get('revision') for item in (state.get('deployment') or {},state.get('pending') or {},state.get('emergency') or {})}
+    known.add(((state.get('emergency') or {}).get('evidence') or {}).get('identity',{}).get('revision'))
+    identities={}; owners=[]; sockets=[]
+    for index,name in enumerate(SERVICES):
+        pid=pids[name]
+        if not pid: continue
+        proc=Path('/proc')/str(pid); cwd=(proc/'cwd').resolve(strict=True)
+        if command(['systemctl','show',name,'-p','WorkingDirectory','--value'])!=str(cwd):
+            raise ValueError('Service working-directory identity mismatch: '+name)
+        if proc.stat().st_uid!=pwd.getpwnam('ubuntu').pw_uid: raise ValueError('Unexpected service process user')
+        identity=dict(pid=pid,start=(proc/'stat').read_text().split(') ')[1].split()[19],cwd=str(cwd))
+        if index>=3:
+            manifest=json.loads((cwd/'RELEASE.json').read_text())
+            role='collector' if index==3 else 'terminal'
+            if manifest.get('role')!=role or manifest.get('revision') not in known or not cwd.is_relative_to(Path(STAGING)):
+                raise ValueError('Unknown running '+role+' revision')
+            execution=command(['systemctl','show',name,'-p','ExecStart','--value'])
+            entry=str(cwd/'collectors/dhan_depth_collector.py') if role=='collector' else 'backend.app:app'
+            if str(cwd/('.venv-'+role)/'bin')+'/' not in execution or entry not in execution:
+                raise ValueError('Unknown running '+role+' interpreter/entry point')
+            identity['revision']=manifest['revision']
+        else:
+            original=Path(plan['paths']['COLLECTOR_ENV_FILE']).parent
+            if not cwd.is_relative_to(original): raise ValueError('Unknown legacy service source')
+            if index!=2:
+                venv=plan['legacy_collector_venv' if index==0 else 'legacy_terminal_venv']
+                if venv+'/bin/' not in command(['systemctl','show',name,'-p','ExecStart','--value']):
+                    raise ValueError('Unknown legacy service interpreter')
+        identities[name]=identity
+        if index<4:
+            owners.append(pid); sockets.extend(process_sockets(pid))
+    holders=singleton_holders(plan)
+    collector=unified or pids[SERVICES[0]]
+    if holders!=([collector] if collector else []): raise ValueError('Unknown or missing collector singleton ownership')
+    if not collector:
+        if legacy: raise ValueError('Legacy upstream without its known collector; refusing ambiguous baseline')
+        with open(plan['paths']['COLLECTOR_LOCK_FILE'],'r') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB); fcntl.flock(lock,fcntl.LOCK_UN)
+    listeners=ipc_listeners(Path('/proc/net/unix').read_text())
+    if len(listeners)>1 or any('socket:['+inode+']' not in sockets for inode in listeners):
+        raise ValueError('Unknown IPC listener owner')
+    no_dhan_socket_owner(owners)
+    units={n:hashlib.sha256((UNIT_ROOT/n).read_bytes()).hexdigest() if (UNIT_ROOT/n).exists() else None for n in SERVICES[3:]}
+    deployment=state.get('deployment') or {}
+    can_resume=bool(collector and deployment.get('status')=='EMERGENCY_LIVE_VERIFIED' and
+                    identities.get(SERVICES[3],{}).get('revision')==deployment.get('revision'))
+    kind=('active_unified' if unified else 'active_legacy' if collector else
+          'inactive_collector' if pids[SERVICES[4]] else 'clean_installation')
+    return dict(kind=kind,services=states,pids=pids,identities=identities,lock_holders=holders,
+                collector_sockets=sockets,unit_sha256=units,journals=journals,resume_acquisition=can_resume)
+
+
+def prepare_installation(request,settings,template,state):
+    release.assert_after_market()
+    revision=request['revision']
+    if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned committed revision required')
+    preflight(settings,template)
+    current=state.get('installation') or {}
+    if current.get('status')=='PREVALIDATED' and current.get('revision')==revision and not current.get('used'):
+        return dict(incoming=current['incoming'],staged=True)
+    if current.get('status')=='UPLOADING' and current.get('revision')==revision:
+        if not any((Path(current['root'])/role).exists() for role in ('collector','terminal')):
+            installation_previous(current)
+            return dict(incoming=current['incoming'],staged=False)
+        current={}  # Interrupted staging: preserve its tree, create a fresh attempt.
+    if current.get('status') in ('UPLOADING','PREVALIDATED','ACTIVATING'):
+        raise ValueError('Another installation is pending; exact revision must finish before a different deployment')
+    proof=installation_baseline(settings,template,state)
+    attempt=revision+'-'+secrets.token_hex(8)
+    root=Path(STAGING)/attempt; root.mkdir(mode=0o700)
+    archive=root/'prior-state.json'; save(archive,state)
+    incoming=Path(STAGING)/('incoming-'+attempt); incoming.mkdir(mode=0o700)
+    user=pwd.getpwnam('ubuntu'); os.chown(incoming,user.pw_uid,user.pw_gid)
+    ticket=dict(status='UPLOADING',revision=revision,root=str(root),incoming=str(incoming),used=False,
+                archive=str(archive),archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),baseline=proof)
+    state['installation']=ticket; state['last_result']='UPLOADING'; save(settings['state_file'],state)
+    return dict(incoming=str(incoming),staged=False,baseline=proof['kind'])
+
+
+def installation_previous(ticket):
+    raw=Path(ticket['archive']).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=ticket['archive_sha256']: raise ValueError('Preserved installation evidence changed')
+    return json.loads(raw)
+
+
+def prevalidate_installation(settings,template,state):
+    release.assert_after_market()
+    ticket=state['installation']; plan=ticket['plan']; root=Path(ticket['root'])
+    if Path(ticket['journal']).exists() or any(plan[r+'_release']!=str(root/r) for r in ('collector','terminal')):
+        raise ValueError('Prevalidated installation has an existing service transaction or mismatched role path')
+    previous=installation_previous(ticket)
+    proof=installation_baseline(settings,template,previous)
+    if proof!=ticket['baseline']: raise ValueError('Installation baseline changed; no service changed')
+    release.verify_staged_inputs(plan)
+    report=json.loads(command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')]))
+    if report.get('status')!='PASS' or report.get('broker_connections')!=0: raise ValueError('Fresh Linux IPC acceptance failed')
+    command(['systemd-analyze','verify',*[str(root/'units'/plan[k]) for k in ('collector_service','terminal_service')]])
+    ticket.update(status='PREVALIDATED',nonce=secrets.token_hex(24),expires=time.time()+300,used=False)
+    state['last_result']='INSTALLATION_PREVALIDATED'; save(settings['state_file'],state)
+    return dict(state='INSTALLATION_PREVALIDATED',revision=plan['revision'],nonce=ticket['nonce'],
+                expires=ticket['expires'],baseline=proof['kind'],services_modified=False)
+
+
+def activate_installation(request,settings,template,state):
+    release.assert_after_market()
+    ticket=state.get('installation') or {}; revision=request.get('revision')
+    if (ticket.get('status')!='PREVALIDATED' or ticket.get('used') or ticket.get('revision')!=revision or
+        request.get('approval')!='cutover:'+str(revision) or time.time()>=ticket.get('expires',0) or
+        not secrets.compare_digest(str(request.get('nonce','')),str(ticket.get('nonce','missing')))):
+        raise ValueError('Fresh single-use cutover:revision approval and nonce required')
+    ticket.update(status='ACTIVATING',used=True); save(settings['state_file'],state)
+    previous=installation_previous(ticket); plan=ticket['plan']; journal=Path(ticket['journal'])
+    services=ManagedServices(plan,settings,journal.parent/'units')
+    services.installation_evidence=ticket['baseline']; services.installation_previous=previous
+    services.approval_expires=ticket['expires']
+    state['pending']=dict(revision=revision,plan=plan,journal=str(journal),previous=copy.deepcopy(previous.get('deployment')))
+    state['last_result']='CUTOVER_PENDING'; save(settings['state_file'],state)
+    try:
+        release.transition(plan,'cutover',request['approval'],journal,services)
+    except BaseException as exc:
+        record=json.loads(journal.read_text()) if journal.exists() else {}
+        reason=getattr(services,'last_health_failure',None) or (redact_logs(str(exc)) if isinstance(exc,RuntimeError) else public_error(exc))
+        ticket.update(status='FAILED',failure=reason,health_failure=getattr(services,'last_health_failure',None))
+        state['last_result']=('FAILED_PREVALIDATION' if not record else
+                              'FAILED_ROLLED_BACK' if record.get('status') in ('rolled_back','rolled_back_degraded') else 'FAILED_SEE_TRANSACTION')
+        save(settings['state_file'],state)
+        if isinstance(exc,Exception): raise ValueError('Installation '+state['last_result']+': '+reason) from None
+        raise
+    ticket['status']='INSTALLED'
+    state['deployment']=dict(revision=revision,status='DEPLOYED_AWAITING_LIVE_VALIDATION',feed=services.feed_state,
+                             plan=plan,journal=str(journal),previous=previous.get('deployment'))
+    state['last_result']='DEPLOYED_AWAITING_LIVE_VALIDATION'; save(settings['state_file'],state)
+    return dict(state=state['last_result'],revision=revision,feed=services.feed_state,ipc='HANDSHAKE_PASS',
+                installation_verified=True,live_dhan_verified=False)
 
 
 def parquet_inventory(settings):
@@ -1067,8 +1329,8 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
                         upstream_state=local.get('upstream_state'),source_timestamps_ms=local.get('source_timestamps_ms'),
                         slow_callbacks=local.get('slow_callbacks',0),max_callback_ms=local.get('max_callback_ms',0),
                         invalid_events=local.get('invalid_events',0),upstream_gated_events=local.get('upstream_gated_events',0),
-                        diagnostics={k:v for k,v in local.items() if k.startswith(('invalid_','wire_','callback_','upstream_gated_')) or
-                                     k in ('last_rejection','first_upstream_gate_ts_ms','last_upstream_gate_ts_ms','gaps','reconnects','last_lag_ms')}))
+                        diagnostics={k:v for k,v in local.items() if k.startswith(('invalid_','wire_','callback_','upstream_gated_','processing_','startup_','received_','delivered_','unfinished_')) or
+                                     k in ('last_rejection','last_processing_failure','last_wire_error','first_upstream_gate_ts_ms','last_upstream_gate_ts_ms','gaps','reconnects','last_lag_ms')}))
                     self.live_evidence['live_predicates']=validate_live_sample(sample,health,get_json('/api/market-state'))
                     self.validation_progress('authentication_and_contract')
                     logs=collector_errors(self.started)
@@ -1134,7 +1396,7 @@ def live_predicates(sample,health,market):
         fresh('terminal_'+stream+'_age_ms',local.get('source_timestamps_ms',{}).get(stream))
         fresh('ipc_'+stream+'_age_ms',sample.get('stamps',{}).get(stream))
     check('depth_sides',sample.get('sides'),['bid','ask'],set(sample.get('sides',[]))=={'bid','ask'})
-    for key in ('slow_callbacks','invalid_events','callback_errors','subscriber_drops'):
+    for key in ('slow_callbacks','invalid_events','callback_errors','subscriber_drops','processing_overflows','processing_discarded','unfinished_readers','unfinished_processing'):
         check('terminal_'+key,local.get(key,0),0,local.get(key,0)==0)
     maximum=local.get('max_callback_ms',0)
     check('terminal_max_callback_ms',maximum,'0..2500',type(maximum) in (int,float) and 0<=maximum<=2500)
@@ -1275,7 +1537,9 @@ def entry(request):
     settings=public_config(request['config']); template=public_config(settings['plan_template'])
     state_path=Path(settings['state_file']); state=public_config(state_path) if state_path.exists() else {}
     action=request['action']
-    if action=='preflight': result=preflight(settings,template)
+    if action=='preflight':
+        result=preflight(settings,template)
+        result['installation_baseline']=installation_baseline(settings,template,state)
     elif action=='emergency-inspect':
         preflight(settings,template)
         result=dict(state='EMERGENCY_ELIGIBLE',evidence=emergency_failure(settings,template,state),services_modified=False)
@@ -1301,7 +1565,7 @@ def entry(request):
         with open(Path(STAGING)/'deploy.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             state=public_config(state_path) if state_path.exists() else {}
-            if action in ('receive','deploy','emergency-prepare') and (
+            if action=='emergency-prepare' and (
                 state.get('last_result') in ('CUTOVER_PENDING','FAILED_SEE_TRANSACTION') or
                 (state.get('emergency') or {}).get('status') not in (None,'LIVE_VERIFIED')):
                 raise ValueError('Unresolved transaction: inspect status and explicitly rollback before another deployment')
@@ -1367,17 +1631,22 @@ def entry(request):
                 save(state_path,state)
                 result=dict(state=state['last_result'],services=service_states(),collector_restarted=False)
             elif action=='receive':
-                revision=request['revision']
-                if not re.fullmatch('[0-9a-f]{40}',revision) or request['approval']!='cutover:'+revision: raise ValueError('Upload approval required')
-                path=Path(STAGING)/('incoming-'+revision); path.mkdir(mode=0o700)
-                os.chown(path,pwd.getpwnam('ubuntu').pw_uid,pwd.getpwnam('ubuntu').pw_gid)
-                result={'incoming':str(path)}
+                result=prepare_installation(request,settings,template,state)
             elif action=='deploy':
-                try: result=deploy(request,settings,template,state)
-                except Exception:
-                    if state.get('last_result')=='STAGING':
-                        state['last_result']='FAILED_STAGING'; save(state_path,state)
-                    raise
+                ticket=state.get('installation') or {}
+                if ticket.get('revision')!=request['revision']: raise ValueError('Matching ordinary installation required')
+                if request.get('approval'):
+                    result=activate_installation(request,settings,template,state)
+                else:
+                    try:
+                        if ticket.get('status')=='PREVALIDATED' and not ticket.get('used'):
+                            result=prevalidate_installation(settings,template,state)
+                        elif ticket.get('status')=='UPLOADING':
+                            result=deploy(request,settings,template,state)
+                        else: raise ValueError('Installation is not awaiting staging or approval')
+                    except BaseException:
+                        ticket['status']='FAILED_STAGING'; state['last_result']='FAILED_STAGING'
+                        save(state_path,state); raise
             elif action=='rollback':
                 release.assert_after_market()
                 deployment=rollback_target(state)

@@ -193,18 +193,21 @@ def test_one_command_orders_preflight_transfer_and_activation(tmp_path,monkeypat
     monkeypatch.setattr(local.tempfile,'mkdtemp',lambda **kw:str(tmp_path))
     manifests=[dict(role=role,archive=role+'-'+'a'*40+'.tar',revision='a'*40) for role in ('collector','terminal')]
     monkeypatch.setattr(release,'package',Mock(return_value=manifests))
-    monkeypatch.setattr(local.sys,'stdin',SimpleNamespace(isatty=lambda:False))
+    monkeypatch.setattr(local.sys,'stdin',SimpleNamespace(isatty=lambda:True))
+    monkeypatch.setattr('builtins.input',lambda prompt:'cutover:'+'a'*40+' fresh')
     monkeypatch.delenv('NIFTYFLOW_DEPLOY_APPROVAL',raising=False)
     calls=[]
     def fake_remote(cfg,action,**values):
         calls.append(action)
+        if action=='deploy' and not values.get('approval'): return {'nonce':'fresh'}
+        if action=='deploy': assert values['nonce']=='fresh' and values['approval']=='cutover:'+'a'*40
         return {'incoming':remote.STAGING+'/incoming-'+'a'*40} if action=='receive' else {'state':'DEPLOYED_AWAITING_LIVE_VALIDATION'}
     monkeypatch.setattr(local,'remote',fake_remote)
     def fake_run(args,**kwargs):
         calls.append('scp'); assert ':' not in args[-2] and kwargs['cwd']==tmp_path
     monkeypatch.setattr(local,'run',fake_run)
     local.main([])
-    assert calls==['preflight','receive','scp','scp','scp','scp','deploy']
+    assert calls==['preflight','receive','scp','scp','scp','scp','deploy','deploy']
     assert 'DEPLOYED_AWAITING_LIVE_VALIDATION' in capsys.readouterr().out
 
 
@@ -250,7 +253,7 @@ def test_application_validation_failure_fails_closed(monkeypatch,failure):
     if failure=='api': assert remote.get_json.call_count==240
 
 
-@pytest.mark.parametrize('emergency',[False,True,'inactive'])
+@pytest.mark.parametrize('emergency',[False,True,'inactive','ordinary'])
 @pytest.mark.parametrize('upgrade',[False,True])
 def test_remote_stages_both_real_archives_before_transaction(checkout,tmp_path,monkeypatch,upgrade,emergency):
     repo=commit_unified_fixture(checkout)
@@ -286,6 +289,20 @@ def test_remote_stages_both_real_archives_before_transaction(checkout,tmp_path,m
     monkeypatch.setattr(remote,'ManagedServices',Managed)
     settings=dict(state_file=str(tmp_path/'state.json'),collector_env='/protected/collector.env',terminal_env='/protected/terminal.env',persistent_paths={})
     state={'deployment':{'revision':'b'*40,'status':'DEPLOYED_AWAITING_LIVE_VALIDATION'}} if upgrade else {}
+    if emergency=='ordinary':
+        import hashlib
+        root=staging/revision; root.mkdir()
+        archive=root/'prior-state.json'; archive.write_text(json.dumps(state))
+        proof={'kind':'inactive_collector'}
+        state['installation']=dict(root=str(root),incoming=str(incoming),baseline=proof,
+            archive=str(archive),archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),status='UPLOADING',revision=revision)
+        monkeypatch.setattr(remote,'installation_baseline',lambda *a:dict(proof))
+        result=remote.deploy(dict(action='deploy',revision=revision),settings,plan(),state)
+        assert result['state']=='INSTALLATION_PREVALIDATED' and result['nonce']
+        assert events==['prepared:collector','prepared:terminal']
+        assert state['installation']['plan']['after_market_approved'] is True
+        assert not Path(state['installation']['journal']).exists()
+        return
     if emergency:
         state['emergency']=dict(revision=revision,status='UPLOADING')
         monkeypatch.setattr(remote,'emergency_failure',lambda *a:dict(no_market_progress=True))

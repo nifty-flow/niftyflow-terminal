@@ -183,7 +183,8 @@ def test_parquet_progress_refuses_truncation_or_replacement():
     with pytest.raises(ValueError,match='truncated'): remote.parquet_advanced(before,after)
 
 
-def test_concurrent_emergency_deployment_refused(tmp_path,monkeypatch):
+@pytest.mark.parametrize('action',['emergency-prepare','receive','deploy'])
+def test_concurrent_emergency_deployment_refused(tmp_path,monkeypatch,action):
     monkeypatch.setattr(remote,'require_controller',Mock())
     monkeypatch.setattr(remote,'STAGING',str(tmp_path))
     monkeypatch.setattr(remote,'public_config',lambda path: {'plan_template':'/layout','state_file':str(tmp_path/'state')})
@@ -192,7 +193,7 @@ def test_concurrent_emergency_deployment_refused(tmp_path,monkeypatch):
     forbidden=Mock(side_effect=AssertionError('must not inspect/start service'))
     monkeypatch.setattr(remote,'emergency_failure',forbidden)
     with pytest.raises(BlockingIOError):
-        remote.entry(dict(staging=str(tmp_path),config='/config',action='emergency-prepare',revision='a'*40))
+        remote.entry(dict(staging=str(tmp_path),config='/config',action=action,revision='a'*40))
     forbidden.assert_not_called()
 
 

@@ -92,6 +92,18 @@ def approve_emergency(action, revision, challenge):
     return action+':'+revision
 
 
+def approve_installation(revision,challenge):
+    """The ordinary command requests one fresh approval after both roles stage."""
+    expected='cutover:'+revision+' '+challenge['nonce']
+    print(json.dumps(challenge,indent=2),flush=True)
+    if not sys.stdin.isatty():
+        raise ValueError('Installation staged; interactive approval required. Rerun bash deploy.sh in Git Bash or a Windows console')
+    try: answer=input('After-hours installation: type '+expected+' to change services: ')
+    except EOFError: raise ValueError('Approval input closed; rerun bash deploy.sh to revalidate retained staging') from None
+    if answer!=expected: raise ValueError('Installation approval declined; staging retained')
+    return 'cutover:'+revision
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
@@ -142,12 +154,14 @@ def main(argv=None):
         output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
         manifests=release.package(ROOT,output); revision=manifests[0]['revision']
         emergency=action in ('emergency-recovery','emergency-recover-inactive')
-        approval=None if emergency else approve(config,'cutover',revision)
+        approval=None
         remote(config,'preflight')
-        incoming=(remote(config,'inactive-recovery-prepare' if action=='emergency-recover-inactive' else 'emergency-prepare',revision=revision) if emergency else
-                  remote(config,'receive',revision=revision,approval=approval))['incoming']
-        if incoming != config['staging_root']+'/incoming-'+revision: raise ValueError('Unexpected upload destination')
-        for m in manifests:
+        prepared=(remote(config,'inactive-recovery-prepare' if action=='emergency-recover-inactive' else 'emergency-prepare',revision=revision) if emergency else
+                  remote(config,'receive',revision=revision))
+        incoming=prepared['incoming']
+        if not re.fullmatch(re.escape(config['staging_root']+'/incoming-'+revision)+r'(?:-[0-9a-f]{16})?',incoming):
+            raise ValueError('Unexpected upload destination')
+        for m in ([] if prepared.get('staged') else manifests):
             for file in (output/m['archive'], (output/m['archive']).with_suffix('.json')):
                 # Relative basename avoids scp interpreting Windows C: as a host.
                 run(['scp','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',file.name,
@@ -157,7 +171,9 @@ def main(argv=None):
             approval=approve_emergency('emergency-recovery',revision,challenge)
             result=remote(config,'emergency-activate',revision=revision,approval=approval,nonce=challenge['nonce'])
         else:
-            result=remote(config,'deploy',revision=revision,approval=approval)
+            challenge=remote(config,'deploy',revision=revision)
+            approval=approve_installation(revision,challenge)
+            result=remote(config,'deploy',revision=revision,approval=approval,nonce=challenge['nonce'])
     print(json.dumps(result,indent=2))
 
 

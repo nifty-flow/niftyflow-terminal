@@ -159,3 +159,19 @@ def test_consumer_loss_attribution_is_bounded_and_never_exempted():
     sample,health,market=live()
     sample['control']['collector'].update(subscriber_drops=1,subscriber_drops_validation_observer=1)
     with pytest.raises(remote.LivePredicateError): remote.validate_live_sample(sample,health,market)
+
+
+def test_read_ahead_overflow_is_explicit_and_never_calls_engines(monkeypatch):
+    from queue import Queue
+    import threading
+    callback=Mock(); s=Subscriber('unused',callback,Mock(),Mock(),processing_capacity=1)
+    s.ready=True; queue=Queue(maxsize=1); failed=threading.Event(); errors=[]; sock=Mock()
+    events=[event(i,stream='spot') for i in (1,2)]
+    monkeypatch.setattr('collectors.local_ipc.receive',Mock(side_effect=events))
+    s._read_ahead(sock,queue,failed,errors)
+    assert failed.is_set() and not s.ready and s.counters['processing_overflows']==1
+    assert s.counters['invalid_events']==s.counters['callback_errors']==0
+    assert s.counters['last_processing_failure']['sequence']==2
+    assert queue.get_nowait()['sequence']==1
+    callback.assert_not_called(); sock.shutdown.assert_called_once()
+    assert errors and 'overflow' in str(errors[0])

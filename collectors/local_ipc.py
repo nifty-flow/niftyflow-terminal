@@ -131,6 +131,14 @@ class Publisher:
             sock.settimeout(2)
             try:
                 hello = receive(sock)
+                if hello.get('event_type')=='inspect':
+                    # Permission/startup probes need only a hello, not a market
+                    # subscription which can overflow while their process exits.
+                    with self.lock:
+                        reply=encode(dict(schema_version=VERSION,event_type='hello',epoch=self.epoch,sequence=self.sequence))
+                    sock.sendall(reply); sock.close()
+                    self.counters['inspection_clients']+=1
+                    continue
                 if hello.get('event_type') != 'subscribe':
                     raise ValueError('Expected subscription negotiation')
                 with self.lock:
@@ -245,8 +253,12 @@ class CallbackFailed(ValueError):
         super().__init__(callback+': '+error_type)
 
 
+class ProcessingOverflow(OSError):
+    """The real consumer lost observations and must reset before resuming."""
+
+
 class Subscriber:
-    def __init__(self, path, on_event, on_reset, on_status, max_lag_ms=2500):
+    def __init__(self, path, on_event, on_reset, on_status, max_lag_ms=2500, processing_capacity=1024):
         self.path = str(path)
         self.on_event, self.on_reset, self.on_status = on_event, on_reset, on_status
         self.max_lag_ms = max_lag_ms
@@ -264,6 +276,9 @@ class Subscriber:
         self.identities = {}
         self.upstream_state = 'RECOVERING'
         self.upstream_ts = None
+        self.processing_capacity=processing_capacity
+        if processing_capacity<1: raise ValueError('IPC processing queue must be bounded and positive')
+        self.reader=None
 
     def start(self):
         if not hasattr(socket, 'AF_UNIX'):
@@ -382,8 +397,13 @@ class Subscriber:
             if not math.isfinite(price) or price <= 0: raise ValueError('Invalid IPC price')
         self.freshness[stream] = ts
         if not self.ready:
-            if stream == 'depth': self.sides[payload['side']] = event
-            elif stream in {'futures', 'spot'}: self.bootstrap[stream] = event
+            if stream == 'depth':
+                if payload['side'] in self.sides: self.counters['startup_replaced_depth']+=1
+                self.sides[payload['side']] = event
+            elif stream in {'futures', 'spot'}:
+                if stream in self.bootstrap: self.counters['startup_replaced_'+stream]+=1
+                self.bootstrap[stream] = event
+            else: self.counters['startup_gated_equity']+=1
             if set(self.sides) != {'bid', 'ask'} or set(self.bootstrap) != {'futures', 'spot'}: return
             if abs(self.sides['bid']['received_ts_ms']-self.sides['ask']['received_ts_ms']) > 1500:
                 return
@@ -398,6 +418,7 @@ class Subscriber:
     def _deliver(self, event, observed_now):
         started = time.monotonic()
         self._callback('on_event',self.on_event,event)
+        self.counters['delivered_'+event['stream']]+=1
         elapsed = int((time.monotonic()-started)*1000)
         if elapsed >= self.counters['max_callback_ms']:
             self.counters['max_callback_ms']=elapsed
@@ -414,6 +435,38 @@ class Subscriber:
             self._issue('wire_decode_'+type(exc).__name__,{})
             raise
 
+    def _read_ahead(self,sock,queue,failed,errors):
+        """Drain the socket independently of engines, never run a callback here.
+
+        Overflow invalidates this entire connection. It is not coalescing or a
+        licence to skip observations: the processor must reset every engine and
+        bootstrap from a new connection before becoming ready again.
+        """
+        try:
+            while not self.stop_event.is_set():
+                event=receive(sock)
+                stream=event.get('stream')
+                if stream in ('control','depth','futures','spot','equity_quote'): self.counters['received_'+stream]+=1
+                try: queue.put_nowait(event)
+                except Full:
+                    self.counters['processing_overflows']+=1
+                    self.counters['last_processing_failure']=dict(stream=stream,sequence=event.get('sequence'),
+                                                                  received_ts_ms=event.get('received_ts_ms'))
+                    raise ProcessingOverflow('IPC processing queue overflow; resynchronization required')
+                self.counters['processing_queue_high_water']=max(self.counters['processing_queue_high_water'],queue.qsize())
+                self.counters['processing_backlog']=queue.qsize()
+        except (OSError,ValueError,TypeError,OverflowError,EOFError,struct.error) as exc:
+            self.ready=False
+            if isinstance(exc,(ValueError,TypeError,OverflowError,struct.error)):
+                self.counters['wire_decode_errors']+=1
+                self.counters['invalid_events']+=1
+                self.counters['last_wire_error']=type(exc).__name__
+            errors.append(exc)
+        finally:
+            failed.set(); self.ready=False
+            try: sock.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
     def run(self):
         failures = 0
         valid_since = None
@@ -424,24 +477,61 @@ class Subscriber:
                 self.sock.settimeout(max(1, self.max_lag_ms/1000))
                 self.sock.connect(self.path)
                 self.sock.sendall(encode(dict(schema_version=VERSION, event_type='subscribe',consumer='terminal')))
-                hello = self._receive()
-                if hello.get('event_type') != 'hello': raise ValueError('Missing IPC hello')
-                self.consume(hello)
+                queue=Queue(maxsize=self.processing_capacity); failed=threading.Event(); errors=[]
+                connection=self.sock
+                self.reader=threading.Thread(target=self._read_ahead,args=(connection,queue,failed,errors),daemon=True)
+                self.reader.start()
+                hello_pending=True
                 while not self.stop_event.is_set():
-                    self.consume(self._receive())
+                    if failed.is_set():
+                        self.ready=False
+                        raise errors[0] if errors else EOFError('IPC reader ended')
+                    try: event=queue.get(timeout=.25)
+                    except Empty: continue
+                    self.counters['processing_backlog']=queue.qsize()
+                    if hello_pending:
+                        if event.get('event_type')!='hello': raise ValueError('Missing IPC hello')
+                        hello_pending=False
+                    self.consume(event)
+                    if failed.is_set():
+                        self.ready=False
+                        raise errors[0] if errors else EOFError('IPC reader ended')
                     if self.ready:
                         self.on_status({'state':'RECEIVING'})
                         if valid_since is None: valid_since = time.monotonic()
                         if time.monotonic()-valid_since >= 30: failures = 0
                     else: valid_since = None
-            except (OSError, ValueError, KeyError, TypeError, EOFError):
+            except (OSError, ValueError, KeyError, TypeError, EOFError) as exc:
                 failures += 1
                 valid_since = None
                 self.counters['reconnects'] += 1
-                self._reset('disconnect_or_gap')
+                if isinstance(exc,ProcessingOverflow): reason='processing_overflow'
+                else: reason='disconnect_or_gap'
+                self._reset(reason)
                 self.on_status({'state':'STALE'})
             finally:
-                if self.sock: self.sock.close()
+                if self.reader:
+                    # Closing an fd in another thread need not wake recv;
+                    # shutdown the exact connection before joining its reader.
+                    try: connection.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+                    connection.close()
+                    self.reader.join(timeout=3)
+                    if self.reader.is_alive():
+                        self.counters['unfinished_readers']+=1
+                        self.ready=False; self.stop_event.set()  # Never create competing readers.
+                    if not self.stop_event.is_set():
+                        while True:
+                            try: discarded=queue.get_nowait()
+                            except Empty: break
+                            stream=discarded.get('stream')
+                            if stream in ('depth','futures','spot','equity_quote'):
+                                self.counters['processing_discarded']+=1
+                                self.counters['processing_discarded_'+stream]+=1
+                            else: self.counters['processing_discarded_control']+=1
+                    self.counters['processing_backlog']=0
+                    if not self.reader.is_alive(): self.reader=None
+                elif self.sock: self.sock.close()
             self.stop_event.wait(min(30, 2 ** min(failures, 5)) * (1 + .2*random.random()))
 
     def stop(self):
@@ -449,5 +539,8 @@ class Subscriber:
         if self.sock:
             try: self.sock.shutdown(socket.SHUT_RDWR)
             except OSError: pass
-        if self.thread: self.thread.join(timeout=3)
+        if self.thread:
+            self.thread.join(timeout=3)
+            if self.thread.is_alive(): self.counters['unfinished_processing']+=1
+        self.ready=False
         self.on_status({'state':'DISCONNECTED'})

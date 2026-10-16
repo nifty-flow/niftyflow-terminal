@@ -1,9 +1,9 @@
 # Unified One-Command Deployment V1
 
-For a proven collector outage during market hours, use the separately approved
-[emergency recovery workflow](EMERGENCY_UNIFIED_RECOVERY.md). It preserves the
-ordinary deployment guards and requires fresh revision-specific authorization
-after staging, plus actual live-data acceptance.
+The normal operator command is `bash deploy.sh`. It handles reviewed active,
+inactive, clean provisioned and completed degraded-rollback installations after
+hours. Historical emergency commands remain for compatibility; ordinary recovery
+does not require choosing one. See [current IPC and installation behavior](ORDINARY_INSTALLATION_AND_IPC.md).
 
 This feature branch dispatches `deploy.sh` to `tools.ops.unified_deploy`.
 Legacy revisions without the unified lock retain the original deployment path.
@@ -107,28 +107,33 @@ both roles from committed source, verifies hashes and stages both locally. It
 does not load remote config, SSH, create a remote directory or touch services.
 The artifact directory is printed and retained for review. Nothing is pruned.
 
-Deployment runs the same local tests and packaging, requests approval, performs
-read-only preflight, uploads both artifacts, validates manifest revisions and
+Deployment runs the same local tests and packaging, performs read-only preflight,
+uploads both artifacts, validates manifest revisions and
 checksums, stages both roles and creates isolated environments. It runs real Linux
 Unix-socket acceptance and validates rendered systemd syntax. All of this occurs
 while the previous collector keeps running. A host lock serializes transactions.
 
-At the prompt type `cutover:FULL_40_CHARACTER_REVISION`. For an approved unattended
-maintenance window, put that exact string in `maintenance_approval` or export
-`NIFTYFLOW_DEPLOY_APPROVAL`. Approval is action/revision-specific; a cutover approval
-cannot authorize rollback or a different release. Automatic transitions are refused
+Only after staging and validation, type the displayed
+`cutover:FULL_40_CHARACTER_REVISION SERVER_NONCE`. This is one interactive,
+revision-specific, five-minute, single-use approval. Stored config and
+`NIFTYFLOW_DEPLOY_APPROVAL` do not authorize installation. Git Bash uses winpty for
+native Windows Python input. Automatic transitions are refused
 on weekdays 09:15–15:40 IST, including a fresh check immediately before cutover.
-There is no `--force` bypass. Remove stored approval after the approved operation.
+There is no `--force` bypass. If the prompt is interrupted, rerun `bash deploy.sh`;
+it revalidates retained staging and requests a fresh challenge.
 
 The transaction snapshots all five active/enabled states and both unified unit
-files. It supports first cutover from the active original collector with inactive
-terminal/constituents, and upgrades from exactly the two active unified services.
+files. It supports a reviewed legacy installation, healthy/unhealthy unified
+installations, an inactive collector with an active terminal, completed degraded
+rollback histories, and a clean provisioned host with no active services.
 It refuses simultaneous legacy/unified owners or unknown standalone collector
 processes. All previous consumers are confirmed stopped before units are changed.
 New units use distinct venvs, ubuntu/niftyflow-feed, local terminal mode and
 ordering without Requires/PartOf/BindsTo lifecycle coupling. Old units are disabled
 and new units enabled so reboot cannot launch the original collector alongside
-the unified collector. Exact enabled and active baselines are restored on rollback.
+the unified collector. Unit files and enabled states are restored on rollback;
+acquisition resumes only when its baseline was previously live-verified. A failed
+or unverified collector remains inactive, with an explicit degraded outcome.
 Existing candidate unit drop-ins, unexpected fragments or masked/static units
 are blockers requiring explicit operator review.
 
@@ -161,10 +166,11 @@ local wrapper because broker errors may contain authenticated URLs.
 
 `bash deploy.sh --rollback` requests `rollback:DEPLOYED_REVISION`. It stops and
 verifies candidate services inactive, restores the previous unit files and enabled
-states, reloads systemd, and restores exactly the original active baseline. A
+states, reloads systemd, and restores the known safe active baseline. A
 previously inactive `niftyflow.service` remains inactive on first-cutover rollback.
-Upgrade rollback restarts the previous unified collector and terminal from their
-retained environments. It never restores data from an old archive or deletes new
+Upgrade rollback restarts a previously live-verified collector and the original
+terminal from retained environments. It never restarts a known failed collector,
+restores data from an old archive or deletes new
 data. Original credentials, lock inode, holidays, Parquet and persistent state are
 not overwritten.
 
@@ -174,8 +180,9 @@ another collector is not started. If the process/SSH session is interrupted,
 inspect `--status`; CUTOVER_PENDING / FAILED_SEE_TRANSACTION blocks new deployment
 and selects that transaction for explicitly approved rollback. A journal and state
 file retain the previous configuration. There is no hidden fallback, pruning or
-automatic retry of a partially staged revision. Retained staging collisions fail
-closed; inspect the failed attempt instead of deleting it automatically.
+automatic repeat of a failed cutover. Repeating the ordinary command preserves
+failed staging in its own attempt directory, revalidates an unused completed
+stage, and requires a new approval for service changes. No deletion is needed.
 
 After rollback, use `--status` and verify collector progress/health in the approved
 maintenance procedure. Failure to restore the baseline is an operator incident,

@@ -14,7 +14,7 @@ from tests.deploy_script_test import BASH, checkout
 from tests.unified_release_test import commit_unified_fixture, plan
 
 
-@pytest.mark.parametrize('action',['--emergency-recovery','--emergency-recover-inactive','--emergency-resume','--emergency-rollback'])
+@pytest.mark.parametrize('action',['--deploy','default','--emergency-recovery','--emergency-recover-inactive','--emergency-resume','--emergency-rollback'])
 @pytest.mark.parametrize('tty',[True,False])
 def test_git_bash_windows_bridge_preserves_args_and_requires_shell_tty(checkout,action,tty):
     repo=commit_unified_fixture(checkout); _,env,tmp=checkout
@@ -27,7 +27,7 @@ export PATH="$TEST_BIN:$PATH"; OSTYPE=msys
 test() { if [[ "$1" == -t && "$2" == 0 ]]; then return "$SIMULATED_TTY_STATUS"; fi; builtin test "$@"; }
 source "$@"
 '''
-    args=[action]+(['a'*40] if action=='--emergency-resume' else [])+['--config','config with spaces.json']
+    args=([] if action=='default' else [action])+(['a'*40] if action=='--emergency-resume' else [])+['--config','config with spaces.json']
     result=subprocess.run([BASH,'-c',harness,'probe',(repo/'deploy.sh').as_posix(),*args],env=dict(env,
         ADAPTER_CAPTURE=capture.as_posix(),SIMULATED_TTY_STATUS='0' if tty else '1'),capture_output=True,text=True)
     assert result.returncode==0,result.stderr

@@ -194,8 +194,11 @@ def transition(plan, action, approval, journal, services=None):
             try: os.fsync(fd)
             finally: os.close(fd)
     def restore(record):
+        if record.get('installation_evidence') and hasattr(services,'installation_restore_precheck'):
+            services.installation_restore_precheck(record)
         if record.get('emergency') and hasattr(services,'before_restore'): services.before_restore()
-        for key in ('terminal_service','collector_service'):
+        stop_keys=('terminal_service','collector_service','legacy_terminal_service','constituents_service','legacy_collector_service') if record.get('installation_evidence') else ('terminal_service','collector_service')
+        for key in stop_keys:
             if key == 'terminal_service' and record.get('keep_terminal'):
                 services.verify_preserved_terminal(record)
                 continue
@@ -205,14 +208,16 @@ def transition(plan, action, approval, journal, services=None):
         if hasattr(services,'restore_configuration'): services.restore_configuration(record)
         for key in keys:
             desired=record['baseline'][plan[key]]
-            if record.get('emergency') and key in ('collector_service','legacy_collector_service','constituents_service'):
+            if (record.get('emergency') or record.get('resume_acquisition') is False) and key in ('collector_service','legacy_collector_service','constituents_service'):
                 desired=False  # Failed acquisition is never automatically restarted.
+            if record.get('resume_acquisition') is False and key=='legacy_terminal_service': desired=False
             if desired: services.action('start',plan[key])
             elif services.active(plan[key]): services.action('stop',plan[key])
             if services.active(plan[key]) != desired:
                 record['status']='rollback_failed'; save(record)
                 raise RuntimeError('Baseline service state not restored: '+plan[key])
-        record['status']='rolled_back_degraded' if record.get('emergency') else 'rolled_back'; save(record)
+        degraded=record.get('emergency') or (record.get('resume_acquisition') is False and any(record['baseline'][plan[k]] for k in ('collector_service','legacy_collector_service','constituents_service')))
+        record['status']='rolled_back_degraded' if degraded else 'rolled_back'; save(record)
     if action == 'rollback':
         record=json.loads(journal.read_text())
         if record['revision'] != plan['revision'] or record['plan'] != plan: raise ValueError('Rollback plan/journal mismatch')
@@ -227,6 +232,7 @@ def transition(plan, action, approval, journal, services=None):
         services.emergency_precheck()
     else:
         assert_after_market()
+        if hasattr(services,'installation_evidence'): services.installation_precheck()
     # Exact lock identity is mandatory, not merely a matching string.
     verify_lock_identity(plan)
     baseline={plan[k]:services.active(plan[k]) for k in keys}
@@ -235,6 +241,9 @@ def transition(plan, action, approval, journal, services=None):
         inactive=getattr(services,'evidence',{}).get('inactive',False)
         if any(baseline[plan[k]] for k in keys[:3]) or baseline[plan['collector_service']]==inactive:
             raise ValueError('Emergency requires one known unified collector and no legacy owners')
+    elif hasattr(services,'installation_evidence'):
+        if any(baseline[plan[k]]!=(services.installation_evidence['pids'][plan[k]]>0) for k in keys):
+            raise ValueError('Reviewed installation baseline changed')
     elif upgrade:
         if any(baseline[plan[k]] for k in keys[:3]) or not all(baseline[plan[k]] for k in keys[3:]):
             raise ValueError('Upgrade requires only both known-good unified services active')
@@ -242,6 +251,9 @@ def transition(plan, action, approval, journal, services=None):
         if not baseline[plan['legacy_collector_service']]: raise ValueError('Expected known-good collector active')
         if baseline[plan['collector_service']] or baseline[plan['terminal_service']]: raise ValueError('Candidate already active')
     record={'revision':plan['revision'],'plan':plan,'baseline':baseline,'status':'preparing'}
+    if hasattr(services,'installation_evidence'):
+        record.update(installation_evidence=services.installation_evidence,
+                      resume_acquisition=services.installation_evidence['resume_acquisition'])
     if emergency:
         record.update(emergency=True,keep_terminal=services.keep_terminal,
                       emergency_evidence=getattr(services,'evidence',{}))
