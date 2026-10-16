@@ -14,7 +14,7 @@ from tests.deploy_script_test import BASH, checkout
 from tests.unified_release_test import commit_unified_fixture, plan
 
 
-@pytest.mark.parametrize('action',['--emergency-recovery','--emergency-resume','--emergency-rollback'])
+@pytest.mark.parametrize('action',['--emergency-recovery','--emergency-recover-inactive','--emergency-resume','--emergency-rollback'])
 @pytest.mark.parametrize('tty',[True,False])
 def test_git_bash_windows_bridge_preserves_args_and_requires_shell_tty(checkout,action,tty):
     repo=commit_unified_fixture(checkout); _,env,tmp=checkout

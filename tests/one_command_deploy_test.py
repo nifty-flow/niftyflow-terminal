@@ -250,7 +250,7 @@ def test_application_validation_failure_fails_closed(monkeypatch,failure):
     if failure=='api': assert remote.get_json.call_count==240
 
 
-@pytest.mark.parametrize('emergency',[False,True])
+@pytest.mark.parametrize('emergency',[False,True,'inactive'])
 @pytest.mark.parametrize('upgrade',[False,True])
 def test_remote_stages_both_real_archives_before_transaction(checkout,tmp_path,monkeypatch,upgrade,emergency):
     repo=commit_unified_fixture(checkout)
@@ -289,6 +289,9 @@ def test_remote_stages_both_real_archives_before_transaction(checkout,tmp_path,m
     if emergency:
         state['emergency']=dict(revision=revision,status='UPLOADING')
         monkeypatch.setattr(remote,'emergency_failure',lambda *a:dict(no_market_progress=True))
+        if emergency=='inactive':
+            state['emergency']['mode']='inactive'
+            monkeypatch.setattr(remote,'inactive_failure',lambda *a:dict(no_market_progress=True,inactive=True))
         result=remote.deploy(dict(action='emergency-stage',revision=revision),settings,plan(),state)
         assert result['state']=='EMERGENCY_PREVALIDATED' and result['nonce']
         assert events==['prepared:collector','prepared:terminal']  # no stop/install/start

@@ -176,6 +176,8 @@ broken collector; do not treat this as an authorized recovery action.
    market-hours emergency guards require an active known baseline and therefore
    are not a valid automatic restart command here. This patch deliberately does
    not relax those guards. Do not start the broken collector to satisfy a guard.
+   The subsequent [inactive recovery implementation](INACTIVE_COLLECTOR_RECOVERY.md)
+   adds that explicit path with retained reconciliation evidence and fresh approval.
    The operator may separately review the original frozen legacy rollback, or
    authorize a reviewed zero-owner recovery transaction for the new release.
 4. Any approved recovery must stage immutable new role releases, preserve current

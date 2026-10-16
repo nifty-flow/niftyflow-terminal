@@ -16,6 +16,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import hashlib
+import socket
+import ipaddress
 import subprocess
 import sys
 import time
@@ -455,7 +458,7 @@ def deploy(request, settings, template, state):
     command(['systemd-analyze','verify',*[str(rendered/plan[k]) for k in ('collector_service','terminal_service')]])
     if emergency:
         release.verify_staged_inputs(plan)
-        evidence=emergency_failure(settings,template,state)
+        evidence=recovery_evidence(settings,template,state)
         state['emergency'].update(plan=plan,journal=str(root/'transaction.json'),evidence=evidence,
                                   nonce=secrets.token_hex(24),expires=time.time()+EMERGENCY_APPROVAL_SECONDS,
                                   status='PREVALIDATED',used=False)
@@ -679,6 +682,141 @@ def require_emergency_window():
         raise ValueError('Emergency recovery requires a live-session window with at least seven minutes before 15:30 IST')
 
 
+def no_dhan_socket_owner(allowed_pid=None):
+    """Fail closed on Dhan endpoints or unreviewed Python TLS acquisition.
+
+    DNS alone cannot identify connections to a previously resolved address, so
+    Python TLS owners are rejected too. Never emit process arguments or URLs.
+    """
+    addresses=set()
+    for host in ('api.dhan.co','auth.dhan.co','api-feed.dhan.co','depth-api-feed.dhan.co','full-depth-api.dhan.co'):
+        addresses.update(ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM))
+    connections={}
+    for table in ('tcp','tcp6'):
+        for line in Path('/proc/net/'+table).read_text().splitlines()[1:]:
+            fields=line.split(); address,port=fields[2].split(':')
+            if fields[3] not in ('01','02','03') or int(port,16)!=443: continue
+            raw=bytes.fromhex(address)
+            raw=b''.join(raw[i:i+4][::-1] for i in range(0,len(raw),4))
+            address=ipaddress.ip_address(raw)
+            connections['socket:['+fields[9]+']']=getattr(address,'ipv4_mapped',None) or address
+    owned=set()
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit(): continue
+        try:
+            sockets=set(process_sockets(int(proc.name))) & connections.keys()
+            if not sockets: continue
+            owned.update(sockets)
+            if int(proc.name)==allowed_pid: continue  # independently verified candidate identity/lock
+            executable=(proc/'exe').resolve(strict=True).name.lower()
+            if 'python' in executable or any(connections[s] in addresses for s in sockets):
+                raise ValueError('Unknown possible Dhan TLS owner; inactive recovery refused (PID '+proc.name+')')
+        except FileNotFoundError:
+            raise ValueError('Socket ownership changed during inspection; retry read-only inspection') from None
+    if owned!=set(connections):
+        raise ValueError('Unattributed TLS socket; inactive recovery refused')
+    return dict(tls_sockets=len(connections),dhan_owners=0)
+
+
+def degraded_record(state):
+    ticket=state.get('emergency') or {}
+    reference=ticket.get('reconciliation')
+    if ticket.get('mode')=='inactive':
+        archive=Path(ticket['reconciliation']['path']); raw=archive.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=ticket['reconciliation']['sha256']:
+            raise ValueError('Reconciliation evidence changed')
+        state=json.loads(raw); ticket=state.get('emergency') or {}
+    if (state.get('last_result')!='EMERGENCY_ROLLED_BACK_DEGRADED' or
+        ticket.get('status')!='FAILED' or ticket.get('used') is not True):
+        raise ValueError('Inactive recovery requires a completed degraded emergency rollback')
+    path=Path(ticket['journal'])
+    if path!=Path(STAGING)/ticket['revision']/'transaction.json':
+        raise ValueError('Failed transaction journal path mismatch')
+    record=json.loads(path.read_text())
+    if (record.get('status')!='rolled_back_degraded' or not record.get('emergency') or
+        record.get('plan')!=ticket['plan'] or record.get('revision')!=ticket['revision'] or
+        not record.get('unit_backup')):
+        raise ValueError('Failed transaction is unresolved or its journal is inconsistent')
+    proof=ticket.get('evidence') or {}
+    if (proof.get('no_market_progress') is not True or proof.get('observed_seconds',0)<EMERGENCY_FAILURE_SECONDS or
+        proof.get('samples',0)<2 or not proof.get('errors',{}).get('mapping_failures') or
+        record.get('emergency_evidence')!=proof):
+        raise ValueError('Retained sustained-failure evidence is missing or inconsistent')
+    # The outer ticket pins both immutable archive and original journal.
+    if reference and hashlib.sha256(path.read_bytes()).hexdigest()!=reference['journal_sha256']:
+        raise ValueError('Reconciled journal changed')
+    return state,ticket,record
+
+
+def inactive_failure(settings,template,state):
+    require_emergency_window()
+    prior,ticket,record=degraded_record(state)
+    release.verify_lock_identity(template); check_process_owners()
+    states=service_states()
+    pids={name:int(command(['systemctl','show',name,'-p','MainPID','--value'])) for name in SERVICES}
+    for name in SERVICES:
+        if states[name]['enabled'] not in ('enabled','disabled','') or states[name]['active'] not in ('inactive','active'):
+            raise ValueError('Ambiguous inactive recovery service state')
+        if (states[name]['active']=='active')!=(pids[name]>0): raise ValueError('Service PID/state mismatch')
+    if any(pids[name] for name in SERVICES[:4]) or not pids[SERVICES[4]]:
+        raise ValueError('Inactive recovery requires zero acquisition owners and the retained local terminal')
+    if any(states[name]['enabled']!='disabled' for name in SERVICES[:3]):
+        raise ValueError('Legacy acquisition must remain disabled')
+    pid=pids[SERVICES[4]]
+    cwd=Path('/proc/'+str(pid)+'/cwd').resolve(strict=True)
+    manifest=json.loads((cwd/'RELEASE.json').read_text())
+    if (manifest.get('role')!='terminal' or manifest.get('revision')!=(prior.get('deployment') or {}).get('revision') or
+        command(['systemctl','show',SERVICES[4],'-p','WorkingDirectory','--value'])!=str(cwd)):
+        raise ValueError('Retained terminal runtime identity mismatch')
+    if singleton_holders(template): raise ValueError('Singleton lock held; inactive recovery refused')
+    with open(template['paths']['COLLECTOR_LOCK_FILE'],'r') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB); fcntl.flock(lock,fcntl.LOCK_UN)
+    if ipc_listeners(Path('/proc/net/unix').read_text()): raise ValueError('Unknown IPC listener')
+    sockets=no_dhan_socket_owner()
+    # Require exactly the unit contents/metadata restored by the failed transaction.
+    services=ManagedServices(template,settings,Path(STAGING))
+    snapshot={}; services.snapshot_configuration(snapshot)
+    if (snapshot['unit_backup']!=record['unit_backup'] or snapshot['unit_metadata']!=record.get('unit_metadata') or
+        any(states[n]['enabled']!=record['enabled_states'][n]['enabled'] for n in SERVICES)):
+        raise ValueError('Restored units differ from retained rollback snapshot')
+    starts={name:Path('/proc/'+str(pid)+'/stat').read_text().split(') ')[1].split()[19]
+            for name,pid in pids.items() if pid}
+    old=ticket['evidence']['identity']
+    return dict(inactive=True,no_market_progress=True,observed_at=time.time(),socket_audit=sockets,
+                failed_revision=ticket['revision'],journal_sha256=hashlib.sha256(Path(ticket['journal']).read_bytes()).hexdigest(),
+                identity=dict(revision=old['revision'],cwd=old['cwd'],pid=0,start=None,sockets=[],lock_holders=[],
+                              services=states,pids=pids,starts=starts))
+
+
+def recovery_evidence(settings,template,state):
+    return (inactive_failure if (state.get('emergency') or {}).get('mode')=='inactive' else emergency_failure)(settings,template,state)
+
+
+def prepare_inactive(request,settings,template,state):
+    revision=request['revision']
+    if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned revision required')
+    if (state.get('emergency') or {}).get('mode')=='inactive':
+        raise ValueError('Existing inactive recovery must be inspected/resumed; no automatic repeat')
+    preflight(settings,template)
+    evidence=inactive_failure(settings,template,state)
+    if revision in (evidence['failed_revision'],evidence['identity']['revision']):
+        raise ValueError('Corrected target must differ from both failed revisions')
+    root=Path(STAGING)
+    if (root/revision).exists() or (root/('incoming-'+revision)).exists():
+        raise ValueError('Target staging already exists; inspect without deleting it')
+    archive=root/('reconciled-'+revision+'.json')
+    if archive.exists(): raise ValueError('Existing reconciliation must be inspected')
+    save(archive,state)
+    reference=dict(path=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                   journal_sha256=evidence['journal_sha256'])
+    path=root/('incoming-'+revision); path.mkdir(mode=0o700)
+    os.chown(path,pwd.getpwnam('ubuntu').pw_uid,pwd.getpwnam('ubuntu').pw_gid)
+    state['emergency']=dict(revision=revision,status='UPLOADING',mode='inactive',
+                           reconciliation=reference,evidence=evidence,used=False)
+    state['last_result']='EMERGENCY_UPLOADING'; save(settings['state_file'],state)
+    return dict(incoming=str(path),evidence=evidence)
+
+
 def parquet_inventory(settings):
     day=release.datetime.now(release.ZoneInfo('Asia/Kolkata')).strftime('%Y/%m/%d')
     root=absolute(settings['terminal_paths']['NIFTY_DATA_ROOT'])
@@ -728,8 +866,13 @@ class EmergencyServices(ManagedServices):
 
     def emergency_precheck(self):
         require_emergency_window()
-        identity=collector_identity(self.plan,self.evidence['identity']['revision'])
-        for key in ('pid','start','revision','services','pids','lock_holders'):
+        if self.evidence.get('inactive'):
+            current=inactive_failure(self.settings,self.plan,self.recovery_state)
+            if current['journal_sha256']!=self.evidence['journal_sha256']: raise ValueError('Prior journal changed')
+            identity=current['identity']
+        else:
+            identity=collector_identity(self.plan,self.evidence['identity']['revision'])
+        for key in ('pid','start','revision','services','pids','lock_holders','starts','cwd'):
             if identity[key]!=self.evidence['identity'][key]: raise ValueError('Emergency baseline changed')
         if not self.evidence['no_market_progress'] or time.time()-self.evidence['observed_at']>10:
             raise ValueError('Stale or invalid emergency evidence')
@@ -767,7 +910,7 @@ class EmergencyServices(ManagedServices):
             if int(command(['systemctl','show',name,'-p','MainPID','--value'])) or self.active(name):
                 raise ValueError('Collector PID still present')
         old=self.evidence['identity']
-        if Path('/proc/'+str(old['pid'])).exists(): raise ValueError('Old collector PID has not exited')
+        if old['pid'] and Path('/proc/'+str(old['pid'])).exists(): raise ValueError('Old collector PID has not exited')
         if singleton_holders(self.plan): raise ValueError('Singleton lock is still held')
         with open(self.plan['paths']['COLLECTOR_LOCK_FILE'],'r') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -779,6 +922,7 @@ class EmergencyServices(ManagedServices):
                 if set(process_sockets(int(proc.name))) & set(old['sockets']):
                     raise ValueError('Old collector socket retained by another process')
             except FileNotFoundError: pass
+        if self.evidence.get('inactive'): no_dhan_socket_owner()
 
     def local_health(self):
         deadline=time.monotonic()+EMERGENCY_ACCEPTANCE_SECONDS
@@ -826,6 +970,7 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
                     self.live_evidence['attempts']+=1
                     self.validation_progress('collector_identity')
                     current=collector_identity(self.plan,self.plan['revision'])
+                    if self.evidence.get('inactive'): no_dhan_socket_owner(current['pid'])
                     self.validation_progress('upstream_connections')
                     connections=established_tls(current['pid'])
                     if connections<2: raise ValueError('Both acquisition connections are not established')
@@ -878,6 +1023,9 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
 def validate_live_sample(sample,health,market):
     if validate_health(health)!='RECEIVING' or health.get('market_open') is not True:
         raise ValueError('Emergency requires actual market-open readiness')
+    local=health.get('local_feed',{})
+    if any(local.get(k,0) for k in ('slow_callbacks','invalid_events','subscriber_drops')) or local.get('max_callback_ms',0)>2500:
+        raise ValueError('Terminal callback budget or event-integrity violation')
     if any(sample['counts'].get(k,0)<2 for k in ('depth','futures','spot')):
         raise ValueError('Live market counters did not increase')
     if set(sample['sides'])!={'bid','ask'}: raise ValueError('Missing valid paired depth sides')
@@ -932,7 +1080,7 @@ def resume_emergency(request,settings,template,state):
     if report.get('status')!='PASS' or report.get('broker_connections')!=0:
         raise ValueError('Fresh Linux IPC acceptance required before resume')
     command(['systemd-analyze','verify',*[str(root/'units'/plan[k]) for k in ('collector_service','terminal_service')]])
-    evidence=emergency_failure(settings,template,state)
+    evidence=recovery_evidence(settings,template,state)
     # Retain a usable unused nonce. Rotate expired/near-expiry challenges only
     # after all validation; old nonce approvals then fail against protected state.
     refreshed=time.time()+EMERGENCY_FAILURE_SECONDS+60>=ticket.get('expires',0)
@@ -955,12 +1103,14 @@ def activate_emergency(request,settings,template,state):
     # Burn approval durably before any re-observation or service action.
     ticket.update(used=True,status='ACTIVATING'); state['last_result']='EMERGENCY_RECHECK'
     save(settings['state_file'],state)
-    evidence=emergency_failure(settings,template,state)
+    evidence=recovery_evidence(settings,template,state)
     if time.time()>=ticket['expires']:
         ticket['status']='EXPIRED'; save(settings['state_file'],state)
         raise ValueError('Emergency approval expired during re-observation; no service changed')
     plan=ticket['plan']; journal=Path(ticket['journal'])
-    services=EmergencyServices(plan,settings,journal.parent/'units',evidence,preserve_terminal(plan,evidence))
+    services=EmergencyServices(plan,settings,journal.parent/'units',evidence,
+                               False if evidence.get('inactive') else preserve_terminal(plan,evidence))
+    services.recovery_state=state
     ticket.update(evidence=evidence,keep_terminal=services.keep_terminal)
     state['pending']=dict(revision=revision,plan=plan,journal=str(journal),previous=copy.deepcopy(state.get('deployment')))
     state['last_result']='CUTOVER_PENDING'; save(settings['state_file'],state)
@@ -1010,6 +1160,9 @@ def entry(request):
     elif action=='emergency-inspect':
         preflight(settings,template)
         result=dict(state='EMERGENCY_ELIGIBLE',evidence=emergency_failure(settings,template,state),services_modified=False)
+    elif action=='inactive-recovery-inspect':
+        preflight(settings,template)
+        result=dict(state='INACTIVE_RECOVERY_ELIGIBLE',evidence=inactive_failure(settings,template,state),services_modified=False)
     elif action=='recovery-status':
         result=emergency_inventory(settings,state)
     elif action=='status':
@@ -1033,7 +1186,9 @@ def entry(request):
                 state.get('last_result') in ('CUTOVER_PENDING','FAILED_SEE_TRANSACTION') or
                 (state.get('emergency') or {}).get('status') not in (None,'LIVE_VERIFIED')):
                 raise ValueError('Unresolved transaction: inspect status and explicitly rollback before another deployment')
-            if action=='emergency-prepare':
+            if action=='inactive-recovery-prepare':
+                result=prepare_inactive(request,settings,template,state)
+            elif action=='emergency-prepare':
                 revision=request['revision']
                 if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned revision required')
                 preflight(settings,template)
@@ -1079,7 +1234,8 @@ def entry(request):
                 if 'unit_backup' not in record:
                     # Journal precedes the saved snapshot; no service mutation is
                     # possible before that snapshot is persisted by transition.
-                    current=collector_identity(plan,ticket['evidence']['identity']['revision'])
+                    current=(recovery_evidence(settings,template,state)['identity'] if ticket.get('mode')=='inactive' else
+                             collector_identity(plan,ticket['evidence']['identity']['revision']))
                     if current['pid']!=ticket['evidence']['identity']['pid']:
                         raise ValueError('Pre-mutation baseline changed; inspect manually')
                     ticket['status']='ABORTED_NO_SERVICE_CHANGES'; state['last_result']='EMERGENCY_ABORTED_NO_SERVICE_CHANGES'

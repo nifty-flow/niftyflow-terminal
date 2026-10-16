@@ -243,3 +243,7 @@ rollback or successful live recovery was performed during implementation.
 
 No test requires a production service transition. Oracle runtime acceptance of
 the staged recovery remains the operator's explicitly authorized next action.
+
+For the subsequent completed degraded rollback with an inactive collector, see
+[Inactive collector recovery](INACTIVE_COLLECTOR_RECOVERY.md). The ordinary
+active-collector emergency path remains unchanged.

@@ -18,7 +18,7 @@ if git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
   emergency_prompt=0
   for argument in "$@"; do
     case "$argument" in
-      --emergency-recovery|--emergency-resume|--emergency-rollback) emergency_prompt=1 ;;
+      --emergency-recovery|--emergency-recover-inactive|--emergency-resume|--emergency-rollback) emergency_prompt=1 ;;
     esac
   done
   if [[ "$emergency_prompt" == 1 && "$OSTYPE" == msys* ]] && test -t 0; then

@@ -215,8 +215,11 @@ def test_unknown_singleton_owner_blocks_replacement(monkeypatch):
 
 
 @pytest.mark.parametrize('fresh',[True,False])
-def test_actual_emergency_acceptance_loop_requires_live_progress(monkeypatch,fresh):
+@pytest.mark.parametrize('inactive',[True,False])
+def test_actual_emergency_acceptance_loop_requires_live_progress(monkeypatch,fresh,inactive):
     service=object.__new__(remote.EmergencyServices); service.plan=plan(); service.settings={}
+    service.evidence={'inactive':inactive}
+    monkeypatch.setattr(remote,'no_dhan_socket_owner',Mock())
     service.keep_terminal=False; service.started=time.time(); service.before={k:{} for k in ('depth_200','futures_full','spot')}
     clock=[0.0]
     monkeypatch.setattr(remote.time,'monotonic',lambda:clock[0])
@@ -231,6 +234,7 @@ def test_actual_emergency_acceptance_loop_requires_live_progress(monkeypatch,fre
     monkeypatch.setattr(remote,'parquet_inventory',lambda s:{k:{'/new/'+k:[2,100,1]} for k in service.before})
     monkeypatch.setattr(remote,'command',Mock())
     assert service._live_until(5) is fresh
+    assert bool(remote.no_dhan_socket_owner.call_count) is inactive
     assert remote.HEALTH_DEADLINE.get() is None
     if fresh: assert service.live_evidence['parquet_new_parts'] and service.feed_state=='RECEIVING'
     else: assert 'counters' in service.live_evidence['failure'] and clock[0]==5

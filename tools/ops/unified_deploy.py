@@ -96,7 +96,7 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
     for action in ('dry-run','status','logs','rollback','preflight','deploy','bootstrap',
-                   'emergency-recovery','emergency-rollback','recovery-status','emergency-inspect'):
+                   'emergency-recovery','emergency-recover-inactive','inactive-recovery-inspect','emergency-rollback','recovery-status','emergency-inspect'):
         group.add_argument('--'+action, dest='action', action='store_const', const=action)
     group.add_argument('--emergency-resume',metavar='REVISION')
     parser.add_argument('--config',default='.env.deploy')
@@ -116,7 +116,7 @@ def main(argv=None):
         settings=json.loads(Path(config['bootstrap_settings_file']).read_text())
         plan=json.loads(Path(config['bootstrap_layout_file']).read_text())
         result=remote(config,'bootstrap',settings=settings,plan=plan,approval=config['bootstrap_approval'])
-    elif action in ('status','logs','preflight','recovery-status','emergency-inspect'):
+    elif action in ('status','logs','preflight','recovery-status','emergency-inspect','inactive-recovery-inspect'):
         result=remote(config,action)
     elif action == 'emergency-resume':
         revision=args.emergency_resume
@@ -141,10 +141,10 @@ def main(argv=None):
         verify_local()
         output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
         manifests=release.package(ROOT,output); revision=manifests[0]['revision']
-        emergency=action=='emergency-recovery'
+        emergency=action in ('emergency-recovery','emergency-recover-inactive')
         approval=None if emergency else approve(config,'cutover',revision)
         remote(config,'preflight')
-        incoming=(remote(config,'emergency-prepare',revision=revision) if emergency else
+        incoming=(remote(config,'inactive-recovery-prepare' if action=='emergency-recover-inactive' else 'emergency-prepare',revision=revision) if emergency else
                   remote(config,'receive',revision=revision,approval=approval))['incoming']
         if incoming != config['staging_root']+'/incoming-'+revision: raise ValueError('Unexpected upload destination')
         for m in manifests:

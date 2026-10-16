@@ -232,7 +232,8 @@ def transition(plan, action, approval, journal, services=None):
     baseline={plan[k]:services.active(plan[k]) for k in keys}
     upgrade = bool(plan.get('previous_release'))
     if emergency:
-        if any(baseline[plan[k]] for k in keys[:3]) or not baseline[plan['collector_service']]:
+        inactive=getattr(services,'evidence',{}).get('inactive',False)
+        if any(baseline[plan[k]] for k in keys[:3]) or baseline[plan['collector_service']]==inactive:
             raise ValueError('Emergency requires one known unified collector and no legacy owners')
     elif upgrade:
         if any(baseline[plan[k]] for k in keys[:3]) or not all(baseline[plan[k]] for k in keys[3:]):
