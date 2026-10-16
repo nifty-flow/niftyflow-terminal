@@ -88,7 +88,7 @@ def resolve_equities(master):
     exchange = col('SEM_EXM_EXCH_ID', 'EXCH_ID')
     segment = col('SEM_SEGMENT', 'SEGMENT')
     series = col('SEM_SERIES', 'SERIES')
-    symbols = [columns[n] for n in ('SEM_TRADING_SYMBOL', 'TRADING_SYMBOL', 'SM_SYMBOL_NAME',
+    symbols = [columns[n] for n in ('UNDERLYING_SYMBOL', 'SEM_TRADING_SYMBOL', 'TRADING_SYMBOL', 'SM_SYMBOL_NAME',
                'SYMBOL_NAME', 'SEM_CUSTOM_SYMBOL', 'CUSTOM_SYMBOL', 'DISPLAY_NAME', 'SEM_SYMBOL_NAME') if n in columns]
     if not all((sid, exchange, segment, symbols)):
         raise ValueError('Instrument master lacks required equity identity columns')
@@ -96,6 +96,15 @@ def resolve_equities(master):
     # master separately for each requested symbol.
     norm = lambda key: master[key].astype(str).str.strip().str.upper()
     mask = norm(exchange).eq('NSE') & norm(segment).isin({'E', 'EQ', 'EQUITY'})
+    instrument = col('INSTRUMENT', 'SEM_INSTRUMENT_NAME')
+    instrument_type = col('INSTRUMENT_TYPE', 'SEM_EXCH_INSTRUMENT_TYPE')
+    expiry = col('SM_EXPIRY_DATE', 'SEM_EXPIRY_DATE')
+    if instrument:
+        mask &= norm(instrument).eq('EQUITY')
+    if instrument_type:
+        mask &= norm(instrument_type).eq('ES')
+    if expiry:
+        mask &= norm(expiry).isin({'', 'NAN', 'NAT', 'NONE', '<NA>'})
     if series:
         mask &= norm(series).isin({'EQ', '', 'NAN'})
     cash = master.loc[mask, list(dict.fromkeys([sid] + symbols))]
@@ -112,7 +121,10 @@ def resolve_equities(master):
     for symbol in SYMBOLS:
         ids = by_symbol[symbol]
         if len(ids) != 1:
-            raise ValueError(f'Expected unique NSE cash mapping for {symbol}: {len(ids)} matches')
+            raise ValueError(f'Expected unique NSE cash mapping for {symbol}: {len(ids)} matches; '
+                             f'eligible_cash_rows={len(cash)}; symbol_columns={symbols}; '
+                             'required NSE/equity segment, EQUITY instrument, ES type, EQ or blank series, no expiry; '
+                             'inspect public master identities; no subscription started')
         value = ids.pop()
         if value in result:
             raise ValueError('Equity security ID collision')

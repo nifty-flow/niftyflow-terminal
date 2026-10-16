@@ -715,7 +715,7 @@ def load_instrument_master():
             low_memory=False,
         )
     except Exception as exc:
-        raise RuntimeError(f"Unable to download Dhan instrument master: {exc}") from exc
+        raise RuntimeError(f"Unable to download Dhan instrument master: {safe_error(exc)}") from None
 
     logger.info(
         "Instrument master downloaded: rows=%s columns=%s",
@@ -834,13 +834,14 @@ def resolve_nearest_futures_security_id(
             "Check Dhan instrument-master column values/filtering."
         )
 
-    candidates = candidates.sort_values(
-        by=["_expiry", security_col],
-        ascending=[True, True],
-    )
-
-    security_id = int(candidates.iloc[0][security_col])
-    expiry_date = candidates.iloc[0]["_expiry"].date()
+    nearest = candidates[candidates['_expiry'] == candidates['_expiry'].min()]
+    identities = nearest[security_col].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+    if not identities.str.fullmatch(r'[0-9]+').all() or (identities.astype(int) <= 0).any():
+        raise ValueError(f'Invalid nearest futures security ID for {market}')
+    if identities.nunique() != 1:
+        raise ValueError(f'Ambiguous nearest futures mapping for {market}: {identities.nunique()} IDs')
+    security_id = int(identities.iloc[0])
+    expiry_date = nearest.iloc[0]['_expiry'].date()
 
     logger.info(
         "%s nearest futures resolved: Security ID=%s expiry=%s",
@@ -892,6 +893,28 @@ def resolve_market_instruments():
             for market, config in MARKETS.items()
         },
     )
+
+
+def resolve_instruments_until_ready(current_date):
+    """Bound full-master retries; alert once per distinct failure per session.
+
+    Retry the public source to permit vendor corrections, never reuse a stale
+    successful mapping or authenticate/start feeds after a validation failure.
+    """
+    retry = RetryPolicy(initial=300, maximum=1800, rate_initial=300, rate_maximum=1800)
+    reported = set()
+    while not STOP_EVENT.is_set():
+        try:
+            resolve_market_instruments()
+            return
+        except Exception as exc:
+            delay = retry.failure('instrument_resolution', exc)
+            message = f'Instrument resolution failed for {current_date}: {safe_error(exc)}'
+            logger.error('%s; next public-master attempt in %.0fs', message, delay)
+            if message not in reported:
+                send_throttled_error('instrument_resolution', message)
+                reported.add(message)
+            STOP_EVENT.wait(delay)
 
 
 def market_from_security_id(security_id, mapping):
@@ -4862,18 +4885,7 @@ def main():
             # Resolve the public instrument master before generating a token.
             # This prevents a bad/changed master schema from consuming Dhan's
             # token-generation slot and then triggering the 2-minute rate limit.
-            instruments_ready = False
-
-            while not STOP_EVENT.is_set() and not instruments_ready:
-                try:
-                    resolve_market_instruments()
-                    instruments_ready = True
-                except Exception as exc:
-                    send_throttled_error(
-                        "instrument_resolution",
-                        f"Instrument resolution failed for {current_date}: {exc}",
-                    )
-                    STOP_EVENT.wait(30.0)
+            resolve_instruments_until_ready(current_date)
 
             if STOP_EVENT.is_set():
                 break
