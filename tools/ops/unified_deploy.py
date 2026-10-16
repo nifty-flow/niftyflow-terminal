@@ -76,10 +76,18 @@ def approve(config, action, revision):
 
 def approve_emergency(action, revision, challenge):
     """Always fresh interactive approval; environment/config approvals ignored."""
-    if not sys.stdin.isatty(): raise ValueError('Emergency approval requires an interactive operator terminal')
     expected=action+':'+revision+' '+challenge['nonce']
-    print(json.dumps(challenge,indent=2))
-    if input('Final emergency authorization: type '+expected+' to proceed: ').strip()!=expected:
+    print(json.dumps(challenge,indent=2),flush=True)
+    if not sys.stdin.isatty():
+        recovery='--emergency-resume '+revision if action=='emergency-recovery' else '--emergency-rollback'
+        raise ValueError('Emergency approval requires an interactive operator terminal; in Windows Git Bash use '
+                         'bash deploy.sh (winpty adapter), or an interactive Windows console. '
+                         'Staging is retained; resume with '+recovery)
+    try:
+        answer=input('Final emergency authorization: type '+expected+' to proceed: ')
+    except EOFError:
+        raise ValueError('Emergency approval input closed; staging and unused server challenge retained') from None
+    if answer!=expected:
         raise ValueError('Emergency approval declined')
     return action+':'+revision
 
@@ -90,8 +98,9 @@ def main(argv=None):
     for action in ('dry-run','status','logs','rollback','preflight','deploy','bootstrap',
                    'emergency-recovery','emergency-rollback','recovery-status','emergency-inspect'):
         group.add_argument('--'+action, dest='action', action='store_const', const=action)
+    group.add_argument('--emergency-resume',metavar='REVISION')
     parser.add_argument('--config',default='.env.deploy')
-    args=parser.parse_args(argv); action=args.action or 'deploy'
+    args=parser.parse_args(argv); action='emergency-resume' if args.emergency_resume else args.action or 'deploy'
     if action == 'dry-run':
         verify_local()
         output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
@@ -109,6 +118,15 @@ def main(argv=None):
         result=remote(config,'bootstrap',settings=settings,plan=plan,approval=config['bootstrap_approval'])
     elif action in ('status','logs','preflight','recovery-status','emergency-inspect'):
         result=remote(config,action)
+    elif action == 'emergency-resume':
+        revision=args.emergency_resume
+        if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Exact 40-character staged revision required')
+        verify_local()
+        if subprocess.check_output(['git','-C',str(ROOT),'status','--porcelain','--untracked-files=normal']).strip():
+            raise ValueError('Clean committed controller checkout required')
+        challenge=remote(config,'emergency-resume',revision=revision)
+        approval=approve_emergency('emergency-recovery',revision,challenge)
+        result=remote(config,'emergency-activate',revision=revision,approval=approval,nonce=challenge['nonce'])
     elif action == 'emergency-rollback':
         challenge=remote(config,'emergency-rollback-prepare')
         result=remote(config,'emergency-rollback',

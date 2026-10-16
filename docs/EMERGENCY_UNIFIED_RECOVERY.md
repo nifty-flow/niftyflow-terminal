@@ -50,6 +50,59 @@ checked again before stopping the collector. Outside that window use the normal
 after-hours workflow under its existing approval requirements. Holidays, missing
 IPC evidence and unfamiliar failure causes are not treated as permission to stop.
 
+## Windows Git Bash input and interrupted approval
+
+Mintty/MSYS `test -t 0` and native Windows Python `sys.stdin.isatty()` can disagree.
+The original launcher directly executed native Python, which rejected the local
+prompt even though Git Bash was interactive. This is local terminal transport,
+not an SSH authorization failure. Emergency commands now use Git for Windows'
+`winpty` when launched from an interactive MSYS terminal. Python still requires
+a real tty and exact input; piped input and saved environment approvals do not
+authorize anything. A missing adapter fails explicitly before the command starts.
+An interactive Windows console can also run the Python deployment module directly.
+
+SSH remains noninteractive (`BatchMode=yes`, strict known-host checking), with
+controller code/request transmitted over encrypted stdin and responses captured.
+The approval prompt runs locally **after** the SSH prevalidation returns. Neither
+the nonce nor the approval is placed in SSH command arguments or a credential file;
+SSH tty allocation is not used to repair a local terminal problem.
+
+If local prompting failed while the server ticket is unused `PREVALIDATED`, use
+the updated committed controller checkout and the **existing staged target**:
+
+```bash
+cd /d/Projects/Trading/niftyflow-terminal
+bash deploy.sh --emergency-resume 9f048aee924c7830abadcdf46d8ad1046875ec19
+```
+
+This is the exact next command for the reported 9f048ae staging attempt. It runs
+local checks, requires a clean committed controller, then takes the existing host
+transaction lock. It checks ticket/revision/plan/journal identity, rechecks source
+checksums, preflight, Linux acceptance and rendered units, and collects sustained
+failure evidence again. It does not upload, rewrite release directories or stop
+services during this preparation. A usable unused server nonce is retained. If
+expired or too near expiry to complete activation's fresh observation, it is
+replaced only after successful revalidation, with a new five-minute deadline;
+the old nonce then fails server validation. The server returns the challenge for
+local display. Type exactly:
+
+```text
+emergency-recovery:9f048aee924c7830abadcdf46d8ad1046875ec19 <displayed-nonce>
+```
+
+The fix commit is the **local controller**; this resume intentionally activates
+the already tested staged 9f048ae runtime if separately authorized. Used tickets,
+other revisions, failed/in-progress cutovers, an existing transaction journal,
+modified source or a now-progressing collector cannot resume. Activation retains
+all single-use/expiry checks, ownership checks, live acceptance and rollback rules.
+No resume or final production approval was performed while implementing this fix.
+
+Offline regression checks cover real Git Bash dispatch with modeled Windows tty
+states, argument preservation, missing adapters, exact input/EOF, nonce retention/
+rotation, source/health failures and SSH stdin transport. A separate real Windows
+Git Bash/winpty pseudo-console probe reported native Python tty=true and accepted
+only a synthetic offline challenge; it made no network/deployment calls.
+
 ## Eligibility and transaction guarantees
 
 - All five service active/enabled states, MainPIDs, process start identities,

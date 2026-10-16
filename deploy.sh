@@ -12,6 +12,22 @@ if git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
     elif [[ -x .venv-unified/bin/python ]]; then unified_python=.venv-unified/bin/python
     else unified_python=python3; fi
   fi
+  # Mintty/MSYS can report a tty while native Windows Python sees a pipe.
+  # Give interactive emergency prompts a real Windows console through winpty.
+  # This only repairs transport: Python still requires a tty and exact input.
+  emergency_prompt=0
+  for argument in "$@"; do
+    case "$argument" in
+      --emergency-recovery|--emergency-resume|--emergency-rollback) emergency_prompt=1 ;;
+    esac
+  done
+  if [[ "$emergency_prompt" == 1 && "$OSTYPE" == msys* ]] && test -t 0; then
+    if ! command -v winpty >/dev/null; then
+      echo 'Emergency interactive input requires Git for Windows winpty; use a Windows console or repair Git installation.' >&2
+      exit 1
+    fi
+    exec winpty "$unified_python" -m tools.ops.unified_deploy "$@"
+  fi
   exec "$unified_python" -m tools.ops.unified_deploy "$@"
 fi
 usage() {

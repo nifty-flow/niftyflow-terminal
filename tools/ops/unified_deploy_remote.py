@@ -859,6 +859,36 @@ def preserve_terminal(plan, evidence):
     return bool(paths) and all(original.get(p)==candidate.get(p) for p in paths)
 
 
+def resume_emergency(request,settings,template,state):
+    """Revalidate an unused staged operation; never stage/stop/start on resume."""
+    ticket=state.get('emergency') or {}; revision=request.get('revision','')
+    if (not re.fullmatch('[0-9a-f]{40}',revision) or ticket.get('revision')!=revision or
+        ticket.get('status')!='PREVALIDATED' or ticket.get('used') is not False or
+        state.get('last_result')!='EMERGENCY_PREVALIDATED'):
+        raise ValueError('Resume requires the exact unused PREVALIDATED emergency revision')
+    plan=ticket['plan']; journal=Path(ticket['journal'])
+    root=Path(STAGING)/revision
+    if (plan['revision']!=revision or journal!=root/'transaction.json' or journal.exists() or
+        any(plan[role+'_release']!=str(root/role) for role in ('collector','terminal'))):
+        raise ValueError('Staged plan mismatch or existing service transaction; inspect before resume')
+    preflight(settings,template)
+    release.verify_staged_inputs(plan)
+    report=json.loads(command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')]))
+    if report.get('status')!='PASS' or report.get('broker_connections')!=0:
+        raise ValueError('Fresh Linux IPC acceptance required before resume')
+    command(['systemd-analyze','verify',*[str(root/'units'/plan[k]) for k in ('collector_service','terminal_service')]])
+    evidence=emergency_failure(settings,template,state)
+    # Retain a usable unused nonce. Rotate expired/near-expiry challenges only
+    # after all validation; old nonce approvals then fail against protected state.
+    refreshed=time.time()+EMERGENCY_FAILURE_SECONDS+60>=ticket.get('expires',0)
+    if refreshed:
+        ticket.update(nonce=secrets.token_hex(24),expires=time.time()+EMERGENCY_APPROVAL_SECONDS)
+    ticket['evidence']=evidence
+    save(settings['state_file'],state)
+    return dict(state='EMERGENCY_PREVALIDATED',revision=revision,nonce=ticket['nonce'],
+                expires=ticket['expires'],nonce_refreshed=refreshed,evidence=evidence,services_modified=False)
+
+
 def activate_emergency(request,settings,template,state):
     ticket=state.get('emergency') or {}
     revision=request.get('revision')
@@ -967,6 +997,8 @@ def entry(request):
                 except BaseException:
                     ticket['status']='STAGING_FAILED'; state['last_result']='FAILED_STAGING'
                     save(state_path,state); raise
+            elif action=='emergency-resume':
+                result=resume_emergency(request,settings,template,state)
             elif action=='emergency-activate':
                 result=activate_emergency(request,settings,template,state)
             elif action=='emergency-rollback-prepare':
