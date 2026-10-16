@@ -74,10 +74,21 @@ def approve(config, action, revision):
     return expected
 
 
+def approve_emergency(action, revision, challenge):
+    """Always fresh interactive approval; environment/config approvals ignored."""
+    if not sys.stdin.isatty(): raise ValueError('Emergency approval requires an interactive operator terminal')
+    expected=action+':'+revision+' '+challenge['nonce']
+    print(json.dumps(challenge,indent=2))
+    if input('Final emergency authorization: type '+expected+' to proceed: ').strip()!=expected:
+        raise ValueError('Emergency approval declined')
+    return action+':'+revision
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
-    for action in ('dry-run','status','logs','rollback','preflight','deploy','bootstrap'):
+    for action in ('dry-run','status','logs','rollback','preflight','deploy','bootstrap',
+                   'emergency-recovery','emergency-rollback','recovery-status','emergency-inspect'):
         group.add_argument('--'+action, dest='action', action='store_const', const=action)
     parser.add_argument('--config',default='.env.deploy')
     args=parser.parse_args(argv); action=args.action or 'deploy'
@@ -96,8 +107,13 @@ def main(argv=None):
         settings=json.loads(Path(config['bootstrap_settings_file']).read_text())
         plan=json.loads(Path(config['bootstrap_layout_file']).read_text())
         result=remote(config,'bootstrap',settings=settings,plan=plan,approval=config['bootstrap_approval'])
-    elif action in ('status','logs','preflight'):
+    elif action in ('status','logs','preflight','recovery-status','emergency-inspect'):
         result=remote(config,action)
+    elif action == 'emergency-rollback':
+        challenge=remote(config,'emergency-rollback-prepare')
+        result=remote(config,'emergency-rollback',
+                      approval=approve_emergency('emergency-rollback',challenge['revision'],challenge),
+                      nonce=challenge['nonce'])
     elif action == 'rollback':
         status=remote(config,'status')
         revision=status.get('rollback_revision')
@@ -107,16 +123,23 @@ def main(argv=None):
         verify_local()
         output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
         manifests=release.package(ROOT,output); revision=manifests[0]['revision']
-        approval=approve(config,'cutover',revision)
+        emergency=action=='emergency-recovery'
+        approval=None if emergency else approve(config,'cutover',revision)
         remote(config,'preflight')
-        incoming=remote(config,'receive',revision=revision,approval=approval)['incoming']
+        incoming=(remote(config,'emergency-prepare',revision=revision) if emergency else
+                  remote(config,'receive',revision=revision,approval=approval))['incoming']
         if incoming != config['staging_root']+'/incoming-'+revision: raise ValueError('Unexpected upload destination')
         for m in manifests:
             for file in (output/m['archive'], (output/m['archive']).with_suffix('.json')):
                 # Relative basename avoids scp interpreting Windows C: as a host.
                 run(['scp','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',file.name,
                      'ubuntu@'+config['ssh_host']+':'+incoming+'/'],cwd=output)
-        result=remote(config,'deploy',revision=revision,approval=approval)
+        if emergency:
+            challenge=remote(config,'emergency-stage',revision=revision)
+            approval=approve_emergency('emergency-recovery',revision,challenge)
+            result=remote(config,'emergency-activate',revision=revision,approval=approval,nonce=challenge['nonce'])
+        else:
+            result=remote(config,'deploy',revision=revision,approval=approval)
     print(json.dumps(result,indent=2))
 
 

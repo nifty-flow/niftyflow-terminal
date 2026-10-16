@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -30,6 +31,9 @@ CONFIG_ROOT = Path('/etc/niftyflow-deploy')
 UNIT_ROOT = Path('/etc/systemd/system')
 HEALTH_STARTUP_SECONDS = 120
 HEALTH_DEADLINE = ContextVar('health_deadline', default=None)
+EMERGENCY_FAILURE_SECONDS = 60
+EMERGENCY_ACCEPTANCE_SECONDS = 420
+EMERGENCY_APPROVAL_SECONDS = 300
 
 
 def io_timeout(normal):
@@ -115,8 +119,13 @@ def public_config(path):
 def save(path, obj):
     path=Path(path); temp=path.with_suffix('.new')
     if path.is_symlink() or temp.is_symlink(): raise ValueError('Refusing configuration symlink')
-    with temp.open('w') as stream: json.dump(obj,stream,indent=2)
+    with temp.open('w') as stream:
+        json.dump(obj,stream,indent=2); stream.flush(); os.fsync(stream.fileno())
     temp.chmod(0o600); temp.replace(path)
+    if os.name=='posix':
+        fd=os.open(str(path.parent),os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
 
 
 def service_states():
@@ -135,7 +144,9 @@ def check_process_owners():
         try: args=(proc/'cmdline').read_bytes().split(b'\0')
         except FileNotFoundError: continue
         scripts={Path(os.fsdecode(arg)).name for arg in args if arg}
-        if scripts & {'dhan_depth_collector.py','dhan_nifty_constituents_collector.py'} and int(proc.name) not in known:
+        if scripts & {'dhan_depth_collector.py','dhan_nifty_constituents_collector.py',
+                      'collectors.dhan_depth_collector','collectors.dhan_nifty_constituents_collector',
+                      'backend.app:app','dhan_adapter.py'} and int(proc.name) not in known:
             raise ValueError('Independent collector process detected; refusing duplicate upstream ownership')
 
 
@@ -383,8 +394,12 @@ def uploaded_manifest(incoming,role,revision):
 
 def deploy(request, settings, template, state):
     revision=request['revision']
-    if not re.fullmatch('[0-9a-f]{40}',revision) or request['approval'] != 'cutover:'+revision: raise ValueError('Pinned cutover approval required')
-    release.assert_after_market(); preflight(settings,template)
+    emergency=request.get('action') == 'emergency-stage'
+    if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned revision required')
+    if not emergency:
+        if request['approval'] != 'cutover:'+revision: raise ValueError('Pinned cutover approval required')
+        release.assert_after_market()
+    preflight(settings,template)
     state['last_result']='STAGING'
     save(settings['state_file'],state)
     root=Path(STAGING)/revision
@@ -414,8 +429,8 @@ def deploy(request, settings, template, state):
     os.chmod(STAGING,0o750); os.chown(STAGING,0,grp.getgrnam('niftyflow-feed').gr_gid)
     plan['layout_manifest']=str(root/'collector'/'runtime-layout.json')
     plan['linux_report']=str(root/'linux.json')
-    plan['linux_acceptance_passed']=True; plan['after_market_approved']=True
-    if (state.get('deployment') or {}).get('status') == 'DEPLOYED_AWAITING_LIVE_VALIDATION':
+    plan['linux_acceptance_passed']=True; plan['after_market_approved']=not emergency
+    if (state.get('deployment') or {}).get('status') in ('DEPLOYED_AWAITING_LIVE_VALIDATION','EMERGENCY_LIVE_VERIFIED'):
         plan['previous_release']=state['deployment']['revision']
     verify=command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')])
     save(plan['linux_report'],json.loads(verify))
@@ -437,6 +452,16 @@ def deploy(request, settings, template, state):
         original='EnvironmentFile='+settings[role+'_env']
         path.write_text(text.replace(original,original+'\nEnvironmentFile='+str(override)))
     command(['systemd-analyze','verify',*[str(rendered/plan[k]) for k in ('collector_service','terminal_service')]])
+    if emergency:
+        release.verify_staged_inputs(plan)
+        evidence=emergency_failure(settings,template,state)
+        state['emergency'].update(plan=plan,journal=str(root/'transaction.json'),evidence=evidence,
+                                  nonce=secrets.token_hex(24),expires=time.time()+EMERGENCY_APPROVAL_SECONDS,
+                                  status='PREVALIDATED',used=False)
+        state['last_result']='EMERGENCY_PREVALIDATED'
+        save(settings['state_file'],state)
+        return dict(state=state['last_result'],revision=revision,nonce=state['emergency']['nonce'],
+                    expires=state['emergency']['expires'],evidence=evidence)
     journal=root/'transaction.json'; services=ManagedServices(plan,settings,rendered)
     state['pending']=dict(revision=revision,plan=plan,journal=str(journal),previous=copy.deepcopy(state.get('deployment')))
     state['last_result']='CUTOVER_PENDING'
@@ -465,6 +490,416 @@ def rollback_target(state):
     return state.get('deployment')
 
 
+def emergency_inventory(settings, state):
+    """Read-only reconciliation: never remove abandoned uploads/releases."""
+    folders=[]
+    for path in Path(STAGING).iterdir():
+        if path.is_dir() and re.fullmatch(r'(incoming-)?[0-9a-f]{40}',path.name):
+            journal=path/'transaction.json'
+            folders.append(dict(name=path.name,transaction=json.loads(journal.read_text()).get('status')
+                                if journal.exists() else None))
+    return dict(last_result=state.get('last_result'),pending=state.get('pending'),
+                emergency=state.get('emergency'),staging=folders)
+
+
+def collector_identity(plan, expected_revision):
+    release.verify_lock_identity(plan)
+    check_process_owners()
+    states=service_states()
+    pids={name:int(command(['systemctl','show',name,'-p','MainPID','--value'])) for name in SERVICES}
+    for name in SERVICES:
+        if states[name]['active'] not in ('active','inactive','failed'):
+            raise ValueError('Ambiguous service state: '+name)
+        if states[name]['enabled'] not in ('enabled','disabled',''):
+            raise ValueError('Ambiguous enabled state: '+name)
+        if (states[name]['active']=='active') != (pids[name]>0):
+            raise ValueError('Service PID/state mismatch: '+name)
+    if any(pids[name] for name in SERVICES[:3]) or pids[SERVICES[3]]<=0:
+        raise ValueError('Expected exactly one active unified acquisition owner')
+    pid=pids[SERVICES[3]]
+    cwd=Path('/proc/'+str(pid)+'/cwd').resolve(strict=True)
+    manifest=json.loads((cwd/'RELEASE.json').read_text())
+    if manifest.get('revision')!=expected_revision or manifest.get('role')!='collector':
+        raise ValueError('Running collector revision differs from deployment state')
+    holders=singleton_holders(plan)
+    if holders != [pid]: raise ValueError('Singleton lock holder is unknown, missing or ambiguous')
+    sockets=process_sockets(pid)
+    unix=ipc_listeners(Path('/proc/net/unix').read_text())
+    if len(unix)!=1 or 'socket:['+unix[0]+']' not in sockets:
+        raise ValueError('IPC listener is not uniquely owned by the known collector')
+    if command(['systemctl','show',SERVICES[3],'-p','WorkingDirectory','--value'])!=str(cwd):
+        raise ValueError('Collector effective unit/runtime path mismatch')
+    starts={name:Path('/proc/'+str(value)+'/stat').read_text().split(') ')[1].split()[19]
+            for name,value in pids.items() if value}
+    return dict(revision=expected_revision,pid=pid,start=Path('/proc/'+str(pid)+'/stat').read_text().split(') ')[1].split()[19],
+                cwd=str(cwd),services=states,pids=pids,starts=starts,sockets=sockets,lock_holders=holders)
+
+
+def ipc_listeners(table):
+    return [fields[6] for line in table.splitlines()[1:] if len(fields:=line.split())>=8
+            and fields[-1]=='/run/niftyflow-feed/market.sock' and int(fields[3],16)&0x10000]
+
+
+def singleton_holders(plan):
+    info=Path(plan['paths']['COLLECTOR_LOCK_FILE']).stat()
+    key=(os.major(info.st_dev),os.minor(info.st_dev),info.st_ino)
+    holders=[]
+    for line in Path('/proc/locks').read_text().splitlines():
+        fields=line.split()
+        if len(fields)<6 or '->' in fields: continue
+        parts=fields[5].split(':')
+        if len(parts)==3 and (int(parts[0],16),int(parts[1],16),int(parts[2]))==key:
+            if fields[1:4]!=['FLOCK','ADVISORY','WRITE']: raise ValueError('Unexpected singleton lock type')
+            holders.append(int(fields[4]))
+    return sorted(holders)
+
+
+def process_sockets(pid):
+    sockets=[]
+    for fd in Path('/proc/'+str(pid)+'/fd').iterdir():
+        try: target=os.readlink(fd)
+        except FileNotFoundError: continue
+        if target.startswith('socket:['): sockets.append(target)
+    return sorted(sockets)
+
+
+def established_tls(pid):
+    owned=set(process_sockets(pid)); connections=set()
+    for table in ('tcp','tcp6'):
+        for line in Path('/proc/'+str(pid)+'/net/'+table).read_text().splitlines()[1:]:
+            fields=line.split()
+            if fields[3]=='01' and fields[2].split(':')[-1]=='01BB' and 'socket:['+fields[9]+']' in owned:
+                connections.add(fields[9])
+    return len(connections)
+
+
+def ipc_observation():
+    """Observe real events independently of terminal HTTP. No broker imports."""
+    code='''import socket,struct,json,time,math
+def read(s):
+ def exact(n):
+  b=b''
+  while len(b)<n:
+   v=s.recv(n-len(b))
+   if not v: raise ValueError('IPC EOF')
+   b+=v
+  return b
+ n=struct.unpack('!I',exact(4))[0]
+ if not 0<n<=1048576: raise ValueError('IPC size')
+ return json.loads(exact(n))
+out=dict(counts={},stamps={},sides=[],equities=[],control={},ids={})
+with socket.socket(socket.AF_UNIX) as s:
+ s.settimeout(2); s.connect('/run/niftyflow-feed/market.sock')
+ b=json.dumps(dict(schema_version=1,event_type='subscribe')).encode()
+ s.sendall(struct.pack('!I',len(b))+b)
+ h=read(s); assert h['event_type']=='hello' and h['schema_version']==1
+ end=time.monotonic()+2
+ while time.monotonic()<end:
+  s.settimeout(max(.001,end-time.monotonic()))
+  try: e=read(s)
+  except TimeoutError: break
+  assert e['schema_version']==1 and e['epoch']==h['epoch']
+  k=e.get('stream'); p=e.get('payload',{})
+  if k=='control':
+   assert 0<=time.time()*1000-e['received_ts_ms']<=2500
+   out['control']=p; out['control_ts_ms']=e['received_ts_ms']; continue
+  if k not in ('depth','futures','spot','equity_quote'): continue
+  out['counts'][k]=out['counts'].get(k,0)+1
+  out['stamps'][k]=e['received_ts_ms']; out['ids'][k]=[e['security_id'],e['exchange_segment']]
+  assert 0<=time.time()*1000-e['received_ts_ms']<=2500
+  if k=='depth':
+   rows=p['rows']; assert p['side'] in ('bid','ask') and 1<=len(rows)<=200
+   assert all(math.isfinite(float(r['price'])) and float(r['price'])>=0 and float(r['quantity'])>=0 for r in rows)
+   assert any(float(r['price'])>0 and float(r['quantity'])>0 for r in rows)
+   if p['side'] not in out['sides']: out['sides'].append(p['side'])
+  elif k in ('futures','spot'):
+   px=float(p.get('LTP',p.get('ltp',0))); assert math.isfinite(px) and px>0
+  elif e['security_id'] not in out['equities']: out['equities'].append(e['security_id'])
+print(json.dumps(out))'''
+    return json.loads(command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-c',code],timeout=5))
+
+
+def collector_errors(since):
+    raw=command(['journalctl','-u',SERVICES[3],'--since','@'+str(int(since)),
+                 '-n','500','--no-pager','--output=json'])
+    result=dict(mapping_failures=0,auth_ok=False,resolved=False,retries=0)
+    today=release.datetime.now(release.ZoneInfo('Asia/Kolkata')).date().isoformat()
+    for line in raw.splitlines():
+        row=json.loads(line); message=row.get('MESSAGE','')
+        if not isinstance(message,str): continue
+        if 'Expected unique NSE cash mapping' in message: result['mapping_failures']+=1
+        if 'Daily Dhan authentication + Profile validation successful' in message and 'Session='+today in message:
+            result['auth_ok']=True
+        resolved=re.search(r'NIFTY nearest futures resolved: Security ID=(\d+) expiry=(\d{4}-\d{2}-\d{2})',message)
+        if resolved and resolved[2]>=today:
+            result.update(resolved=True,futures_id=resolved[1],expiry=resolved[2])
+        if 'Unified feed retry:' in message or 'rate limit' in message.lower() or '429' in message: result['retries']+=1
+    return result
+
+
+def emergency_failure(settings, template, state):
+    require_emergency_window()
+    deployment=state.get('deployment') or {}
+    if deployment.get('status') not in ('DEPLOYED_AWAITING_LIVE_VALIDATION','EMERGENCY_LIVE_VERIFIED'):
+        raise ValueError('Known deployed unified revision required')
+    first=collector_identity(template,deployment['revision'])
+    check_ipc()
+    start=time.time(); samples=[]
+    deadline=time.monotonic()+EMERGENCY_FAILURE_SECONDS
+    while True:
+        sample=ipc_observation()
+        if any(sample['counts'].get(k,0) for k in ('depth','futures','spot','equity_quote')):
+            raise ValueError('Collector is making market-data progress; emergency refused regardless of UI health')
+        if sample.get('control',{}).get('state')!='STALE':
+            raise ValueError('Missing explicit stale collector heartbeat; failure evidence ambiguous')
+        samples.append(sample)
+        if time.monotonic()>=deadline: break
+        time.sleep(min(10,max(0,deadline-time.monotonic())))
+    last=collector_identity(template,deployment['revision'])
+    for key in ('revision','pid','start','cwd','services','pids','starts','lock_holders'):
+        if first[key]!=last[key]: raise ValueError('Collector identity/state changed during failure observation')
+    errors=collector_errors(start-120)
+    if not errors['mapping_failures']: raise ValueError('No recent confirmed instrument-resolution failure; operator diagnosis required')
+    try:
+        health=get_json('/health'); local=health.get('local_feed',{})
+        terminal=dict(feed_source=health.get('feed_source'),ready=local.get('ready'),
+                      source_timestamps_ms=local.get('source_timestamps_ms',{}),upstream_state=local.get('upstream_state'))
+    except (OSError,ValueError): terminal=dict(state='UNAVAILABLE')
+    return dict(identity=last,observed_seconds=time.time()-start,samples=len(samples),errors=errors,
+                no_market_progress=True,observed_at=time.time(),terminal=terminal,
+                last_ipc=dict(counts=sample['counts'],stamps=sample.get('stamps',{}),control_ts_ms=sample.get('control_ts_ms')))
+
+
+def require_emergency_window():
+    now=release.datetime.now(release.ZoneInfo('Asia/Kolkata'))
+    # Reserve the complete acceptance allowance before the exchange closes.
+    seconds=now.hour*3600+now.minute*60+now.second
+    if now.weekday()>=5 or not 9*3600+15*60<=seconds<15*3600+30*60-EMERGENCY_ACCEPTANCE_SECONDS:
+        raise ValueError('Emergency recovery requires a live-session window with at least seven minutes before 15:30 IST')
+
+
+def parquet_inventory(settings):
+    day=release.datetime.now(release.ZoneInfo('Asia/Kolkata')).strftime('%Y/%m/%d')
+    root=absolute(settings['terminal_paths']['NIFTY_DATA_ROOT'])
+    result={}
+    for kind,prefix in (('depth_200','depth200_'),('futures_full','futures_'),('spot','spot_')):
+        files={}
+        for path in (root/kind/day).glob(prefix+'*.parquet'):
+            info=path.stat()
+            files[str(path)]=[info.st_ino,info.st_size,info.st_mtime_ns]
+        if len(files)>10000: raise ValueError('Unexpected daily Parquet file count')
+        result[kind]=files
+    return result
+
+
+def parquet_advanced(before, after):
+    for kind,files in before.items():
+        for path,info in files.items():
+            current=after[kind].get(path)
+            if current is None or current[0]!=info[0] or current[1]<info[1]:
+                raise ValueError('Historical Parquet disappeared, replaced or truncated')
+    return all(any(path not in before[kind] and info[1]>0 for path,info in files.items())
+               for kind,files in after.items())
+
+
+class EmergencyServices(ManagedServices):
+    def __init__(self,plan,settings,rendered,evidence,keep_terminal=False):
+        super().__init__(plan,settings,rendered)
+        self.evidence=evidence; self.keep_terminal=keep_terminal
+        self.started=time.time(); self.before=parquet_inventory(settings)
+
+    def emergency_precheck(self):
+        require_emergency_window()
+        identity=collector_identity(self.plan,self.evidence['identity']['revision'])
+        for key in ('pid','start','revision','services','pids','lock_holders'):
+            if identity[key]!=self.evidence['identity'][key]: raise ValueError('Emergency baseline changed')
+        if not self.evidence['no_market_progress'] or time.time()-self.evidence['observed_at']>10:
+            raise ValueError('Stale or invalid emergency evidence')
+
+    def verify_preserved_terminal(self,record):
+        pid=int(command(['systemctl','show',SERVICES[4],'-p','MainPID','--value']))
+        if pid!=self.evidence['identity']['pids'][SERVICES[4]] or not self.active(SERVICES[4]):
+            raise ValueError('Preserved terminal identity changed')
+        start=Path('/proc/'+str(pid)+'/stat').read_text().split(') ')[1].split()[19]
+        if start!=self.evidence['identity']['starts'][SERVICES[4]]:
+            raise ValueError('Preserved terminal PID was reused')
+
+    def before_restore(self):
+        check_process_owners(); release.verify_lock_identity(self.plan)
+        if any(int(command(['systemctl','show',name,'-p','MainPID','--value'])) for name in SERVICES[:3]):
+            raise ValueError('Legacy owner appeared during rollback')
+        pid=int(command(['systemctl','show',SERVICES[3],'-p','MainPID','--value']))
+        if pid:
+            root=Path('/proc/'+str(pid)+'/cwd').resolve(strict=True)
+            manifest=json.loads((root/'RELEASE.json').read_text()); revision=manifest['revision']
+            if revision not in (self.plan['revision'],self.evidence['identity']['revision']):
+                raise ValueError('Unrelated running collector; rollback refused')
+            expected=self.plan['collector_release'] if revision==self.plan['revision'] else self.evidence['identity']['cwd']
+            if manifest.get('role')!='collector' or root!=Path(expected) or singleton_holders(self.plan) not in ([],[pid]):
+                raise ValueError('Rollback acquisition identity/lock mismatch')
+            start=Path('/proc/'+str(pid)+'/stat').read_text().split(') ')[1].split()[19]
+            if revision!=self.plan['revision'] and (pid,start)!=(self.evidence['identity']['pid'],self.evidence['identity']['start']):
+                raise ValueError('Baseline collector changed; rollback refused')
+        elif singleton_holders(self.plan):
+            raise ValueError('Unknown singleton owner during rollback')
+
+    def verify_stopped(self):
+        release.verify_lock_identity(self.plan); check_process_owners()
+        for name in (SERVICES[0],SERVICES[2],SERVICES[3]):
+            if int(command(['systemctl','show',name,'-p','MainPID','--value'])) or self.active(name):
+                raise ValueError('Collector PID still present')
+        old=self.evidence['identity']
+        if Path('/proc/'+str(old['pid'])).exists(): raise ValueError('Old collector PID has not exited')
+        if singleton_holders(self.plan): raise ValueError('Singleton lock is still held')
+        with open(self.plan['paths']['COLLECTOR_LOCK_FILE'],'r') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fcntl.flock(lock,fcntl.LOCK_UN)
+        # Detect inherited sockets retained by any other process.
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit(): continue
+            try:
+                if set(process_sockets(int(proc.name))) & set(old['sockets']):
+                    raise ValueError('Old collector socket retained by another process')
+            except FileNotFoundError: pass
+
+    def local_health(self):
+        deadline=time.monotonic()+EMERGENCY_ACCEPTANCE_SECONDS
+        worker='''import sys,json
+r=json.load(sys.stdin); sys.path.insert(0,r['plan']['collector_release'])
+from tools.ops.unified_deploy_remote import EmergencyServices
+s=EmergencyServices(r['plan'],r['settings'],r['rendered'],r['evidence'],r['keep_terminal'])
+s.started=r['started']; s.before=r['before']
+ok=s._live_until(r['deadline'])
+print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
+'''
+        request=dict(plan=self.plan,settings=self.settings,rendered=str(self.rendered),evidence=self.evidence,
+                     keep_terminal=self.keep_terminal,started=self.started,before=self.before,deadline=deadline)
+        try:
+            response=subprocess.run([sys.executable,'-B','-c',worker],input=json.dumps(request),
+                capture_output=True,text=True,check=True,timeout=max(.001,deadline-time.monotonic()))
+            result=json.loads(response.stdout); self.live_evidence=result['evidence']
+            if result.get('accepted') is True and time.monotonic()<deadline:
+                self.feed_state='RECEIVING'; return True
+        except (OSError,ValueError,subprocess.SubprocessError):
+            self.live_evidence=dict(failure='Live validation worker failed or exceeded hard deadline',
+                                    timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
+        return False
+
+    def _live_until(self,deadline):
+        token=HEALTH_DEADLINE.set(deadline)
+        last_error='No live acceptance sample'
+        try:
+            while time.monotonic()<deadline:
+                try:
+                    current=collector_identity(self.plan,self.plan['revision'])
+                    connections=established_tls(current['pid'])
+                    if connections<2: raise ValueError('Both acquisition connections are not established')
+                    if self.keep_terminal: self.verify_preserved_terminal({})
+                    sample=ipc_observation()
+                    health=get_json('/health')
+                    validate_live_sample(sample,health,get_json('/api/market-state'))
+                    logs=collector_errors(self.started)
+                    if not logs['auth_ok'] or not logs['resolved'] or logs['retries']>3:
+                        raise ValueError('Daily auth/resolution not confirmed or reconnect/rate-limit loop')
+                    if sample['ids']['futures']!=[logs['futures_id'],2]:
+                        raise ValueError('Live futures ID differs from resolved active contract')
+                    after=parquet_inventory(self.settings)
+                    if not parquet_advanced(self.before,after): raise ValueError('Waiting for new depth/futures/spot Parquet parts')
+                    new_files=[next(path for path in files if path not in self.before[kind]) for kind,files in after.items()]
+                    command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',self.plan['collector_venv']+'/bin/python','-c',
+                             'import sys,pyarrow.parquet as p; assert all(p.ParquetFile(f).metadata.num_rows>0 for f in sys.argv[1:])',*new_files],timeout=5)
+                    self.live_evidence=dict(ipc=sample,logs=logs,pid=current['pid'],parquet_new_parts=True,
+                                            established_tls_connections=connections,observed_at=time.time())
+                    self.feed_state='RECEIVING'
+                    return True
+                except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                    last_error=public_error(exc)
+                    time.sleep(min(2,max(0,deadline-time.monotonic())))
+            self.live_evidence=dict(failure=last_error,timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
+            return False
+        finally: HEALTH_DEADLINE.reset(token)
+
+
+def validate_live_sample(sample,health,market):
+    if validate_health(health)!='RECEIVING' or health.get('market_open') is not True:
+        raise ValueError('Emergency requires actual market-open readiness')
+    if any(sample['counts'].get(k,0)<2 for k in ('depth','futures','spot')):
+        raise ValueError('Live market counters did not increase')
+    if set(sample['sides'])!={'bid','ask'}: raise ValueError('Missing valid paired depth sides')
+    control=sample.get('control',{})
+    metrics=control.get('collector',{})
+    if control.get('state')!='RECEIVING' or metrics.get('equity_fresh_count')!=50:
+        raise ValueError('Full constituent coverage not established')
+    if not sample['counts'].get('equity_quote') or len(metrics.get('equity_ages_ms',{}))!=50:
+        raise ValueError('Constituent subscriptions not confirmed')
+    if any(not isinstance(age,(int,float)) or not 0<=age<=120000 for age in metrics['equity_ages_ms'].values()):
+        raise ValueError('Constituent freshness invalid')
+    if any(metrics.get(key,0) for key in ('publisher_drops','subscriber_drops','equity_writer_errors','equity_writer_drops')):
+        raise ValueError('Collector reports data loss/writer errors')
+    if sample['ids'].get('spot')!=['13',0] or sample['ids'].get('futures')!=sample['ids'].get('depth'):
+        raise ValueError('Resolved index/futures feed identity mismatch')
+    now=time.time()*1000
+    for stream in ('depth','futures','spot'):
+        if not 0<=now-sample['stamps'].get(stream,0)<=2500: raise ValueError('IPC data stale')
+    if not isinstance(market,dict) or not market.get('timestamp_ms') or not 0<=now-market['timestamp_ms']<=2500:
+        raise ValueError('Terminal market-state API is stale')
+
+
+def preserve_terminal(plan, evidence):
+    pid=evidence['identity']['pids'][SERVICES[4]]
+    if not pid: return False
+    try:
+        if get_json('/health').get('feed_source')!='local': return False
+    except (OSError,ValueError): return False
+    old=Path('/proc/'+str(pid)+'/cwd').resolve(strict=True)
+    original=json.loads((old/'RELEASE.json').read_text())['file_sha256']
+    candidate=json.loads((Path(plan['terminal_release'])/'RELEASE.json').read_text())['file_sha256']
+    paths={p for p in set(original)|set(candidate) if p.startswith(('backend/','frontend/')) or
+           p in ('collectors/local_ipc.py','requirements-unified.lock')}
+    return bool(paths) and all(original.get(p)==candidate.get(p) for p in paths)
+
+
+def activate_emergency(request,settings,template,state):
+    ticket=state.get('emergency') or {}
+    revision=request.get('revision')
+    if (ticket.get('status')!='PREVALIDATED' or ticket.get('used') or ticket.get('revision')!=revision
+        or request.get('approval')!='emergency-recovery:'+str(revision)
+        or not secrets.compare_digest(str(request.get('nonce','')),str(ticket.get('nonce','missing')))
+        or not time.time()<ticket.get('expires',0)):
+        raise ValueError('Fresh single-use emergency-recovery:revision approval and challenge required')
+    # Burn approval durably before any re-observation or service action.
+    ticket.update(used=True,status='ACTIVATING'); state['last_result']='EMERGENCY_RECHECK'
+    save(settings['state_file'],state)
+    evidence=emergency_failure(settings,template,state)
+    if time.time()>=ticket['expires']:
+        ticket['status']='EXPIRED'; save(settings['state_file'],state)
+        raise ValueError('Emergency approval expired during re-observation; no service changed')
+    plan=ticket['plan']; journal=Path(ticket['journal'])
+    services=EmergencyServices(plan,settings,journal.parent/'units',evidence,preserve_terminal(plan,evidence))
+    ticket.update(evidence=evidence,keep_terminal=services.keep_terminal)
+    state['pending']=dict(revision=revision,plan=plan,journal=str(journal),previous=copy.deepcopy(state.get('deployment')))
+    state['last_result']='CUTOVER_PENDING'; save(settings['state_file'],state)
+    try:
+        record=release.transition(plan,'emergency-recovery',request['approval'],journal,services)
+    except BaseException as exc:
+        record=json.loads(journal.read_text()) if journal.exists() else {}
+        ticket['status']='FAILED'; ticket['acceptance']=getattr(services,'live_evidence',{})
+        state['last_result']=('EMERGENCY_ABORTED_NO_SERVICE_CHANGES' if not journal.exists() else
+                              'EMERGENCY_ROLLED_BACK_DEGRADED' if record.get('status')=='rolled_back_degraded' else 'FAILED_SEE_TRANSACTION')
+        save(settings['state_file'],state)
+        if isinstance(exc,Exception):
+            detail=ticket['acceptance'].get('failure') or public_error(exc)
+            raise ValueError('Emergency recovery outcome '+state['last_result']+': '+redact_logs(detail)+
+                             '; inspect --recovery-status before any further action') from None
+        raise
+    ticket.update(status='LIVE_VERIFIED',acceptance=services.live_evidence)
+    state['deployment']=dict(revision=revision,status='EMERGENCY_LIVE_VERIFIED',feed='RECEIVING',
+                             plan=plan,journal=str(journal),previous=state.get('deployment'))
+    state['last_result']='EMERGENCY_LIVE_VERIFIED'; save(settings['state_file'],state)
+    return dict(state=state['last_result'],revision=revision,live_dhan_verified=True,
+                terminal_preserved=services.keep_terminal,evidence=services.live_evidence)
+
+
 def redact_logs(text):
     text=re.sub(r'https?://\S+','[URL REDACTED]',text)
     text=re.sub(r'(?i)(bearer\s+)\S+',r'\1[REDACTED]',text)
@@ -487,6 +922,11 @@ def entry(request):
     state_path=Path(settings['state_file']); state=public_config(state_path) if state_path.exists() else {}
     action=request['action']
     if action=='preflight': result=preflight(settings,template)
+    elif action=='emergency-inspect':
+        preflight(settings,template)
+        result=dict(state='EMERGENCY_ELIGIBLE',evidence=emergency_failure(settings,template,state),services_modified=False)
+    elif action=='recovery-status':
+        result=emergency_inventory(settings,state)
     elif action=='status':
         try: health=get_json('/health')
         except (OSError,ValueError): health={'state':'UNAVAILABLE'}
@@ -504,9 +944,67 @@ def entry(request):
         with open(Path(STAGING)/'deploy.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             state=public_config(state_path) if state_path.exists() else {}
-            if action in ('receive','deploy') and state.get('last_result') in ('CUTOVER_PENDING','FAILED_SEE_TRANSACTION'):
+            if action in ('receive','deploy','emergency-prepare') and (
+                state.get('last_result') in ('CUTOVER_PENDING','FAILED_SEE_TRANSACTION') or
+                (state.get('emergency') or {}).get('status') not in (None,'LIVE_VERIFIED')):
                 raise ValueError('Unresolved transaction: inspect status and explicitly rollback before another deployment')
-            if action=='receive':
+            if action=='emergency-prepare':
+                revision=request['revision']
+                if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned revision required')
+                preflight(settings,template)
+                evidence=emergency_failure(settings,template,state)
+                if revision==evidence['identity']['revision']: raise ValueError('Target must differ from failed deployed revision')
+                path=Path(STAGING)/('incoming-'+revision); path.mkdir(mode=0o700)
+                os.chown(path,pwd.getpwnam('ubuntu').pw_uid,pwd.getpwnam('ubuntu').pw_gid)
+                state['emergency']=dict(revision=revision,status='UPLOADING',evidence=evidence,used=False)
+                state['last_result']='EMERGENCY_UPLOADING'; save(state_path,state)
+                result=dict(incoming=str(path),evidence=evidence)
+            elif action=='emergency-stage':
+                ticket=state.get('emergency') or {}
+                if ticket.get('status')!='UPLOADING' or ticket['revision']!=request['revision']:
+                    raise ValueError('Matching emergency upload transaction required')
+                try: result=deploy(request,settings,template,state)
+                except BaseException:
+                    ticket['status']='STAGING_FAILED'; state['last_result']='FAILED_STAGING'
+                    save(state_path,state); raise
+            elif action=='emergency-activate':
+                result=activate_emergency(request,settings,template,state)
+            elif action=='emergency-rollback-prepare':
+                ticket=state.get('emergency') or {}
+                if not ticket.get('journal') or not Path(ticket['journal']).exists():
+                    raise ValueError('No emergency service transaction; staging-only artifacts require operator review')
+                ticket['rollback_nonce']=secrets.token_hex(24); ticket['rollback_expires']=time.time()+300
+                save(state_path,state)
+                result=dict(revision=ticket['revision'],nonce=ticket['rollback_nonce'],expires=ticket['rollback_expires'])
+            elif action=='emergency-rollback':
+                ticket=state.get('emergency') or {}
+                revision=ticket.get('revision')
+                if (request.get('approval')!='emergency-rollback:'+str(revision) or
+                    not ticket.get('rollback_nonce') or request.get('nonce')!=ticket['rollback_nonce'] or
+                    time.time()>=ticket.get('rollback_expires',0)):
+                    raise ValueError('Fresh emergency rollback approval required')
+                ticket['rollback_nonce']=None; save(state_path,state)
+                plan=ticket['plan']; journal=Path(ticket['journal'])
+                record=json.loads(journal.read_text())
+                if not record.get('emergency') or record.get('plan')!=plan:
+                    raise ValueError('Emergency rollback journal identity mismatch')
+                services=EmergencyServices(plan,settings,journal.parent/'units',ticket['evidence'],ticket.get('keep_terminal',False))
+                if 'unit_backup' not in record:
+                    # Journal precedes the saved snapshot; no service mutation is
+                    # possible before that snapshot is persisted by transition.
+                    current=collector_identity(plan,ticket['evidence']['identity']['revision'])
+                    if current['pid']!=ticket['evidence']['identity']['pid']:
+                        raise ValueError('Pre-mutation baseline changed; inspect manually')
+                    ticket['status']='ABORTED_NO_SERVICE_CHANGES'; state['last_result']='EMERGENCY_ABORTED_NO_SERVICE_CHANGES'
+                    save(state_path,state)
+                    result=dict(state=state['last_result'],services=service_states(),collector_restarted=False)
+                    print(json.dumps(result)); return
+                else:
+                    release.transition(plan,'rollback','rollback:'+revision,journal,services)
+                ticket['status']='ROLLED_BACK_DEGRADED'; state['last_result']='EMERGENCY_ROLLED_BACK_DEGRADED'
+                save(state_path,state)
+                result=dict(state=state['last_result'],services=service_states(),collector_restarted=False)
+            elif action=='receive':
                 revision=request['revision']
                 if not re.fullmatch('[0-9a-f]{40}',revision) or request['approval']!='cutover:'+revision: raise ValueError('Upload approval required')
                 path=Path(STAGING)/('incoming-'+revision); path.mkdir(mode=0o700)
@@ -523,6 +1021,8 @@ def entry(request):
                 deployment=rollback_target(state)
                 if not deployment: raise ValueError('No rollback transaction available')
                 plan=deployment['plan']; journal=Path(deployment['journal'])
+                if json.loads(journal.read_text()).get('emergency'):
+                    raise ValueError('Use --emergency-rollback; failed collectors must remain stopped')
                 services=ManagedServices(plan,settings,journal.parent/'units')
                 release.transition(plan,'rollback',request['approval'],journal,services)
                 state['deployment']=deployment.get('previous'); state['last_result']='ROLLED_BACK'

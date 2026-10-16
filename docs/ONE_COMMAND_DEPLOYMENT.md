@@ -1,5 +1,10 @@
 # Unified One-Command Deployment V1
 
+For a proven collector outage during market hours, use the separately approved
+[emergency recovery workflow](EMERGENCY_UNIFIED_RECOVERY.md). It preserves the
+ordinary deployment guards and requires fresh revision-specific authorization
+after staging, plus actual live-data acceptance.
+
 This feature branch dispatches `deploy.sh` to `tools.ops.unified_deploy`.
 Legacy revisions without the unified lock retain the original deployment path.
 No production deployment has been performed or approved by implementing this

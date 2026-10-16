@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -100,6 +101,36 @@ def main():
             assert acquired == 1000 and p.health().get('publisher_drops',0) == 0
             checks.append('real_slow_consumer_isolated_with_bounded_queue')
         finally: slow.close(); p.stop()
+        # Exercise the actual emergency observer against a private real socket.
+        # Replace only its runuser launcher/path; no service or broker is used.
+        from tools.ops import unified_deploy_remote as emergency
+        p=Publisher(path); p.start(); finished=threading.Event()
+        def produce():
+            while not finished.is_set():
+                now=int(time.time()*1000)
+                for side in ('bid','ask'):
+                    p.publish('depth',dict(side=side,rows=[dict(price=100,quantity=10,orders=1)]),now,42,2)
+                p.publish('futures',dict(LTP=100),now,42,2)
+                p.publish('spot',dict(LTP=100),now,13,0)
+                p.publish('equity_quote',dict(ltp=100),now,1,1)
+                p.publish('control',dict(state='RECEIVING',collector=dict(equity_fresh_count=50,
+                    equity_ages_ms={str(i):100 for i in range(50)})),now)
+                finished.wait(.05)
+        producer=threading.Thread(target=produce); producer.start()
+        original_command=emergency.command
+        def observe_command(args,**kwargs):
+            code=args[-1].replace("'/run/niftyflow-feed/market.sock'",repr(str(path)))
+            return subprocess.run([sys.executable,'-c',code],check=True,capture_output=True,text=True,timeout=5).stdout
+        try:
+            emergency.command=observe_command
+            sample=emergency.ipc_observation()
+            now=int(time.time()*1000)
+            health=dict(feed_source='local',market_open=True,local_feed=dict(ready=True,upstream_state='RECEIVING',
+                upstream_ts_ms=now,source_timestamps_ms={k:now for k in ('depth','futures','spot')}))
+            emergency.validate_live_sample(sample,health,dict(timestamp_ms=now))
+            checks.append('emergency_observer_real_fresh_market_events')
+        finally:
+            emergency.command=original_command; finished.set(); producer.join(timeout=3); p.stop()
         if not shutil.which('systemd-analyze'):
             raise AssertionError('systemd-analyze missing; unit acceptance is unresolved')
         root = Path(__file__).resolve().parents[2]

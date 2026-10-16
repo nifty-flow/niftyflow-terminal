@@ -186,55 +186,83 @@ def transition(plan, action, approval, journal, services=None):
     keys=('legacy_collector_service','legacy_terminal_service','constituents_service','collector_service','terminal_service')
     def save(record):
         temp=journal.with_suffix('.tmp')
-        temp.write_text(json.dumps(record,indent=2)+'\n'); os.chmod(temp,0o600); temp.replace(journal)
+        with temp.open('w') as stream:
+            stream.write(json.dumps(record,indent=2)+'\n'); stream.flush(); os.fsync(stream.fileno())
+        os.chmod(temp,0o600); temp.replace(journal)
+        if os.name=='posix':
+            fd=os.open(str(journal.parent),os.O_RDONLY|os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
     def restore(record):
+        if record.get('emergency') and hasattr(services,'before_restore'): services.before_restore()
         for key in ('terminal_service','collector_service'):
+            if key == 'terminal_service' and record.get('keep_terminal'):
+                services.verify_preserved_terminal(record)
+                continue
             services.action('stop',plan[key])
             if services.active(plan[key]): raise RuntimeError('Candidate still active; refusing duplicate acquisition')
+        if hasattr(services,'verify_stopped'): services.verify_stopped()
         if hasattr(services,'restore_configuration'): services.restore_configuration(record)
         for key in keys:
             desired=record['baseline'][plan[key]]
+            if record.get('emergency') and key in ('collector_service','legacy_collector_service','constituents_service'):
+                desired=False  # Failed acquisition is never automatically restarted.
             if desired: services.action('start',plan[key])
             elif services.active(plan[key]): services.action('stop',plan[key])
             if services.active(plan[key]) != desired:
                 record['status']='rollback_failed'; save(record)
                 raise RuntimeError('Baseline service state not restored: '+plan[key])
-        record['status']='rolled_back'; save(record)
+        record['status']='rolled_back_degraded' if record.get('emergency') else 'rolled_back'; save(record)
     if action == 'rollback':
         record=json.loads(journal.read_text())
         if record['revision'] != plan['revision'] or record['plan'] != plan: raise ValueError('Rollback plan/journal mismatch')
         restore(record); return record
-    if action != 'cutover': raise ValueError('Unknown transition')
+    emergency=action == 'emergency-recovery'
+    if action != 'cutover' and not emergency: raise ValueError('Unknown transition')
     if journal.exists(): raise ValueError('Existing operation journal; inspect or rollback first')
-    if not plan.get('linux_acceptance_passed') or not plan.get('after_market_approved'):
+    if not plan.get('linux_acceptance_passed') or (not emergency and not plan.get('after_market_approved')):
         raise ValueError('Linux acceptance and explicit after-market approval required')
     verify_staged_inputs(plan)
-    assert_after_market()
+    if emergency:
+        services.emergency_precheck()
+    else:
+        assert_after_market()
     # Exact lock identity is mandatory, not merely a matching string.
     verify_lock_identity(plan)
     baseline={plan[k]:services.active(plan[k]) for k in keys}
     upgrade = bool(plan.get('previous_release'))
-    if upgrade:
+    if emergency:
+        if any(baseline[plan[k]] for k in keys[:3]) or not baseline[plan['collector_service']]:
+            raise ValueError('Emergency requires one known unified collector and no legacy owners')
+    elif upgrade:
         if any(baseline[plan[k]] for k in keys[:3]) or not all(baseline[plan[k]] for k in keys[3:]):
             raise ValueError('Upgrade requires only both known-good unified services active')
     else:
         if not baseline[plan['legacy_collector_service']]: raise ValueError('Expected known-good collector active')
         if baseline[plan['collector_service']] or baseline[plan['terminal_service']]: raise ValueError('Candidate already active')
-    record={'revision':plan['revision'],'plan':plan,'baseline':baseline,'status':'preparing'}; save(record)
+    record={'revision':plan['revision'],'plan':plan,'baseline':baseline,'status':'preparing'}
+    if emergency:
+        record.update(emergency=True,keep_terminal=services.keep_terminal,
+                      emergency_evidence=getattr(services,'evidence',{}))
+    save(record)
     if hasattr(services,'snapshot_configuration'):
         services.snapshot_configuration(record); save(record)
     try:
         for key in ('terminal_service','collector_service','legacy_terminal_service','constituents_service','legacy_collector_service'):
+            if key == 'terminal_service' and record.get('keep_terminal'): continue
             if services.active(plan[key]): services.action('stop',plan[key])
             if services.active(plan[key]): raise RuntimeError('Old consumer remains active')
+        if hasattr(services,'verify_stopped'): services.verify_stopped()
         if hasattr(services,'install_configuration'): services.install_configuration(record)
         services.action('start',plan['collector_service'])
         if not services.active(plan['collector_service']): raise RuntimeError('Candidate collector failed')
-        services.action('start',plan['terminal_service'])
+        if not record.get('keep_terminal'): services.action('start',plan['terminal_service'])
         if not services.active(plan['terminal_service']): raise RuntimeError('Candidate terminal failed')
         if not services.local_health(): raise RuntimeError('Terminal must expose feed_source=local')
-        record['status']='started_acceptance_pending'; save(record)
-    except Exception:
+        record['status']='emergency_live_verified' if emergency else 'started_acceptance_pending'
+        if emergency: record['acceptance']=getattr(services,'live_evidence',{})
+        save(record)
+    except BaseException:
         restore(record)
         raise
     return record
