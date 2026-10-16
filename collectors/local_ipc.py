@@ -7,7 +7,8 @@ cached snapshot. Sequence numbers describe transport, not exchange continuity.
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
+import logging
 from datetime import datetime
 import json
 import math
@@ -60,6 +61,8 @@ class Publisher:
         self.client_capacity = client_capacity
         self.max_clients = max_clients
         self.clients = {}
+        self.client_records = {}
+        self.closed_clients = deque(maxlen=32)
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.counters = Counter()
@@ -101,7 +104,15 @@ class Publisher:
             self.counters['publisher_drops'] += 1
             return False
 
-    def _disconnect(self, sock):
+    def _disconnect(self, sock, reason='peer_closed'):
+        record=self.client_records.pop(sock,None)
+        if record is not None:
+            record.update(reason=reason,closed_ts_ms=int(time.time()*1000),
+                          pending=self.clients[sock].qsize() if sock in self.clients else 0)
+            self.closed_clients.append(record)
+            # No diagnostic I/O under this lock or on the distributor thread.
+            # Health/control snapshots persist attribution without allowing a
+            # slow observer's disconnect log to backpressure other consumers.
         self.clients.pop(sock, None)
         try:
             sock.shutdown(socket.SHUT_RDWR)
@@ -125,15 +136,26 @@ class Publisher:
                 with self.lock:
                     if len(self.clients) >= self.max_clients:
                         raise ValueError('IPC subscriber limit')
+                    if hello.get('consumer')=='validation_observer' and any(r['consumer']=='validation_observer' for r in self.client_records.values()):
+                        raise ValueError('Only one validation observer may subscribe')
                     queue = Queue(maxsize=self.client_capacity)
                     queue.put_nowait(encode(dict(schema_version=VERSION, event_type='hello',
                                                 epoch=self.epoch, sequence=self.sequence)))
                     self.clients[sock] = queue
+                    peer=dict(pid=None,uid=None,gid=None)
+                    if hasattr(socket,'SO_PEERCRED'):
+                        pid,uid,gid=struct.unpack('3i',sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                        peer=dict(pid=pid,uid=uid,gid=gid)
+                    role=hello.get('consumer','unidentified')
+                    if role not in ('terminal','validation_observer'): role='unidentified'
+                    self.client_records[sock]=dict(id=uuid.uuid4().hex,consumer=role,**peer,
+                        connected_ts_ms=int(time.time()*1000),enqueued=0,sent=0,queue_high_water=1)
                 threading.Thread(target=self._send, args=(sock, queue), daemon=True).start()
             except (OSError, ValueError, EOFError):
                 sock.close(); self.counters['rejected_clients'] += 1
 
     def _send(self, sock, queue):
+        reason='peer_closed'
         try:
             while not self.stop_event.is_set():
                 try:
@@ -143,11 +165,17 @@ class Publisher:
                         if sock not in self.clients: return
                     continue
                 sock.sendall(data)
+                with self.lock:
+                    if sock in self.client_records:
+                        self.client_records[sock]['sent']+=1
+        except socket.timeout:
+            reason='send_timeout'
+            with self.lock: self.counters['subscriber_send_timeouts']+=1
         except OSError:
             pass
         finally:
             with self.lock:
-                self._disconnect(sock)
+                self._disconnect(sock,reason)
 
     def _distribute(self):
         dropped = 0
@@ -159,7 +187,7 @@ class Publisher:
             with self.lock:
                 if dropped != self.counters['publisher_drops']:
                     dropped = self.counters['publisher_drops']
-                    for sock in list(self.clients): self._disconnect(sock)
+                    for sock in list(self.clients): self._disconnect(sock,'publisher_loss')
                     # Discard backlog after loss. A new subscriber starts from
                     # future observations and must rebuild a complete pair.
                     while True:
@@ -173,24 +201,33 @@ class Publisher:
                     frame = encode(event)
                 except (ValueError, TypeError):
                     self.counters['invalid_events'] += 1
-                    for sock in list(self.clients): self._disconnect(sock)
+                    for sock in list(self.clients): self._disconnect(sock,'invalid_publish')
                     continue
                 for sock, queue in list(self.clients.items()):
-                    try: queue.put_nowait(frame)
+                    try:
+                        queue.put_nowait(frame)
+                        if sock in self.client_records:
+                            record=self.client_records[sock]; record['enqueued']+=1
+                            record['last_enqueued_sequence']=self.sequence
+                            record['queue_high_water']=max(record['queue_high_water'],queue.qsize())
                     except Full:
                         self.counters['subscriber_drops'] += 1
-                        self._disconnect(sock)
+                        role=self.client_records.get(sock,{}).get('consumer','unidentified')
+                        self.counters['subscriber_drops_'+role]+=1
+                        self._disconnect(sock,'queue_full')
                 self.counters['published'] += 1
 
     def health(self):
         with self.lock:
-            return dict(self.counters, backlog=self.queue.qsize(), consumers=len(self.clients), sequence=self.sequence)
+            return dict(self.counters, backlog=self.queue.qsize(), consumers=len(self.clients), sequence=self.sequence,
+                        consumer_details=[dict(r,pending=self.clients[s].qsize()) for s,r in self.client_records.items()],
+                        recent_disconnects=list(self.closed_clients))
 
     def stop(self):
         self.stop_event.set()
         if self.server: self.server.close()
         with self.lock:
-            for sock in list(self.clients): self._disconnect(sock)
+            for sock in list(self.clients): self._disconnect(sock,'publisher_stop')
         for thread in self.threads: thread.join(timeout=3)
         if self.server and self.path.exists() and self.path.stat().st_ino == self.socket_inode:
             self.path.unlink()
@@ -198,6 +235,14 @@ class Publisher:
 
 class CallbackBudgetExceeded(ValueError):
     """A slow engine callback is a consumer fault, not malformed wire data."""
+
+
+class CallbackFailed(ValueError):
+    """Engine callback failure, distinct from a wire/protocol rejection."""
+
+    def __init__(self,callback='on_event',error_type='Exception'):
+        self.callback=callback; self.error_type=error_type
+        super().__init__(callback+': '+error_type)
 
 
 class Subscriber:
@@ -230,18 +275,43 @@ class Subscriber:
         if reason != 'stream_stale':
             self.upstream_state = 'RECOVERING'
             self.upstream_ts = None
-        self.on_reset(reason)
+        self._callback('on_reset',self.on_reset,reason)
+
+    @staticmethod
+    def _callback(name,callback,*args):
+        try: return callback(*args)
+        except Exception as exc: raise CallbackFailed(name,type(exc).__name__) from None
 
     def consume(self, event, now_ms=None):
         try:
             return self._consume(event, now_ms)
         except CallbackBudgetExceeded:
+            self._issue('callback_budget',event,now_ms)
             self._reset('callback_budget')
             raise
-        except (ValueError, KeyError, TypeError, OverflowError):
+        except CallbackFailed as exc:
+            self.counters['callback_errors']+=1
+            self._issue('callback_exception '+exc.callback+' '+exc.error_type,event,now_ms)
+            self._reset('callback_exception')
+            raise
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
             self.counters['invalid_events'] += 1
+            kind='control' if event.get('stream')=='control' else 'market'
+            self.counters['invalid_'+kind+'_events']+=1
+            self._issue(type(exc).__name__+': '+str(exc)[:160],event,now_ms)
             self._reset('invalid_or_gap')
             raise
+
+    def _issue(self,reason,event,now_ms=None):
+        now=int(time.time()*1000) if now_ms is None else now_ms
+        # Metadata only. Never retain market rows or callback exception text.
+        issue=dict(reason=reason,stream=event.get('stream'),event_type=event.get('event_type'),
+                   sequence=event.get('sequence'),observed_ts_ms=now,max_lag_ms=self.max_lag_ms,
+                   security_id=event.get('security_id'),exchange_segment=event.get('exchange_segment'))
+        ts=event.get('received_ts_ms')
+        if isinstance(ts,(int,float)) and math.isfinite(ts): issue['age_ms']=now-ts
+        self.counters['last_rejection']=issue
+        logging.getLogger(__name__).warning('IPC consumer rejection: %s',issue)
 
     def _consume(self, event, now_ms=None):
         now_ms = int(time.time()*1000) if now_ms is None else now_ms
@@ -272,10 +342,15 @@ class Subscriber:
             if state != 'RECEIVING' and (self.ready or self.freshness): self._reset('upstream')
             self.upstream_state, self.upstream_ts = state, ts
             if state == 'RECEIVING' and not self.ready: state = 'RECOVERING'
-            self.on_status({**payload, 'state':state, 'received_ts_ms':ts})
+            self._callback('on_status',self.on_status,{**payload, 'state':state, 'received_ts_ms':ts})
             return
         if self.upstream_state != 'RECEIVING' or self.upstream_ts is None or not 0 <= now_ms-self.upstream_ts <= self.max_lag_ms:
             self.counters['upstream_gated_events'] += 1
+            reason='not_receiving' if self.upstream_state!='RECEIVING' else 'heartbeat_stale'
+            self.counters['upstream_gated_'+reason]+=1
+            self.counters['upstream_gated_'+str(stream)]+=1
+            if 'first_upstream_gate_ts_ms' not in self.counters: self.counters['first_upstream_gate_ts_ms']=now_ms
+            self.counters['last_upstream_gate_ts_ms']=now_ms
             if self.ready or self.freshness: self._reset('upstream_timeout')
             return
         if stream not in {'depth', 'futures', 'spot', 'equity_quote'} or not isinstance(payload, dict):
@@ -322,7 +397,7 @@ class Subscriber:
 
     def _deliver(self, event, observed_now):
         started = time.monotonic()
-        self.on_event(event)
+        self._callback('on_event',self.on_event,event)
         elapsed = int((time.monotonic()-started)*1000)
         if elapsed >= self.counters['max_callback_ms']:
             self.counters['max_callback_ms']=elapsed
@@ -330,6 +405,14 @@ class Subscriber:
         if elapsed > self.max_lag_ms:
             self.counters['slow_callbacks'] += 1
             raise CallbackBudgetExceeded('Engine callback exceeded freshness budget; resync required')
+
+    def _receive(self):
+        try: return receive(self.sock)
+        except (ValueError,TypeError,struct.error,OverflowError) as exc:
+            self.counters['wire_decode_errors']+=1
+            self.counters['invalid_events']+=1
+            self._issue('wire_decode_'+type(exc).__name__,{})
+            raise
 
     def run(self):
         failures = 0
@@ -340,12 +423,12 @@ class Subscriber:
                 self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 self.sock.settimeout(max(1, self.max_lag_ms/1000))
                 self.sock.connect(self.path)
-                self.sock.sendall(encode(dict(schema_version=VERSION, event_type='subscribe')))
-                hello = receive(self.sock)
+                self.sock.sendall(encode(dict(schema_version=VERSION, event_type='subscribe',consumer='terminal')))
+                hello = self._receive()
                 if hello.get('event_type') != 'hello': raise ValueError('Missing IPC hello')
                 self.consume(hello)
                 while not self.stop_event.is_set():
-                    self.consume(receive(self.sock))
+                    self.consume(self._receive())
                     if self.ready:
                         self.on_status({'state':'RECEIVING'})
                         if valid_since is None: valid_since = time.monotonic()

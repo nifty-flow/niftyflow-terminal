@@ -237,7 +237,9 @@ def test_actual_emergency_acceptance_loop_requires_live_progress(monkeypatch,fre
     assert bool(remote.no_dhan_socket_owner.call_count) is inactive
     assert remote.HEALTH_DEADLINE.get() is None
     if fresh: assert service.live_evidence['parquet_new_parts'] and service.feed_state=='RECEIVING'
-    else: assert 'counters' in service.live_evidence['failure'] and clock[0]==5
+    else:
+        assert 'depth_observations' in {p['predicate'] for p in service.live_evidence['failed_predicates']}
+        assert clock[0]==5
 
 
 def test_emergency_worker_is_hard_bounded(monkeypatch):

@@ -101,9 +101,46 @@ def main():
             assert acquired == 1000 and p.health().get('publisher_drops',0) == 0
             checks.append('real_slow_consumer_isolated_with_bounded_queue')
         finally: slow.close(); p.stop()
+        # The validation subscriber must never backpressure the real terminal.
+        # Keep the all-consumer loss counter strict, while identifying its owner.
+        p=Publisher(path,capacity=10000); p.start()
+        terminal=Subscriber(path,lambda e:None,lambda r:None,lambda s:None)
+        slow=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        slow.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,1024); slow.settimeout(2)
+        try:
+            terminal.start()
+            slow.connect(str(path)); slow.sendall(encode(dict(schema_version=1,event_type='subscribe',consumer='validation_observer')))
+            receive(slow); until(lambda:p.health()['consumers']==2)
+            rows=[dict(price=100+i*.05,quantity=10,orders=1) for i in range(200)]
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline and not p.health().get('subscriber_drops_validation_observer',0):
+                observations(p)
+                for side in ('bid','ask'): p.publish('depth',dict(side=side,rows=rows),int(time.time()*1000),99,2)
+                time.sleep(.01)
+            until(lambda:p.health().get('subscriber_drops_validation_observer',0)==1)
+            for _ in range(20): observations(p); time.sleep(.02)
+            assert terminal.ready and terminal.counters['invalid_events']==0
+            health=p.health()
+            assert health.get('publisher_drops',0)==0 and health.get('subscriber_drops_terminal',0)==0
+            assert health['subscriber_drops']==1  # Observer loss remains fatal to deployment acceptance.
+            dropped=[r for r in health['recent_disconnects'] if r['reason']=='queue_full']
+            assert len(dropped)==1 and dropped[0]['consumer']=='validation_observer' and dropped[0]['pid']==os.getpid()
+            checks.append('slow_validation_observer_attributed_without_terminal_loss')
+        finally: slow.close(); terminal.stop(); p.stop()
         # Exercise the actual emergency observer against a private real socket.
         # Replace only its runuser launcher/path; no service or broker is used.
         from tools.ops import unified_deploy_remote as emergency
+        # Reap the entire launcher/observer process group on timeout.
+        child_code='import subprocess,sys,time; p=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"]); print(p.pid,flush=True); time.sleep(60)'
+        try: emergency.command([sys.executable,'-u','-c',child_code],isolated=True,timeout=.5)
+        except subprocess.TimeoutExpired as exc:
+            pid=int(exc.stdout.strip())
+            def exited():
+                info=Path('/proc')/str(pid)/'stat'
+                return not info.exists() or info.read_text().split(') ')[1].split()[0]=='Z'
+            until(exited)
+        else: raise AssertionError('Observer launcher did not time out')
+        checks.append('observer_timeout_reaps_child_process_group')
         p=Publisher(path); p.start(); finished=threading.Event()
         def produce():
             while not finished.is_set():

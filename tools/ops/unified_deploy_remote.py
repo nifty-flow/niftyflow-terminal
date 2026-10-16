@@ -12,6 +12,7 @@ try:
 except ImportError:  # Allows offline Windows contract tests; entry refuses Windows.
     fcntl = grp = pwd = None
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ import secrets
 import hashlib
 import socket
 import ipaddress
+import signal
 import subprocess
 import sys
 import time
@@ -49,10 +51,26 @@ def io_timeout(normal):
 
 
 def command(args, **kwargs):
+    isolated=kwargs.pop('isolated',False)
     normal=kwargs.pop('timeout',120)
     if HEALTH_DEADLINE.get() is not None: normal=min(normal,5)
     timeout=io_timeout(normal)
-    return subprocess.run(args,check=True,capture_output=True,text=True,timeout=timeout,**kwargs).stdout.strip()
+    if not isolated:
+        return subprocess.run(args,check=True,capture_output=True,text=True,timeout=timeout,**kwargs).stdout.strip()
+    # runuser has a Python child. Killing only runuser can orphan an observer
+    # which retains its socket and output pipes during the next attempt.
+    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+                          start_new_session=True,**kwargs) as process:
+        try: out,err=process.communicate(timeout=timeout)
+        except BaseException as exc:
+            try: os.killpg(process.pid,signal.SIGKILL)
+            except ProcessLookupError: pass
+            out,err=process.communicate()
+            if isinstance(exc,subprocess.TimeoutExpired):
+                exc.stdout=out; exc.stderr=err
+            raise
+        if process.returncode: raise subprocess.CalledProcessError(process.returncode,args,out,err)
+        return out.strip()
 
 
 def absolute(value):
@@ -577,50 +595,112 @@ def established_tls(pid):
     return len(connections)
 
 
+class IPCObservationError(ValueError):
+    def __init__(self,sample):
+        self.sample=sample
+        super().__init__('IPC predicates failed: '+json.dumps(sample.get('failed_predicates',[]),separators=(',',':')))
+
+
 def ipc_observation():
     """Observe real events independently of terminal HTTP. No broker imports."""
-    code='''import socket,struct,json,time,math
+    code='''import os
+os.nice(10)
+import socket,struct,json,time,math,datetime
+out=dict(counts={},stamps={},sides=[],equities=[],control={},ids={},predicates={},failed_predicates=[],phase='starting')
+class Rejected(Exception): pass
+def report():
+ out['reported_ts_ms']=int(time.time()*1000); print(json.dumps(out,separators=(',',':')),flush=True)
+def check(name,actual,required,valid):
+ out['predicates'][name]=dict(actual=actual,required=required,passed=bool(valid))
+ if not valid:
+  out['failed_predicates'].append(dict(predicate=name,actual=actual,required=required)); raise Rejected()
+report()
+end=time.monotonic()+2
 def read(s):
- def exact(n):
+ def exact(n,body=False):
   b=b''
   while len(b)<n:
-   v=s.recv(n-len(b))
-   if not v: raise ValueError('IPC EOF')
+   s.settimeout(max(.001,end-time.monotonic()))
+   try: v=s.recv(n-len(b))
+   except TimeoutError:
+    if b or body: check('frame_complete',len(b),n,False)
+    raise
+   if not v: check('frame_complete',len(b),n,False)
    b+=v
   return b
  n=struct.unpack('!I',exact(4))[0]
- if not 0<n<=1048576: raise ValueError('IPC size')
- return json.loads(exact(n))
-out=dict(counts={},stamps={},sides=[],equities=[],control={},ids={})
-with socket.socket(socket.AF_UNIX) as s:
- s.settimeout(2); s.connect('/run/niftyflow-feed/market.sock')
- b=json.dumps(dict(schema_version=1,event_type='subscribe')).encode()
- s.sendall(struct.pack('!I',len(b))+b)
- h=read(s); assert h['event_type']=='hello' and h['schema_version']==1
- end=time.monotonic()+2
- while time.monotonic()<end:
-  s.settimeout(max(.001,end-time.monotonic()))
-  try: e=read(s)
-  except TimeoutError: break
-  assert e['schema_version']==1 and e['epoch']==h['epoch']
-  k=e.get('stream'); p=e.get('payload',{})
-  if k=='control':
-   assert 0<=time.time()*1000-e['received_ts_ms']<=2500
-   out['control']=p; out['control_ts_ms']=e['received_ts_ms']; continue
-  if k not in ('depth','futures','spot','equity_quote'): continue
-  out['counts'][k]=out['counts'].get(k,0)+1
-  out['stamps'][k]=e['received_ts_ms']; out['ids'][k]=[e['security_id'],e['exchange_segment']]
-  assert 0<=time.time()*1000-e['received_ts_ms']<=2500
-  if k=='depth':
-   rows=p['rows']; assert p['side'] in ('bid','ask') and 1<=len(rows)<=200
-   assert all(math.isfinite(float(r['price'])) and float(r['price'])>=0 and float(r['quantity'])>=0 for r in rows)
-   assert any(float(r['price'])>0 and float(r['quantity'])>0 for r in rows)
-   if p['side'] not in out['sides']: out['sides'].append(p['side'])
-  elif k in ('futures','spot'):
-   px=float(p.get('LTP',p.get('ltp',0))); assert math.isfinite(px) and px>0
-  elif e['security_id'] not in out['equities']: out['equities'].append(e['security_id'])
-print(json.dumps(out))'''
-    return json.loads(command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-c',code],timeout=5))
+ check('frame_length',n,'1..1048576',0<n<=1048576)
+ raw=exact(n,True)
+ try: e=json.loads(raw)
+ except (ValueError,UnicodeDecodeError): check('frame_json','invalid encoding/JSON','valid JSON object',False)
+ check('event_object',type(e).__name__,'dict',isinstance(e,dict)); return e
+try:
+ with socket.socket(socket.AF_UNIX) as s:
+  out['phase']='connecting'
+  s.settimeout(2); s.connect('/run/niftyflow-feed/market.sock')
+  b=json.dumps(dict(schema_version=1,event_type='subscribe',consumer='validation_observer')).encode()
+  s.sendall(struct.pack('!I',len(b))+b)
+  h=read(s); check('hello',[h.get('event_type'),h.get('schema_version')],['hello',1],h.get('event_type')=='hello' and h.get('schema_version')==1)
+  check('hello_sequence',h.get('sequence'),'nonnegative integer',type(h.get('sequence'))==int and h['sequence']>=0)
+  seq=h['sequence']; end=time.monotonic()+2; out['phase']='observing'; report(); last_report=time.monotonic()
+  while time.monotonic()<end:
+   try: e=read(s)
+   except TimeoutError: break
+   check('schema',e.get('schema_version'),1,e.get('schema_version')==1)
+   check('epoch',e.get('epoch'),h.get('epoch'),bool(h.get('epoch')) and e.get('epoch')==h['epoch'])
+   check('sequence',e.get('sequence'),seq+1,e.get('sequence')==seq+1); seq=e['sequence']
+   k=e.get('stream'); p=e.get('payload',{})
+   check('stream',k,'control/depth/futures/spot/equity_quote',k in ('control','depth','futures','spot','equity_quote'))
+   check('payload',type(p).__name__,'dict',isinstance(p,dict))
+   ts=e.get('received_ts_ms'); check('timestamp_type',type(ts).__name__,'finite number',type(ts) in (int,float) and math.isfinite(ts))
+   age=time.time()*1000-ts; check('event_age_ms',age,'0..2500',0<=age<=2500)
+   day=datetime.datetime.fromtimestamp(ts/1000,datetime.timezone(datetime.timedelta(seconds=19800))).date().isoformat()
+   today=datetime.datetime.now(datetime.timezone(datetime.timedelta(seconds=19800))).date().isoformat()
+   check('session_date',e.get('session_date'),today,e.get('session_date')==day==today)
+   if k=='control': out['control']=p; out['control_ts_ms']=ts
+   else:
+    segment=dict(depth=2,futures=2,spot=0,equity_quote=1)[k]
+    check('instrument',[e.get('security_id'),e.get('exchange_segment')],['numeric ID',segment],str(e.get('security_id','')).isdigit() and e.get('exchange_segment')==segment)
+    out['counts'][k]=out['counts'].get(k,0)+1
+    out['stamps'][k]=ts; out['ids'][k]=[e['security_id'],e['exchange_segment']]
+    if k=='depth':
+     rows=p.get('rows'); check('depth_side',p.get('side'),'bid/ask',p.get('side') in ('bid','ask'))
+     check('depth_rows',len(rows) if isinstance(rows,list) else None,'1..200',isinstance(rows,list) and 1<=len(rows)<=200)
+     valid=all(isinstance(r,dict) and all(type(r.get(f)) in (int,float) and math.isfinite(r[f]) and r[f]>=0 for f in ('price','quantity','orders')) for r in rows)
+     check('depth_values',valid,'finite nonnegative price/quantity/orders',valid)
+     nonempty=any(r['price']>0 and r['quantity']>0 for r in rows); check('depth_nonempty',nonempty,True,nonempty)
+     if p['side'] not in out['sides']: out['sides'].append(p['side'])
+    elif k in ('futures','spot'):
+     try: px=float(p.get('LTP',p.get('ltp',0)))
+     except (TypeError,ValueError): check('price_positive','unparseable','finite >0',False)
+     check('price_positive',px,'finite >0',math.isfinite(px) and px>0)
+    elif e['security_id'] not in out['equities']: out['equities'].append(e['security_id'])
+   if time.monotonic()-last_report>=.5: report(); last_report=time.monotonic()
+  out['phase']='complete'
+except Rejected: out['phase']='rejected'
+except Exception as exc:
+ out['failed_predicates'].append(dict(predicate='observer_io_or_decode',actual=type(exc).__name__,required='complete valid frame')); out['phase']='rejected'
+report()'''
+    try:
+        raw=command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-I','-S','-B','-c',code],timeout=5,isolated=True)
+    except (subprocess.TimeoutExpired,subprocess.CalledProcessError) as exc:
+        raw=getattr(exc,'stdout',None) or ''
+        if isinstance(raw,bytes): raw=raw.decode('utf-8',errors='replace')
+        sample=observer_result(raw)
+        sample.setdefault('failed_predicates',[]).append(dict(predicate='observer_process',actual=type(exc).__name__,required='complete within 5 seconds'))
+        raise IPCObservationError(sample) from None
+    sample=observer_result(raw)
+    if sample.get('phase')!='complete' or sample.get('failed_predicates'): raise IPCObservationError(sample)
+    return sample
+
+
+def observer_result(raw):
+    for line in reversed(raw.splitlines()):
+        try:
+            value=json.loads(line)
+            if isinstance(value,dict): return value
+        except ValueError: pass
+    return dict(phase='no_report',failed_predicates=[dict(predicate='observer_report',actual='missing',required='structured JSON')])
 
 
 def collector_errors(since):
@@ -977,16 +1057,19 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
                     if self.keep_terminal: self.verify_preserved_terminal({})
                     self.validation_progress('ipc_observation')
                     sample=ipc_observation()
-                    self.validation_progress('terminal_health',acquisition=dict(counts=sample.get('counts',{}),
+                    self.live_evidence['ipc_probe']=sample
+                    self.validation_progress('terminal_health',acquisition=dict(observed_at=time.time(),counts=sample.get('counts',{}),
                         stamps=sample.get('stamps',{}),control_state=sample.get('control',{}).get('state'),
                         counters=sample.get('control',{}).get('collector',{})))
                     health=get_json('/health')
                     local=health.get('local_feed',{})
-                    self.validation_progress('terminal_market_state',terminal=dict(ready=local.get('ready'),
+                    self.validation_progress('terminal_market_state',terminal=dict(observed_at=time.time(),ready=local.get('ready'),
                         upstream_state=local.get('upstream_state'),source_timestamps_ms=local.get('source_timestamps_ms'),
                         slow_callbacks=local.get('slow_callbacks',0),max_callback_ms=local.get('max_callback_ms',0),
-                        invalid_events=local.get('invalid_events',0),upstream_gated_events=local.get('upstream_gated_events',0)))
-                    validate_live_sample(sample,health,get_json('/api/market-state'))
+                        invalid_events=local.get('invalid_events',0),upstream_gated_events=local.get('upstream_gated_events',0),
+                        diagnostics={k:v for k,v in local.items() if k.startswith(('invalid_','wire_','callback_','upstream_gated_')) or
+                                     k in ('last_rejection','first_upstream_gate_ts_ms','last_upstream_gate_ts_ms','gaps','reconnects','last_lag_ms')}))
+                    self.live_evidence['live_predicates']=validate_live_sample(sample,health,get_json('/api/market-state'))
                     self.validation_progress('authentication_and_contract')
                     logs=collector_errors(self.started)
                     if not logs['auth_ok'] or not logs['resolved'] or logs['retries']>3:
@@ -1001,10 +1084,11 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
                              'import sys,pyarrow.parquet as p; assert all(p.ParquetFile(f).metadata.num_rows>0 for f in sys.argv[1:])',*new_files],timeout=5)
                     self.validation_progress('final_freshness')
                     sample=ipc_observation()
-                    validate_live_sample(sample,get_json('/health'),get_json('/api/market-state'))
+                    self.live_evidence['ipc_probe']=sample
+                    self.live_evidence['live_predicates']=validate_live_sample(sample,get_json('/health'),get_json('/api/market-state'))
                     if sample['ids']['futures']!=[logs['futures_id'],2] or time.monotonic()>=deadline:
                         raise ValueError('Final live contract/deadline check failed')
-                    for key in ('failure','failure_kind','rejected_phase'):
+                    for key in ('failure','failure_kind','rejected_phase','failed_predicates'):
                         self.live_evidence.pop(key,None)
                     self.validation_progress('accepted',ipc=sample,logs=logs,pid=current['pid'],parquet_new_parts=True,
                                              established_tls_connections=connections)
@@ -1012,6 +1096,16 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
                     return True
                 except (OSError,ValueError,subprocess.SubprocessError) as exc:
                     last_error=public_error(exc)
+                    if isinstance(exc,IPCObservationError):
+                        self.live_evidence['ipc_probe']=exc.sample
+                        self.live_evidence['failed_predicates']=exc.sample.get('failed_predicates',[])
+                    if isinstance(exc,LivePredicateError):
+                        self.live_evidence['live_predicates']=exc.predicates
+                        self.live_evidence['failed_predicates']=exc.failed
+                    rejections=self.live_evidence.setdefault('rejections',[])
+                    rejections.append(dict(attempt=self.live_evidence['attempts'],phase=self.live_evidence.get('phase'),
+                        observed_at=time.time(),failed_predicates=self.live_evidence.get('failed_predicates',[]),failure=last_error))
+                    del rejections[:-128]
                     self.validation_progress('rejected',failure=last_error,failure_kind='predicate_rejection',
                                              rejected_phase=self.live_evidence.get('phase'))
                     time.sleep(min(2,max(0,deadline-time.monotonic())))
@@ -1020,32 +1114,57 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
         finally: HEALTH_DEADLINE.reset(token)
 
 
-def validate_live_sample(sample,health,market):
-    if validate_health(health)!='RECEIVING' or health.get('market_open') is not True:
-        raise ValueError('Emergency requires actual market-open readiness')
-    local=health.get('local_feed',{})
-    if any(local.get(k,0) for k in ('slow_callbacks','invalid_events','subscriber_drops')) or local.get('max_callback_ms',0)>2500:
-        raise ValueError('Terminal callback budget or event-integrity violation')
-    if any(sample['counts'].get(k,0)<2 for k in ('depth','futures','spot')):
-        raise ValueError('Live market counters did not increase')
-    if set(sample['sides'])!={'bid','ask'}: raise ValueError('Missing valid paired depth sides')
-    control=sample.get('control',{})
-    metrics=control.get('collector',{})
-    if control.get('state')!='RECEIVING' or metrics.get('equity_fresh_count')!=50:
-        raise ValueError('Full constituent coverage not established')
-    if not sample['counts'].get('equity_quote') or len(metrics.get('equity_ages_ms',{}))!=50:
-        raise ValueError('Constituent subscriptions not confirmed')
-    if any(not isinstance(age,(int,float)) or not 0<=age<=120000 for age in metrics['equity_ages_ms'].values()):
-        raise ValueError('Constituent freshness invalid')
-    if any(metrics.get(key,0) for key in ('publisher_drops','subscriber_drops','equity_writer_errors','equity_writer_drops')):
-        raise ValueError('Collector reports data loss/writer errors')
-    if sample['ids'].get('spot')!=['13',0] or sample['ids'].get('futures')!=sample['ids'].get('depth'):
-        raise ValueError('Resolved index/futures feed identity mismatch')
-    now=time.time()*1000
+def live_predicates(sample,health,market):
+    """Evaluate every gate, retaining actual values rather than first-failure text."""
+    checks=[]; local=health.get('local_feed',{}); control=sample.get('control',{})
+    metrics=control.get('collector',{}); now=time.time()*1000
+    def check(name,value,required,passed):
+        checks.append(dict(predicate=name,actual=value,required=required,passed=bool(passed)))
+    def fresh(name,stamp):
+        age=now-stamp if type(stamp) in (int,float) else None
+        check(name,age,'0..2500 ms',age is not None and math.isfinite(age) and 0<=age<=2500)
+    for name,value,required in [('feed_source',health.get('feed_source'),'local'),
+        ('market_open',health.get('market_open'),True),('terminal_ready',local.get('ready'),True),
+        ('terminal_upstream',local.get('upstream_state'),'RECEIVING'),('collector_control',control.get('state'),'RECEIVING')]:
+        check(name,value,required,value is required if isinstance(required,bool) else value==required)
+    fresh('terminal_heartbeat_age_ms',local.get('upstream_ts_ms'))
     for stream in ('depth','futures','spot'):
-        if not 0<=now-sample['stamps'].get(stream,0)<=2500: raise ValueError('IPC data stale')
-    if not isinstance(market,dict) or not market.get('timestamp_ms') or not 0<=now-market['timestamp_ms']<=2500:
-        raise ValueError('Terminal market-state API is stale')
+        count=sample.get('counts',{}).get(stream,0)
+        check(stream+'_observations',count,'>=2',type(count)==int and count>=2)
+        fresh('terminal_'+stream+'_age_ms',local.get('source_timestamps_ms',{}).get(stream))
+        fresh('ipc_'+stream+'_age_ms',sample.get('stamps',{}).get(stream))
+    check('depth_sides',sample.get('sides'),['bid','ask'],set(sample.get('sides',[]))=={'bid','ask'})
+    for key in ('slow_callbacks','invalid_events','callback_errors','subscriber_drops'):
+        check('terminal_'+key,local.get(key,0),0,local.get(key,0)==0)
+    maximum=local.get('max_callback_ms',0)
+    check('terminal_max_callback_ms',maximum,'0..2500',type(maximum) in (int,float) and 0<=maximum<=2500)
+    for key in ('publisher_drops','invalid_events','subscriber_drops','subscriber_send_timeouts','equity_writer_errors','equity_writer_drops'):
+        check('collector_'+key,metrics.get(key,0),0,metrics.get(key,0)==0)
+    check('constituent_fresh_count',metrics.get('equity_fresh_count'),50,metrics.get('equity_fresh_count')==50)
+    ages=metrics.get('equity_ages_ms',{})
+    check('constituent_age_count',len(ages),50,len(ages)==50)
+    valid=all(type(age) in (int,float) and math.isfinite(age) and 0<=age<=120000 for age in ages.values())
+    check('constituent_ages_ms',ages,'all 0..120000',valid)
+    count=sample.get('counts',{}).get('equity_quote',0)
+    check('constituent_observations',count,'>=1',type(count)==int and count>=1)
+    ids=sample.get('ids',{})
+    check('spot_identity',ids.get('spot'),['13',0],ids.get('spot')==['13',0])
+    check('depth_futures_identity',ids.get('depth'),ids.get('futures'),bool(ids.get('depth')) and ids.get('depth')==ids.get('futures'))
+    fresh('market_state_age_ms',market.get('timestamp_ms') if isinstance(market,dict) else None)
+    return checks
+
+
+class LivePredicateError(ValueError):
+    def __init__(self,predicates):
+        self.predicates=predicates
+        self.failed=[p for p in predicates if not p['passed']]
+        super().__init__('Live data loss / callback budget / readiness predicates: '+json.dumps(self.failed,separators=(',',':')))
+
+
+def validate_live_sample(sample,health,market):
+    predicates=live_predicates(sample,health,market)
+    if any(not p['passed'] for p in predicates): raise LivePredicateError(predicates)
+    return predicates
 
 
 def preserve_terminal(plan, evidence):
