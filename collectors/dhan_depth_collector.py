@@ -55,6 +55,8 @@ if not EQUITY_ROOT.is_absolute():
 EQUITY_WRITER = EquityWriter(EQUITY_ROOT)
 EQUITY_QUOTES = None
 EQUITY_THREAD = None
+EQUITY_WRITER_STOP = threading.Event()
+PARQUET_WRITER_THREADS = []
 IPC_PUBLISHER = None
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
 UNIFIED_RETRY = None
@@ -68,6 +70,8 @@ def publish_local(stream, payload, received_at, security_id=None, segment=None, 
 
 
 def ipc_monitor():
+    last_report=None
+    last_report_at=0.0
     while not STOP_EVENT.wait(1):
         if IPC_PUBLISHER is None:
             continue
@@ -85,9 +89,17 @@ def ipc_monitor():
         publish_local("control", {"state": "RECEIVING" if fresh else "STALE", "reason": str(reason),
                                   "collector": metrics}, now_ist())
         coverage_low = UNIFIED_EQUITIES and EQUITY_QUOTES is not None and metrics.get("equity_fresh_count", 0) != 50
-        if SESSION_ACTIVE.is_set() and (not fresh or coverage_low or metrics.get("publisher_drops")
-                                       or metrics.get("subscriber_drops") or EQUITY_WRITER.errors):
-            send_throttled_error("unified-ipc-health", "Unified feed/IPC health degraded; inspect local counters")
+        signature=(fresh,coverage_low,metrics.get('publisher_drops',0),metrics.get('subscriber_drops',0),
+                   EQUITY_WRITER.errors,EQUITY_WRITER.drops)
+        unhealthy=not fresh or coverage_low or any(signature[2:])
+        if SESSION_ACTIVE.is_set() and unhealthy and (signature!=last_report or
+                time.monotonic()-last_report_at>=ERROR_ALERT_COOLDOWN_SECONDS):
+            send_throttled_error('unified-ipc-health',
+                f'Unified health: acquisition={"FRESH" if fresh else "STALE"} reason={reason}; '
+                f'constituent_coverage_low={coverage_low}; publisher_drops_total={signature[2]}; '
+                f'subscriber_drops_total={signature[3]} (downstream delivery); '
+                f'equity_writer_errors={signature[4]} drops={signature[5]}')
+            last_report,last_report_at=signature,time.monotonic()
 
 # Dhan publishes the instrument master with current Security IDs.  We use it
 # to resolve the nearest active index-futures contract each trading day so
@@ -4382,8 +4394,11 @@ def shutdown():
     STOP_EVENT.set()
     SESSION_STOP_EVENT.set()
     SESSION_ACTIVE.clear()
-    close_active_feeds()
+    stop_session_feeds()
+    with SESSION_FEED_THREADS_LOCK:
+        producer_unfinished=[thread.name for thread in SESSION_FEED_THREADS if thread.is_alive()]
     FORCE_FLUSH_EVENT.set()
+    EQUITY_WRITER_STOP.set()
     if EQUITY_THREAD is not None:
         EQUITY_THREAD.join(timeout=30)
         logger.info("Equity writer shutdown: pending=%s drops=%s errors=%s alive=%s",
@@ -4407,6 +4422,16 @@ def shutdown():
             )
         except Exception:
             pass
+    # Sentinels flush pending current buckets. Daemon threads must finish while
+    # the process still owns its singleton lock; otherwise those rows vanish.
+    deadline=time.monotonic()+20
+    for thread in PARQUET_WRITER_THREADS:
+        thread.join(timeout=max(0,deadline-time.monotonic()))
+    unfinished=producer_unfinished+[thread.name for thread in PARQUET_WRITER_THREADS if thread.is_alive()]
+    if EQUITY_THREAD is not None and EQUITY_THREAD.is_alive(): unfinished.append(EQUITY_THREAD.name)
+    if unfinished:
+        raise RuntimeError('Parquet shutdown drain incomplete: '+','.join(unfinished))
+    logger.info('All core Parquet writers drained before singleton lock release')
 
 
 # ============================================================
@@ -4573,6 +4598,7 @@ def log_startup_status():
 
 
 def start_background_threads():
+    global PARQUET_WRITER_THREADS
     global IPC_PUBLISHER, EQUITY_THREAD
     if os.getenv("UNIFIED_IPC_ENABLED", "0") == "1":
         try:
@@ -4621,11 +4647,12 @@ def start_background_threads():
     ]
 
     if UNIFIED_EQUITIES:
-        EQUITY_THREAD = threading.Thread(target=EQUITY_WRITER.run, args=(STOP_EVENT,),
+        EQUITY_THREAD = threading.Thread(target=EQUITY_WRITER.run, args=(EQUITY_WRITER_STOP,),
                                          name="equity-writer", daemon=True)
         writer_threads.append(EQUITY_THREAD)
     if IPC_PUBLISHER is not None:
         writer_threads.append(threading.Thread(target=ipc_monitor, name="ipc-monitor", daemon=True))
+    PARQUET_WRITER_THREADS=writer_threads[:4]
     for thread in writer_threads:
         thread.start()
 

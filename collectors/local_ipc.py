@@ -196,6 +196,10 @@ class Publisher:
             self.path.unlink()
 
 
+class CallbackBudgetExceeded(ValueError):
+    """A slow engine callback is a consumer fault, not malformed wire data."""
+
+
 class Subscriber:
     def __init__(self, path, on_event, on_reset, on_status, max_lag_ms=2500):
         self.path = str(path)
@@ -231,6 +235,9 @@ class Subscriber:
     def consume(self, event, now_ms=None):
         try:
             return self._consume(event, now_ms)
+        except CallbackBudgetExceeded:
+            self._reset('callback_budget')
+            raise
         except (ValueError, KeyError, TypeError, OverflowError):
             self.counters['invalid_events'] += 1
             self._reset('invalid_or_gap')
@@ -265,7 +272,7 @@ class Subscriber:
             if state != 'RECEIVING' and (self.ready or self.freshness): self._reset('upstream')
             self.upstream_state, self.upstream_ts = state, ts
             if state == 'RECEIVING' and not self.ready: state = 'RECOVERING'
-            self.on_status({**payload, 'state':state})
+            self.on_status({**payload, 'state':state, 'received_ts_ms':ts})
             return
         if self.upstream_state != 'RECEIVING' or self.upstream_ts is None or not 0 <= now_ms-self.upstream_ts <= self.max_lag_ms:
             self.counters['upstream_gated_events'] += 1
@@ -317,10 +324,12 @@ class Subscriber:
         started = time.monotonic()
         self.on_event(event)
         elapsed = int((time.monotonic()-started)*1000)
-        self.counters['max_callback_ms'] = max(self.counters['max_callback_ms'], elapsed)
+        if elapsed >= self.counters['max_callback_ms']:
+            self.counters['max_callback_ms']=elapsed
+            self.counters['max_callback_stream']=event['stream']
         if elapsed > self.max_lag_ms:
             self.counters['slow_callbacks'] += 1
-            raise ValueError('Engine callback exceeded freshness budget; resync required')
+            raise CallbackBudgetExceeded('Engine callback exceeded freshness budget; resync required')
 
     def run(self):
         failures = 0

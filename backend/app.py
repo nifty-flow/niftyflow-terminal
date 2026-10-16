@@ -338,7 +338,8 @@ def reset_local_state(reason: str) -> None:
         event_engine = NIFTYFlowEventEngineV1(event_engine.config)
         liquidity_zone_engine = LiquidityZoneEngineV1(liquidity_zone_engine.config)
         feature_engine = UnifiedFeatureEngineV1(feature_engine.config)
-        if amt_context_engine.chart_bars().get('last_input_ts_ms') is not None:
+        if (amt_context_engine.chart_bars().get('last_input_ts_ms') is not None or
+                amt_context_engine.health().get('previous_session_available')):
             local_amt_previous_engine = amt_context_engine
         amt_context_engine = AMTContextEngineV1(amt_context_engine.config)
         local_amt_needs_recovery = True
@@ -421,6 +422,10 @@ def combined_health_snapshot() -> dict[str, Any]:
         base["local_feed"] = dict(sub.counters, ready=sub.ready, session_date=sub.session,
                                   upstream_state=sub.upstream_state, upstream_ts_ms=sub.upstream_ts,
                                   source_timestamps_ms=dict(sub.freshness), collector=adapter.collector_health)
+        observed=getattr(adapter,'collector_health_ts_ms',None)
+        base['local_feed'].update(collector_observed_ts_ms=observed,
+            collector_metrics_current=observed is not None and sub.upstream_ts==observed and
+                                      0<=time.time()*1000-observed<=sub.max_lag_ms)
     return base
 
 
@@ -532,7 +537,7 @@ def on_futures(response: dict[str, Any]) -> None:
             root = Path(os.getenv("AMT_HISTORICAL_FUTURES_ROOT", str(Path(os.getenv(
                 "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty")))/"futures_full")))
             amt_context_engine, recovery = recover_local_amt(amt_context_engine.config, root,
-                int(response["__replay_timestamp_ms"]), local_amt_previous_engine)
+                int(response["__replay_timestamp_ms"]), local_amt_previous_engine, allow_archive=False)
             local_amt_needs_recovery = False
             with state.lock:
                 state.health['local_amt_recovery'] = recovery
@@ -640,6 +645,27 @@ def on_spot(response: dict[str, Any]) -> None:
     schedule_broadcast(combined_health_snapshot())
 
 
+def prepare_local_amt() -> None:
+    """Cold archive work finishes before subscribing; never hold up IPC reads."""
+    global amt_context_engine, local_amt_previous_engine
+    cutoff_ms=int(time.time()*1000)
+    started=time.monotonic()
+    root=Path(os.getenv('AMT_HISTORICAL_FUTURES_ROOT',str(Path(os.getenv(
+        'NIFTY_DATA_ROOT',str(BASE_DIR.parent/'data'/'nifty')))/'futures_full')))
+    try:
+        amt_context_engine,recovery=recover_local_amt(amt_context_engine.config,root,cutoff_ms,
+                                                      local_amt_previous_engine)
+        local_amt_previous_engine=amt_context_engine
+    except Exception as exc:
+        recovery={'status':'FAILED','reason':type(exc).__name__,'cutoff_ms':cutoff_ms}
+        logger.exception('Local AMT preparation failed; context remains partial')
+    recovery['elapsed_ms']=int((time.monotonic()-started)*1000)
+    with state.lock:
+        state.health['local_amt_recovery']=recovery
+        state.health['local_amt_preparation']=recovery
+    logger.info('Local AMT preparation before IPC subscription: %s',recovery)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global main_loop, adapter, broadcaster
@@ -654,6 +680,8 @@ async def lifespan(app: FastAPI):
         state.health["market_open_time"] = MARKET_OPEN.strftime("%H:%M")
         state.health["market_close_time"] = MARKET_CLOSE.strftime("%H:%M")
 
+    if FEED_SOURCE == 'local':
+        prepare_local_amt()
     try:
         adapter = create_adapter(
             source=FEED_SOURCE,

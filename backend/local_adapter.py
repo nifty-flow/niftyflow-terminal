@@ -28,6 +28,7 @@ class LocalAdapter:
         self.on_depth, self.on_futures, self.on_spot = on_depth, on_futures, on_spot
         self.on_status = on_status
         self.collector_health = {}
+        self.collector_health_ts_ms = None
         self.last_status = None
         self.subscriber = Subscriber(os.getenv('NIFTYFLOW_IPC_PATH', '/run/niftyflow-feed/market.sock'),
                                      self.on_event, on_reset, self.status)
@@ -35,6 +36,7 @@ class LocalAdapter:
     def status(self, payload):
         if 'collector' in payload:
             self.collector_health = dict(payload['collector'])
+            self.collector_health_ts_ms = payload.get('received_ts_ms')
         state = payload.get('state', 'DISCONNECTED').lower()
         if state == self.last_status: return
         self.last_status = state

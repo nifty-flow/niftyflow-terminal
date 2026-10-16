@@ -143,6 +143,13 @@ not change the writer interval. A successful result is `EMERGENCY_LIVE_VERIFIED`
 with `live_dhan_verified=true` and persisted evidence. Service activity, a
 `MARKET_CLOSED` result or control heartbeats alone cannot pass.
 
+The [16 October live-validation investigation](EMERGENCY_LIVE_VALIDATION_INCIDENT_2026-10-16.md)
+documents the degraded attempt. Updated workers reserve five of the 420 seconds
+for reporting and retain a protected `live-validation-progress.json` beside their
+transaction. Freshness and zero-loss checks are unchanged. A used failed ticket
+and the resulting inactive collector baseline require separate operator recovery
+planning; `--emergency-resume` is only for unused PREVALIDATED staging.
+
 Acceptance requires the target collector revision and unique original lock owner,
 at least two established TLS connections owned by it, valid fresh IPC observations
 from **both** acquisition feeds, multiple depth/futures/spot updates, nonempty

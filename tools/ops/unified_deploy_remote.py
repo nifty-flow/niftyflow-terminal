@@ -34,6 +34,7 @@ HEALTH_DEADLINE = ContextVar('health_deadline', default=None)
 EMERGENCY_FAILURE_SECONDS = 60
 EMERGENCY_ACCEPTANCE_SECONDS = 420
 EMERGENCY_APPROVAL_SECONDS = 300
+VALIDATION_REPORT_SECONDS = 5
 
 
 def io_timeout(normal):
@@ -707,6 +708,23 @@ class EmergencyServices(ManagedServices):
         super().__init__(plan,settings,rendered)
         self.evidence=evidence; self.keep_terminal=keep_terminal
         self.started=time.time(); self.before=parquet_inventory(settings)
+        self.progress_path=self.rendered.parent/'live-validation-progress.json'
+
+    def validation_progress(self,phase,**details):
+        self.live_evidence.update(phase=phase,observed_at=time.time(),**details)
+        path=getattr(self,'progress_path',None)
+        if path is not None:
+            save(path,dict(revision=self.plan['revision'],**self.live_evidence))
+
+    def retained_validation_progress(self):
+        path=getattr(self,'progress_path',None)
+        if path is not None and path.exists():
+            try:
+                if path.stat().st_size>2*1024*1024: return {}
+                result=json.loads(path.read_text())
+                if result.get('revision')==self.plan['revision']: return result
+            except (OSError,ValueError): pass
+        return {}
 
     def emergency_precheck(self):
         require_emergency_window()
@@ -773,49 +791,86 @@ ok=s._live_until(r['deadline'])
 print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
 '''
         request=dict(plan=self.plan,settings=self.settings,rendered=str(self.rendered),evidence=self.evidence,
-                     keep_terminal=self.keep_terminal,started=self.started,before=self.before,deadline=deadline)
+                     keep_terminal=self.keep_terminal,started=self.started,before=self.before,
+                     deadline=deadline-VALIDATION_REPORT_SECONDS)
         try:
             response=subprocess.run([sys.executable,'-B','-c',worker],input=json.dumps(request),
                 capture_output=True,text=True,check=True,timeout=max(.001,deadline-time.monotonic()))
             result=json.loads(response.stdout); self.live_evidence=result['evidence']
             if result.get('accepted') is True and time.monotonic()<deadline:
                 self.feed_state='RECEIVING'; return True
-        except (OSError,ValueError,subprocess.SubprocessError):
-            self.live_evidence=dict(failure='Live validation worker failed or exceeded hard deadline',
-                                    timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
+            if result.get('accepted') is True:
+                self.live_evidence.update(failure='Validation result arrived after hard deadline',failure_kind='late_result')
+        except subprocess.TimeoutExpired:
+            self.live_evidence=self.retained_validation_progress()
+            self.live_evidence.update(failure='Live validation worker exceeded hard deadline',failure_kind='hard_timeout',
+                                     timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
+        except subprocess.CalledProcessError as exc:
+            self.live_evidence=self.retained_validation_progress()
+            self.live_evidence.update(failure='Live validation worker exited unsuccessfully',failure_kind='worker_exit',
+                worker_exit_code=exc.returncode,worker_stderr=redact_logs(str(exc.stderr or ''))[-1000:],
+                timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            self.live_evidence=self.retained_validation_progress()
+            self.live_evidence.update(failure=public_error(exc),failure_kind='worker_protocol',
+                                     timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
         return False
 
     def _live_until(self,deadline):
         token=HEALTH_DEADLINE.set(deadline)
         last_error='No live acceptance sample'
+        self.live_evidence=dict(attempts=0,timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
         try:
             while time.monotonic()<deadline:
                 try:
+                    self.live_evidence['attempts']+=1
+                    self.validation_progress('collector_identity')
                     current=collector_identity(self.plan,self.plan['revision'])
+                    self.validation_progress('upstream_connections')
                     connections=established_tls(current['pid'])
                     if connections<2: raise ValueError('Both acquisition connections are not established')
                     if self.keep_terminal: self.verify_preserved_terminal({})
+                    self.validation_progress('ipc_observation')
                     sample=ipc_observation()
+                    self.validation_progress('terminal_health',acquisition=dict(counts=sample.get('counts',{}),
+                        stamps=sample.get('stamps',{}),control_state=sample.get('control',{}).get('state'),
+                        counters=sample.get('control',{}).get('collector',{})))
                     health=get_json('/health')
+                    local=health.get('local_feed',{})
+                    self.validation_progress('terminal_market_state',terminal=dict(ready=local.get('ready'),
+                        upstream_state=local.get('upstream_state'),source_timestamps_ms=local.get('source_timestamps_ms'),
+                        slow_callbacks=local.get('slow_callbacks',0),max_callback_ms=local.get('max_callback_ms',0),
+                        invalid_events=local.get('invalid_events',0),upstream_gated_events=local.get('upstream_gated_events',0)))
                     validate_live_sample(sample,health,get_json('/api/market-state'))
+                    self.validation_progress('authentication_and_contract')
                     logs=collector_errors(self.started)
                     if not logs['auth_ok'] or not logs['resolved'] or logs['retries']>3:
                         raise ValueError('Daily auth/resolution not confirmed or reconnect/rate-limit loop')
                     if sample['ids']['futures']!=[logs['futures_id'],2]:
                         raise ValueError('Live futures ID differs from resolved active contract')
+                    self.validation_progress('parquet_progress')
                     after=parquet_inventory(self.settings)
                     if not parquet_advanced(self.before,after): raise ValueError('Waiting for new depth/futures/spot Parquet parts')
                     new_files=[next(path for path in files if path not in self.before[kind]) for kind,files in after.items()]
                     command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',self.plan['collector_venv']+'/bin/python','-c',
                              'import sys,pyarrow.parquet as p; assert all(p.ParquetFile(f).metadata.num_rows>0 for f in sys.argv[1:])',*new_files],timeout=5)
-                    self.live_evidence=dict(ipc=sample,logs=logs,pid=current['pid'],parquet_new_parts=True,
-                                            established_tls_connections=connections,observed_at=time.time())
+                    self.validation_progress('final_freshness')
+                    sample=ipc_observation()
+                    validate_live_sample(sample,get_json('/health'),get_json('/api/market-state'))
+                    if sample['ids']['futures']!=[logs['futures_id'],2] or time.monotonic()>=deadline:
+                        raise ValueError('Final live contract/deadline check failed')
+                    for key in ('failure','failure_kind','rejected_phase'):
+                        self.live_evidence.pop(key,None)
+                    self.validation_progress('accepted',ipc=sample,logs=logs,pid=current['pid'],parquet_new_parts=True,
+                                             established_tls_connections=connections)
                     self.feed_state='RECEIVING'
                     return True
                 except (OSError,ValueError,subprocess.SubprocessError) as exc:
                     last_error=public_error(exc)
+                    self.validation_progress('rejected',failure=last_error,failure_kind='predicate_rejection',
+                                             rejected_phase=self.live_evidence.get('phase'))
                     time.sleep(min(2,max(0,deadline-time.monotonic())))
-            self.live_evidence=dict(failure=last_error,timeout_seconds=EMERGENCY_ACCEPTANCE_SECONDS)
+            self.validation_progress('deadline',failure=last_error,failure_kind='predicate_deadline')
             return False
         finally: HEALTH_DEADLINE.reset(token)
 
@@ -931,7 +986,7 @@ def activate_emergency(request,settings,template,state):
 
 
 def redact_logs(text):
-    text=re.sub(r'https?://\S+','[URL REDACTED]',text)
+    text=re.sub(r'(?:https?|wss?)://\S+','[URL REDACTED]',text)
     text=re.sub(r'(?i)(bearer\s+)\S+',r'\1[REDACTED]',text)
     return re.sub(r'''(?i)((?:access[_-]?token|token|client[_-]?id|pin|totp[_-]?secret|chat[_-]?id)["']?\s*[=:]\s*)[^\s,;]+''',r'\1[REDACTED]',text)
 
