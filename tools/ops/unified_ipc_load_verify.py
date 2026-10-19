@@ -1,5 +1,6 @@
 """Private synthetic IPC load test. No broker imports, credentials or services."""
 from collections import Counter
+import json
 from pathlib import Path
 import socket
 import threading
@@ -11,6 +12,26 @@ from backend.engine import OrderBookEngine, TradeEngine
 from backend.feature_engine import UnifiedFeatureEngineV1
 from backend.amt_context_engine import AMTContextConfig
 from backend.local_amt_recovery import recover_local_amt
+
+
+def require_load_acceptance(terminal,health,forced,pauses,equities,delivered,generations):
+    """Snapshot each predicate before cleanup changes readiness/counters."""
+    counters=dict(terminal.counters); now=int(time.time()*1000)
+    predicates=dict(forced_disconnect=forced,slow_consumer_exercised=bool(pauses),terminal_ready=terminal.ready,
+        equity_coverage=len(equities)==50,reconnected=counters.get('reconnects',0)>=1 and 'disconnect_or_gap' in generations,
+        fresh_core=all(0<=now-terminal.freshness.get(k,0)<=terminal.max_lag_ms for k in ('depth','futures','spot')),
+        publisher_drops=health.get('publisher_drops',0)==0,terminal_drops=health.get('subscriber_drops_terminal',0)==0,
+        observer_drops=health.get('subscriber_drops_validation_observer',0)==1,
+        read_ahead_exercised=counters.get('processing_queue_high_water',0)>1,
+        callback_latency=counters.get('max_callback_ms',0)<=terminal.max_lag_ms)
+    for key in ('invalid_events','processing_overflows','gaps','callback_errors','slow_callbacks'):
+        predicates[key]=counters.get(key,0)==0
+    for key in ('depth','futures','spot','equity_quote'): predicates['delivered_'+key]=delivered[key]>10
+    failed=[name for name,passed in predicates.items() if not passed]
+    if failed:
+        raise AssertionError('IPC load acceptance: '+json.dumps(dict(failed=failed,predicates=predicates,
+            forced=forced,pauses=bool(pauses),ready=terminal.ready,equity_coverage=len(equities),
+            delivered=dict(delivered),terminal=counters,publisher=health,reset_reasons=list(generations)),sort_keys=True))
 
 
 def run_load(path,acquire=lambda *args:None,seconds=6,burst_equities=False):
@@ -29,6 +50,7 @@ def run_load(path,acquire=lambda *args:None,seconds=6,burst_equities=False):
     failures=[]; finished=threading.Event(); reset_count=[0]; needs_recovery=[True]
     def reset(reason):
         reset_count[0]+=1; generations.append(reason)
+        equities.clear()  # Coverage must be rebuilt on the current connection.
         engines['book']=OrderBookEngine(99); engines['trade']=TradeEngine(); engines['feature']=UnifiedFeatureEngineV1()
         needs_recovery[0]=True
     def depth(side,rows,ts):
@@ -100,28 +122,31 @@ def run_load(path,acquire=lambda *args:None,seconds=6,burst_equities=False):
             probe.sendall(encode(dict(schema_version=1,event_type='inspect')))
             assert receive(probe)['event_type']=='hello' and probe.recv(1)==b''
         deadline=time.monotonic()+seconds
-        forced=False
-        while time.monotonic()<deadline and not failures:
+        forced=False; recovery_deadline=deadline
+        while not failures:
+            now=time.monotonic()
+            recovered=terminal.ready and terminal.counters['reconnects']>=1 and len(equities)==50
+            # The driver may be scheduled late. Give the deliberate disconnect
+            # its own bounded recovery window while continuing real traffic.
+            # Never retry the test or forgive cumulative integrity failures.
+            if now>=deadline and (not forced or recovered or now>=recovery_deadline): break
             if not forced and time.monotonic()-started>2.5 and terminal.ready:
-                assert terminal.counters['invalid_events']==terminal.counters['processing_overflows']==terminal.counters['gaps']==0
-                assert publisher.health().get('subscriber_drops_terminal',0)==0
+                assert terminal.counters['invalid_events']==terminal.counters['processing_overflows']==terminal.counters['gaps']==0, (
+                    'IPC pre-disconnect integrity: '+json.dumps(dict(terminal=dict(terminal.counters),publisher=publisher.health())))
+                assert publisher.health().get('subscriber_drops_terminal',0)==0, (
+                    'IPC pre-disconnect terminal loss: '+json.dumps(dict(terminal=dict(terminal.counters),publisher=publisher.health())))
                 terminal.sock.shutdown(socket.SHUT_RDWR); forced=True
+                recovery_deadline=time.monotonic()+seconds
             time.sleep(.02)
         if failures: raise failures[0]
-        assert forced and pauses and terminal.ready and len(equities)==50
-        assert terminal.counters['reconnects']>=1 and 'disconnect_or_gap' in generations
-        assert terminal.counters['invalid_events']==terminal.counters['processing_overflows']==terminal.counters['gaps']==0
         health=publisher.health()
-        assert health.get('publisher_drops',0)==health.get('subscriber_drops_terminal',0)==0
-        assert health.get('subscriber_drops_validation_observer',0)==1
-        assert terminal.counters['processing_queue_high_water']>1
-        assert all(delivered[k]>10 for k in ('depth','futures','spot','equity_quote'))
+        require_load_acceptance(terminal,health,forced,pauses,equities,delivered,generations)
         return dict(status='PASS',acquired=dict(acquired),delivered=dict(delivered),equity_coverage=len(equities),
                     equity_burst_size=250 if burst_equities else 50,
                     callbacks_max_ms=terminal.counters['max_callback_ms'],processing_high_water=terminal.counters['processing_queue_high_water'],
                     forced_disconnects=1,observer_drops=1,terminal_drops=0,transport_gaps=0,
                     hello_only_probe_subscriptions=0,
-                    cold_amt_prepared_before_subscribe=bool(prepared),reset_reasons=generations,
+                    cold_amt_prepared_before_subscribe=bool(prepared),reset_reasons=list(generations),
                     research_continuity='PARTIAL_ACROSS_FORCED_DISCONNECT')
     finally:
         finished.set()
