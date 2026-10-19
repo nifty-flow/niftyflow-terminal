@@ -508,6 +508,39 @@ def uploaded_manifest(incoming,role,revision):
     return manifest
 
 
+def staging_check(root,check,operation,*args,**kwargs):
+    """Retain failed prerequisite evidence before the staging ticket is closed."""
+    try:
+        return operation(*args,**kwargs)
+    except Exception as exc:
+        def safe(value):
+            if isinstance(value,bytes): value=value.decode('utf-8',errors='replace')
+            return redact_logs(str(value or ''))[-8000:]
+        argv=getattr(exc,'cmd',[]) or []
+        if isinstance(argv,(str,bytes)): argv=['[command string omitted]']
+        # Inline Python can embed configuration. The named check identifies it
+        # without copying source or arbitrary arguments from that source.
+        argv=list(argv)
+        if '-c' in argv: argv=argv[:argv.index('-c')+1]+['[inline check omitted]']
+        record=dict(check=check,observed_at=time.time(),exception=type(exc).__name__,
+                    command=[safe(arg) for arg in argv],exit_code=getattr(exc,'returncode',None),
+                    timeout_seconds=getattr(exc,'timeout',None),stdout=safe(getattr(exc,'stdout','')),
+                    stderr=safe(getattr(exc,'stderr','')),detail=public_error(exc))
+        path=Path(root)/('staging-diagnostic-'+secrets.token_hex(8)+'.json')
+        message='Staging check '+check+' failed ('+type(exc).__name__
+        if record['exit_code'] is not None: message+=', exit '+str(record['exit_code'])
+        message+='); '
+        if isinstance(exc,(ValueError,OSError)): message+=record['detail']+'; '
+        try:
+            save(path,record)
+            message+='redacted diagnostics: '+str(path)
+        except OSError:
+            message+='diagnostics could not be saved; check staging filesystem permissions/free space'
+        message+='; no cutover performed. Inspect this check before retrying bash deploy.sh; preserve the failed staging directory.'
+        exc.staging_message=message
+        raise
+
+
 def deploy(request, settings, template, state):
     revision=request['revision']
     emergency=request.get('action') == 'emergency-stage'
@@ -527,7 +560,7 @@ def deploy(request, settings, template, state):
         manifest=uploaded_manifest(incoming,role,revision)
         release.stage(incoming/manifest['archive'],manifest,destination)
         plan[role+'_release']=str(destination); plan[role+'_venv']=str(destination/('.venv-'+role))
-        release.prepare_environment(destination,sys.executable,quiet=True)
+        staging_check(root,role+'_environment',release.prepare_environment,destination,sys.executable,quiet=True)
         for relative,original in settings['persistent_paths'].items():
             (destination/relative).symlink_to(absolute(original),target_is_directory=True)
         # Data stays at its original absolute path. Give service user traversal
@@ -538,7 +571,7 @@ def deploy(request, settings, template, state):
             for file in files:
                 p=Path(folder)/file
                 if not p.is_symlink(): os.chown(p,uid,gid)
-        command([plan[role+'_venv']+'/bin/python','-c',
+        staging_check(root,role+'_locked_versions',command,[plan[role+'_venv']+'/bin/python','-c',
                  'import sys,importlib.metadata as m; assert sys.version_info[:2]==(3,14); '+
                  '[(None if m.version(n)==v else sys.exit("locked version mismatch")) for n,v in '+repr([line.split('==') for line in (destination/'requirements-unified.lock').read_text().splitlines() if line and not line.startswith('#')])+']'])
     # root and staging traversal: no access to other user's source required.
@@ -549,7 +582,7 @@ def deploy(request, settings, template, state):
     plan['linux_acceptance_passed']=True; plan['after_market_approved']=not emergency
     if (state.get('deployment') or {}).get('status') in ('DEPLOYED_AWAITING_LIVE_VALIDATION','EMERGENCY_LIVE_VERIFIED'):
         plan['previous_release']=state['deployment']['revision']
-    verify=command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')])
+    verify=staging_check(root,'linux_ipc_acceptance',command,[sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')])
     save(plan['linux_report'],json.loads(verify))
     save(plan['layout_manifest'],plan); os.chmod(plan['layout_manifest'],0o644)
     rendered=root/'units'
@@ -568,7 +601,7 @@ def deploy(request, settings, template, state):
         # final, credential-free file prevents legacy dotenv flags overriding us.
         original='EnvironmentFile='+settings[role+'_env']
         path.write_text(text.replace(original,original+'\nEnvironmentFile='+str(override)))
-    command(['systemd-analyze','verify',*[str(rendered/plan[k]) for k in ('collector_service','terminal_service')]])
+    staging_check(root,'rendered_systemd_units',command,['systemd-analyze','verify',*[str(rendered/plan[k]) for k in ('collector_service','terminal_service')]])
     if installation:
         installation.update(plan=plan,journal=str(root/'transaction.json'))
         return prevalidate_installation(settings,template,state)
@@ -1203,12 +1236,12 @@ def prevalidate_installation(settings,template,state):
     if Path(ticket['journal']).exists() or any(plan[r+'_release']!=str(root/r) for r in ('collector','terminal')):
         raise ValueError('Prevalidated installation has an existing service transaction or mismatched role path')
     previous=installation_previous(ticket)
-    proof=installation_baseline(settings,template,previous)
+    proof=staging_check(root,'preapproval_ownership',installation_baseline,settings,template,previous)
     compare_installation_baseline(ticket['baseline'],proof,'before approval; no service changed')
     release.verify_staged_inputs(plan)
-    report=json.loads(command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')]))
+    report=json.loads(staging_check(root,'preapproval_linux_ipc_acceptance',command,[sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')]))
     if report.get('status')!='PASS' or report.get('broker_connections')!=0: raise ValueError('Fresh Linux IPC acceptance failed')
-    command(['systemd-analyze','verify',*[str(root/'units'/plan[k]) for k in ('collector_service','terminal_service')]])
+    staging_check(root,'preapproval_systemd_units',command,['systemd-analyze','verify',*[str(root/'units'/plan[k]) for k in ('collector_service','terminal_service')]])
     ticket.update(status='PREVALIDATED',nonce=secrets.token_hex(24),expires=time.time()+300,used=False,
                   interruption=release.market_collection_hours())
     state['last_result']='INSTALLATION_PREVALIDATED'; save(settings['state_file'],state)
@@ -1617,10 +1650,11 @@ def activate_emergency(request,settings,template,state):
 def redact_logs(text):
     text=re.sub(r'(?:https?|wss?)://\S+','[URL REDACTED]',text)
     text=re.sub(r'(?i)(bearer\s+)\S+',r'\1[REDACTED]',text)
-    return re.sub(r'''(?i)((?:access[_-]?token|token|client[_-]?id|pin|totp[_-]?secret|chat[_-]?id)["']?\s*[=:]\s*)[^\s,;]+''',r'\1[REDACTED]',text)
+    return re.sub(r'''(?i)((?:access[_-]?token|token|client[_-]?id|pin|totp[_-]?secret|chat[_-]?id|password|api[_-]?key|nonce)["']?\s*[=:]\s*)[^\s,;]+''',r'\1[REDACTED]',text)
 
 
 def public_error(error):
+    if getattr(error,'staging_message',None): return error.staging_message
     if isinstance(error,subprocess.CalledProcessError):
         return 'Host prerequisite/service command failed (exit '+str(error.returncode)+'); inspect protected host diagnostics'
     if isinstance(error,(ValueError,OSError)):

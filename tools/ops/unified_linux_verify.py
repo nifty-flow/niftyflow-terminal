@@ -35,6 +35,16 @@ def until(check, timeout=8):
     raise AssertionError('Linux IPC condition timed out')
 
 
+def process_exited(pid):
+    """A reaped child can disappear at any point during a /proc read."""
+    try:
+        status=(Path('/proc')/str(pid)/'stat').read_text()
+    except (FileNotFoundError,ProcessLookupError):
+        return True
+    # Permission errors or malformed evidence must still fail acceptance.
+    return status.rsplit(') ',1)[1].split()[0]=='Z'
+
+
 def main():
     if sys.platform != 'linux' or not hasattr(socket,'AF_UNIX'):
         raise SystemExit('FAIL: real Linux AF_UNIX is mandatory for this acceptance command')
@@ -138,10 +148,7 @@ def main():
         try: emergency.command([sys.executable,'-u','-c',child_code],isolated=True,timeout=.5)
         except subprocess.TimeoutExpired as exc:
             pid=int(exc.stdout.strip())
-            def exited():
-                info=Path('/proc')/str(pid)/'stat'
-                return not info.exists() or info.read_text().split(') ')[1].split()[0]=='Z'
-            until(exited)
+            until(lambda:process_exited(pid))
         else: raise AssertionError('Observer launcher did not time out')
         checks.append('observer_timeout_reaps_child_process_group')
         p=Publisher(path); p.start(); finished=threading.Event()
