@@ -181,11 +181,11 @@ def test_socket_audit_rejects_unknown_upstream_owners(tmp_path,monkeypatch,owner
     monkeypatch.setattr(remote.socket,'getaddrinfo',Mock(return_value=[(None,None,None,None,('1.2.3.4' if owner in ('dhan','candidate') else '5.6.7.8',443))]))
     if owner=='dns_failure': remote.socket.getaddrinfo.side_effect=OSError('DNS unavailable')
     monkeypatch.setattr(remote,'process_sockets',lambda pid:[] if owner=='unattributed' else ['socket:[77]'])
-    original_resolve=Path.resolve
-    def resolve(path,**kwargs):
-        if path==proc/'7/exe': return Path('/usr/bin/python3' if owner in ('python','candidate') else '/usr/bin/reviewed-agent')
-        return original_resolve(path,**kwargs)
-    monkeypatch.setattr(Path,'resolve',resolve)
+    def process_owners(connections):
+        return {key:([] if owner=='unattributed' else [dict(pid=7,executable='/usr/bin/python3' if owner in ('python','candidate') else '/usr/sbin/tailscaled',
+            cgroup='0::/system.slice/tailscaled.service',units=['tailscaled.service'],
+            native_service=owner not in ('python','candidate'),acquisition_hint=False)]) for key in connections}
+    monkeypatch.setattr(remote,'tls_process_owners',process_owners)
     if owner in ('safe','candidate'): assert remote.no_dhan_socket_owner(7 if owner=='candidate' else None)['dhan_owners']==0
     else:
         with pytest.raises((ValueError,OSError)): remote.no_dhan_socket_owner()

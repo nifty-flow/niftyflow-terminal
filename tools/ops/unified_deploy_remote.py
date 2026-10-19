@@ -860,41 +860,88 @@ def require_emergency_window():
         raise ValueError('Emergency recovery requires a live-session window with at least seven minutes before 15:30 IST')
 
 
-def no_dhan_socket_owner(allowed_pid=None):
-    """Fail closed on Dhan endpoints or unreviewed Python TLS acquisition.
-
-    DNS alone cannot identify connections to a previously resolved address, so
-    Python TLS owners are rejected too. Never emit process arguments or URLs.
-    """
-    allowed=set(allowed_pid) if isinstance(allowed_pid,(list,tuple,set)) else {allowed_pid}
-    addresses=set()
-    for host in ('api.dhan.co','auth.dhan.co','api-feed.dhan.co','depth-api-feed.dhan.co','full-depth-api.dhan.co'):
-        addresses.update(ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM))
+def tls_connections():
+    """Socket evidence only: port 443 does not identify a Dhan connection."""
     connections={}
+    def endpoint(value):
+        address,port=value.split(':'); raw=bytes.fromhex(address)
+        raw=b''.join(raw[i:i+4][::-1] for i in range(0,len(raw),4))
+        address=ipaddress.ip_address(raw)
+        return [str(getattr(address,'ipv4_mapped',None) or address),int(port,16)]
     for table in ('tcp','tcp6'):
         for line in Path('/proc/net/'+table).read_text().splitlines()[1:]:
-            fields=line.split(); address,port=fields[2].split(':')
+            fields=line.split(); _,port=fields[2].split(':')
             if fields[3] not in ('01','02','03') or int(port,16)!=443: continue
-            raw=bytes.fromhex(address)
-            raw=b''.join(raw[i:i+4][::-1] for i in range(0,len(raw),4))
-            address=ipaddress.ip_address(raw)
-            connections['socket:['+fields[9]+']']=getattr(address,'ipv4_mapped',None) or address
-    owned=set()
+            key=(table,fields[1],fields[2],fields[9])
+            connections[key]=dict(local=endpoint(fields[1]),remote=endpoint(fields[2]),inode=fields[9],state=fields[3])
+    return connections
+
+
+def tls_process_owners(connections):
+    owners={key:[] for key in connections}
     for proc in Path('/proc').iterdir():
         if not proc.name.isdigit(): continue
         try:
-            sockets=set(process_sockets(int(proc.name))) & connections.keys()
-            if not sockets: continue
-            owned.update(sockets)
-            if int(proc.name) in allowed: continue  # independently verified service identities
-            executable=(proc/'exe').resolve(strict=True).name.lower()
-            if 'python' in executable or any(connections[s] in addresses for s in sockets):
-                raise ValueError('Unknown possible Dhan TLS owner; inactive recovery refused (PID '+proc.name+')')
-        except FileNotFoundError:
-            raise ValueError('Socket ownership changed during inspection; retry read-only inspection') from None
-    if owned!=set(connections):
-        raise ValueError('Unattributed TLS socket; inactive recovery refused')
-    return dict(tls_sockets=len(connections),dhan_owners=0)
+            sockets=set(process_sockets(int(proc.name)))
+            matched=[key for key,row in connections.items() if 'socket:['+row['inode']+']' in sockets]
+            if not matched: continue
+            executable=(proc/'exe').resolve(strict=True)
+            cgroup=(proc/'cgroup').read_text().strip()
+            units=sorted(set(re.findall(r'([^/\n:]+\.service)(?:/|$)',cgroup,re.M)))
+            # Metadata only: arguments may contain authenticated URLs. Inspect
+            # intent locally but never return/print command lines or environment.
+            args=(proc/'cmdline').read_bytes().split(b'\0')
+            names=[Path(os.fsdecode(arg)).name.lower() for arg in args if arg]
+            owner=dict(pid=int(proc.name),executable=str(executable),cgroup=cgroup,units=units)
+            owner['acquisition_hint']=any('dhan' in name or 'niftyflow' in name or name=='backend.app:app' for name in names+units)
+            # Positive identities of the platform daemons observed on this host,
+            # not an IP allowlist or a blanket exemption for native executables.
+            platform=((str(executable)=='/usr/sbin/tailscaled' and 'tailscaled.service' in units) or
+                (re.fullmatch(r'/snap/oracle-cloud-agent/\d+/plugins/gomon/gomon',str(executable)) and
+                 'snap.oracle-cloud-agent.oracle-cloud-agent.service' in units))
+            info=executable.stat()
+            owner['native_service']=bool(platform and info.st_uid==0 and not info.st_mode&0o022)
+            for key in matched: owners[key].append(owner)
+        except (FileNotFoundError,ProcessLookupError): continue  # Resolve against a fresh table below.
+    return owners
+
+
+def no_dhan_socket_owner(allowed_pid=None):
+    """Verify acquisition ownership; tolerate vanished, unrelated TLS sockets."""
+    allowed=set(allowed_pid) if isinstance(allowed_pid,(list,tuple,set)) else {allowed_pid}
+    addresses=set()
+    for host in ('api.dhan.co','auth.dhan.co','api-feed.dhan.co','depth-api-feed.dhan.co','full-depth-api.dhan.co'):
+        try:
+            for info in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM):
+                address=ipaddress.ip_address(info[4][0]); addresses.add(str(getattr(address,'ipv4_mapped',None) or address))
+        except OSError: raise ValueError('Cannot resolve Dhan ownership endpoints: '+host+'; retry when DNS is available') from None
+    for attempt in range(3):
+        connections=tls_connections()
+        try: owners=tls_process_owners(connections)
+        except PermissionError:
+            raise ValueError('Cannot inspect TLS process ownership as root; deployment refused') from None
+        # The TCP table and fd scan are not atomic. A closed connection is not
+        # an active acquisition owner. Only evaluate rows still present now.
+        current=tls_connections()
+        conflicts=[]
+        for key,row in connections.items():
+            if key not in current: continue
+            evidence=owners[key]
+            reason=None
+            if not evidence: reason='persistent socket has no attributable process'
+            for owner in evidence:
+                if owner['pid'] in allowed: continue  # Independently verified service/lock identity.
+                if row['remote'][0] in addresses: reason='untracked process connected to a resolved Dhan endpoint'
+                elif owner['acquisition_hint'] or not owner['native_service']:
+                    reason='untracked process could acquire Dhan data; positive non-acquisition identity required'
+            if reason: conflicts.append(dict(reason=reason,**row,owners=evidence))
+        # New rows also need attribution; do not declare a partial scan clean.
+        if not conflicts and current.keys()<=connections.keys():
+            return dict(tls_sockets=len(current),dhan_owners=0)
+        if attempt==2:
+            if not conflicts: conflicts=[dict(reason='socket appeared during ownership scan',**row,owners=[]) for key,row in current.items() if key not in connections]
+            raise ValueError('Acquisition ownership unresolved. Activation is refused; preserve journals and inspect endpoint/inode/PID/unit evidence: '+json.dumps(conflicts[:16],separators=(',',':')))
+        time.sleep(.05)
 
 
 def degraded_record(state):
