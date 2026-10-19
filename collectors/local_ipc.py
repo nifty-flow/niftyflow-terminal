@@ -36,7 +36,7 @@ def encode(event):
     return struct.pack('!I', len(body)) + body
 
 
-def receive(sock):
+def receive(sock, metrics=None):
     def exact(size):
         data = bytearray()
         while len(data) < size:
@@ -48,7 +48,15 @@ def receive(sock):
     size = struct.unpack('!I', exact(4))[0]
     if not 0 < size <= MAX_FRAME:
         raise ValueError('Invalid IPC frame length')
-    result = json.loads(exact(size))
+    started=time.monotonic()
+    body=exact(size)
+    decoded=time.monotonic()
+    result = json.loads(body)
+    if metrics is not None:
+        metrics['received_wire_bytes']+=size+4
+        metrics['max_frame_bytes']=max(metrics['max_frame_bytes'],size+4)
+        metrics['max_frame_read_ms']=max(metrics['max_frame_read_ms'],(decoded-started)*1000)
+        metrics['max_decode_ms']=max(metrics['max_decode_ms'],(time.monotonic()-decoded)*1000)
     if not isinstance(result, dict) or result.get('schema_version') != VERSION:
         raise ValueError('Unsupported IPC schema')
     return result
@@ -147,8 +155,8 @@ class Publisher:
                     if hello.get('consumer')=='validation_observer' and any(r['consumer']=='validation_observer' for r in self.client_records.values()):
                         raise ValueError('Only one validation observer may subscribe')
                     queue = Queue(maxsize=self.client_capacity)
-                    queue.put_nowait(encode(dict(schema_version=VERSION, event_type='hello',
-                                                epoch=self.epoch, sequence=self.sequence)))
+                    queue.put_nowait((encode(dict(schema_version=VERSION, event_type='hello',
+                                                epoch=self.epoch, sequence=self.sequence)),time.monotonic(),None))
                     self.clients[sock] = queue
                     peer=dict(pid=None,uid=None,gid=None)
                     if hasattr(socket,'SO_PEERCRED'):
@@ -164,18 +172,36 @@ class Publisher:
 
     def _send(self, sock, queue):
         reason='peer_closed'
+        # Only this thread writes send metrics. Never reacquire the distributor
+        # lock after every frame: a burst otherwise starves the draining sender.
+        record=self.client_records.get(sock)
         try:
             while not self.stop_event.is_set():
                 try:
-                    data = queue.get(timeout=.25)
+                    item = queue.get(timeout=.25)
                 except Empty:
                     with self.lock:
                         if sock not in self.clients: return
                     continue
-                sock.sendall(data)
-                with self.lock:
-                    if sock in self.client_records:
-                        self.client_records[sock]['sent']+=1
+                batch=[item]; size=len(item[0] if isinstance(item,tuple) else item)
+                # Preserve framing/order while amortizing socket writes across a
+                # bounded batch already queued. No additional pending queue.
+                while len(batch)<32 and size<256*1024:
+                    try: following=queue.get_nowait()
+                    except Empty: break
+                    batch.append(following); size+=len(following[0] if isinstance(following,tuple) else following)
+                parts=[entry if isinstance(entry,tuple) else (entry,time.monotonic(),None) for entry in batch]
+                started=time.monotonic()
+                sock.sendall(b''.join(part[0] for part in parts))
+                if record is not None:
+                    record['sent']+=len(parts)
+                    record['send_calls']=record.get('send_calls',0)+1
+                    record['sent_bytes']=record.get('sent_bytes',0)+size
+                    record['max_queue_residence_ms']=max(record.get('max_queue_residence_ms',0),max((started-part[1])*1000 for part in parts))
+                    record['max_send_ms']=max(record.get('max_send_ms',0),(time.monotonic()-started)*1000)
+                    stamps=[part[2] for part in parts if part[2] is not None]
+                    if stamps:
+                        record['max_age_at_send_ms']=max(record.get('max_age_at_send_ms',0),time.time()*1000-min(stamps))
         except socket.timeout:
             reason='send_timeout'
             with self.lock: self.counters['subscriber_send_timeouts']+=1
@@ -187,11 +213,19 @@ class Publisher:
 
     def _distribute(self):
         dropped = 0
+        offered = 0
         while not self.stop_event.is_set():
             try:
                 event = self.queue.get(timeout=.25)
             except Empty:
                 continue
+            # There is one sequencing thread. Encode outside the registration/
+            # disconnect lock, then atomically commit sequence + fan-out below.
+            event.update(epoch=self.epoch, sequence=self.sequence+1)
+            started=time.monotonic()
+            try: frame=encode(event)
+            except (ValueError,TypeError): frame=None
+            self.counters['max_encode_ms']=max(self.counters['max_encode_ms'],(time.monotonic()-started)*1000)
             with self.lock:
                 if dropped != self.counters['publisher_drops']:
                     dropped = self.counters['publisher_drops']
@@ -204,26 +238,43 @@ class Publisher:
                     self.sequence += 1
                     continue
                 self.sequence += 1
-                event.update(epoch=self.epoch, sequence=self.sequence)
-                try:
-                    frame = encode(event)
-                except (ValueError, TypeError):
+                if frame is None:
                     self.counters['invalid_events'] += 1
                     for sock in list(self.clients): self._disconnect(sock,'invalid_publish')
                     continue
-                for sock, queue in list(self.clients.items()):
-                    try:
-                        queue.put_nowait(frame)
+                targets=list(self.clients.items())
+            for sock, queue in targets:
+                item=(frame,time.monotonic(),event['received_ts_ms'])
+                try:
+                    try: queue.put_nowait(item)
+                    except Full:
+                        # One bounded scheduling handoff, never under the shared
+                        # lock. An instantaneous full queue is not proof that an
+                        # otherwise draining sender has had a chance to run.
+                        # Acquisition still uses put_nowait; a stalled consumer
+                        # gets at most 5ms before explicit loss/disconnection.
+                        self.counters['sender_handoffs']+=1
+                        queue.put(item,timeout=.005)
+                    with self.lock:
                         if sock in self.client_records:
                             record=self.client_records[sock]; record['enqueued']+=1
                             record['last_enqueued_sequence']=self.sequence
                             record['queue_high_water']=max(record['queue_high_water'],queue.qsize())
-                    except Full:
+                except Full:
+                    with self.lock:
+                        if sock not in self.clients: continue
                         self.counters['subscriber_drops'] += 1
                         role=self.client_records.get(sock,{}).get('consumer','unidentified')
                         self.counters['subscriber_drops_'+role]+=1
                         self._disconnect(sock,'queue_full')
-                self.counters['published'] += 1
+            self.counters['published'] += 1
+            self.counters['published_'+str(event['stream'])]+=1
+            self.counters['published_bytes']+=len(frame)
+            # A hot Queue.get/JSON loop can retain the GIL for the entire 128
+            # slot budget. Give senders a scheduling opportunity every bounded
+            # fan-out quantum, outside all locks; no unbounded consumer waits.
+            offered+=1
+            if offered%8==0: time.sleep(0)
 
     def health(self):
         with self.lock:
@@ -323,6 +374,8 @@ class Subscriber:
         issue=dict(reason=reason,stream=event.get('stream'),event_type=event.get('event_type'),
                    sequence=event.get('sequence'),observed_ts_ms=now,max_lag_ms=self.max_lag_ms,
                    security_id=event.get('security_id'),exchange_segment=event.get('exchange_segment'))
+        for key in ('dispatch_read_age_ms','dispatch_queue_residence_ms'):
+            if key in self.counters: issue[key]=self.counters[key]
         ts=event.get('received_ts_ms')
         if isinstance(ts,(int,float)) and math.isfinite(ts): issue['age_ms']=now-ts
         self.counters['last_rejection']=issue
@@ -444,7 +497,10 @@ class Subscriber:
         """
         try:
             while not self.stop_event.is_set():
-                event=receive(sock)
+                event=receive(sock,self.counters)
+                # Local-only timing metadata, removed before protocol/engine use.
+                event['_ipc_read_monotonic']=time.monotonic()
+                event['_ipc_read_wall_ms']=time.time()*1000
                 stream=event.get('stream')
                 if stream in ('control','depth','futures','spot','equity_quote'): self.counters['received_'+stream]+=1
                 try: queue.put_nowait(event)
@@ -488,6 +544,15 @@ class Subscriber:
                         raise errors[0] if errors else EOFError('IPC reader ended')
                     try: event=queue.get(timeout=.25)
                     except Empty: continue
+                    read_at=event.pop('_ipc_read_monotonic',time.monotonic())
+                    read_wall=event.pop('_ipc_read_wall_ms',time.time()*1000)
+                    residence=max(0,(time.monotonic()-read_at)*1000)
+                    self.counters['dispatch_queue_residence_ms']=residence
+                    self.counters['max_processing_queue_residence_ms']=max(self.counters['max_processing_queue_residence_ms'],residence)
+                    if type(event.get('received_ts_ms')) in (int,float):
+                        age=read_wall-event['received_ts_ms']
+                        self.counters['dispatch_read_age_ms']=age
+                        self.counters['max_age_at_read_ms']=max(self.counters['max_age_at_read_ms'],age)
                     self.counters['processing_backlog']=queue.qsize()
                     if hello_pending:
                         if event.get('event_type')!='hello': raise ValueError('Missing IPC hello')

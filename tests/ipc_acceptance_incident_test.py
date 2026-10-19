@@ -175,3 +175,31 @@ def test_read_ahead_overflow_is_explicit_and_never_calls_engines(monkeypatch):
     assert queue.get_nowait()['sequence']==1
     callback.assert_not_called(); sock.shutdown.assert_called_once()
     assert errors and 'overflow' in str(errors[0])
+
+
+def test_full_sender_queue_gets_bounded_handoff_outside_shared_lock():
+    from queue import Queue
+    import json,struct
+    p=Publisher('unused',client_capacity=1)
+    sock=Mock()
+    class YieldingQueue(Queue):
+        def put(self,item,block=True,timeout=None):
+            if block:
+                assert timeout==.005 and not p.lock.locked()
+                self.get_nowait()  # An already runnable sender drains its slot.
+            return super().put(item,block,timeout)
+    queue=YieldingQueue(maxsize=1); queue.put_nowait(b'hello')
+    p.clients[sock]=queue
+    p.client_records[sock]=dict(consumer='terminal',enqueued=0,queue_high_water=1)
+    assert p.publish('spot',dict(LTP=100),1000,13,0)
+    original=p.queue.get
+    def get(*args,**kwargs):
+        result=original(*args,**kwargs); p.stop_event.set(); return result
+    p.queue.get=get
+    p._distribute()
+    assert p.counters['sender_handoffs']==1 and p.counters['subscriber_drops']==0
+    frame,queued,stamp=queue.get_nowait()
+    assert struct.unpack('!I',frame[:4])[0]==len(frame)-4
+    decoded=json.loads(frame[4:])
+    assert decoded['received_ts_ms']==stamp==1000 and decoded['sequence']==1
+    assert p.client_capacity==1

@@ -62,7 +62,7 @@ def test_sustained_ipc_engines_and_all_real_writers_shutdown(tmp_path):
         else: return
         expected[kind]+=len(rows); queues[kind].put_nowait(rows)
     try:
-        report=run_load(tmp_path/'market.sock',acquire=acquire)
+        report=run_load(tmp_path/'market.sock',acquire=acquire,burst_equities=True)
         assert report['status']=='PASS' and report['equity_coverage']==50
         assert report['terminal_drops']==0 and report['observer_drops']==1
         assert report['research_continuity']=='PARTIAL_ACROSS_FORCED_DISCONNECT'

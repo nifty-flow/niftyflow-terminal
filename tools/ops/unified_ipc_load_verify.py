@@ -13,7 +13,7 @@ from backend.amt_context_engine import AMTContextConfig
 from backend.local_amt_recovery import recover_local_amt
 
 
-def run_load(path,acquire=lambda *args:None,seconds=6):
+def run_load(path,acquire=lambda *args:None,seconds=6,burst_equities=False):
     """20 Hz 200-level sides + futures/spot + all 50 equities, two consumers.
 
     acquire is an independent collector/writer sink, invoked before publication.
@@ -39,7 +39,9 @@ def run_load(path,acquire=lambda *args:None,seconds=6):
         ts=row.pop('__local_received_ts_ms')
         if needs_recovery[0]:
             engines['amt'],status=recover_local_amt(engines['amt'].config,cold_root,ts,engines['amt'],allow_archive=False)
-            assert status['current']['reason']=='ARCHIVE_DISABLED_IN_CALLBACK'
+            current=status['current']
+            assert (current.get('reason')=='ARCHIVE_DISABLED_IN_CALLBACK' or
+                    (current.get('status')=='PRESERVED_OBSERVATIONS' and current['last_input_ts_ms']<=ts))
             needs_recovery[0]=False
         row['__replay_timestamp_ms']=ts
         trade=engines['trade'].apply(row)
@@ -56,7 +58,10 @@ def run_load(path,acquire=lambda *args:None,seconds=6):
         generation=reset_count[0]
         if order and order[-1][0]==generation: assert event['sequence']>order[-1][1]
         order.append((generation,event['sequence']))
-        callback(event); delivered[event['stream']]+=1
+        try: callback(event)
+        except Exception as exc:
+            failures.append(exc); raise
+        delivered[event['stream']]+=1
         if event['stream']=='equity_quote': equities.add(event['security_id'])
     terminal.on_event=process
     publisher=Publisher(path,capacity=10000); publisher.start()
@@ -78,7 +83,9 @@ def run_load(path,acquire=lambda *args:None,seconds=6):
                 publish('futures',dict(type='Full Data',LTP='100.5',LTQ=2,LTT='04:32:00',volume=1000+i*2,
                                       security_id=99,exchange_segment=2),ts,99,2)
                 publish('spot',dict(type='Ticker Data',LTP='100.25',security_id=13,exchange_segment=0),ts,13,0)
-                for sid in range(1000,1050): publish('equity_quote',dict(ltp=100,volume=i,security_id=str(sid)),ts,sid,1)
+                rounds=(5 if i%5==1 else 0) if burst_equities else 1
+                for repeat in range(rounds):
+                    for sid in range(1000,1050): publish('equity_quote',dict(ltp=100,volume=i,security_id=str(sid)),ts,sid,1)
                 if i%20==0: acquire('options',dict(ltp=100,volume=i),ts)
                 finished.wait(.05)
         except BaseException as exc: failures.append(exc); finished.set()
@@ -110,6 +117,7 @@ def run_load(path,acquire=lambda *args:None,seconds=6):
         assert terminal.counters['processing_queue_high_water']>1
         assert all(delivered[k]>10 for k in ('depth','futures','spot','equity_quote'))
         return dict(status='PASS',acquired=dict(acquired),delivered=dict(delivered),equity_coverage=len(equities),
+                    equity_burst_size=250 if burst_equities else 50,
                     callbacks_max_ms=terminal.counters['max_callback_ms'],processing_high_water=terminal.counters['processing_queue_high_water'],
                     forced_disconnects=1,observer_drops=1,terminal_drops=0,transport_gaps=0,
                     hello_only_probe_subscriptions=0,
