@@ -2,8 +2,37 @@
 
 The normal operator command is `bash deploy.sh`. It handles reviewed active,
 inactive, clean provisioned and completed degraded-rollback installations after
-hours. Historical emergency commands remain for compatibility; ordinary recovery
+hours, or during trading with the fresh interruption approval described below.
+Historical emergency commands remain for compatibility; ordinary recovery
 does not require choosing one. See [current IPC and installation behavior](ORDINARY_INSTALLATION_AND_IPC.md).
+
+During market collection hours, the same command stages/tests both roles before
+warning that collection and the terminal will stop and an unavoidable data gap
+will be created. Approval must exactly match the displayed
+`cutover:<full revision> <fresh nonce> INTERRUPT-LIVE`. An ordinary approval,
+stored approval, expired nonce or approval staged before market open cannot
+authorize this interruption. Declining leaves services running.
+
+The existing transaction sends the unit's graceful SIGINT stop, verifies successful
+core and constituent writer drain, process/socket exit and the original lock's
+release, then starts both new services. It reuses the strict bounded 420-second
+live acceptance: real fresh depth/futures/spot, paired books, all 50 constituents,
+terminal sequence integrity and callback budget, current auth/contract identity,
+both upstream connections and new readable core Parquet parts. Heartbeats alone
+cannot pass. Success is `DEPLOYED_LIVE_VERIFIED`; after hours the existing
+`DEPLOYED_AWAITING_LIVE_VALIDATION` behavior remains.
+
+The journal records a conservative interruption window from service stop to fresh
+data confirmation (or failure), explicitly PARTIAL for research. This is an upper
+bound, not a claim that no events arrived until acceptance completed. Failed live
+installation stops candidate acquisition and restores safe prior configuration;
+it never restarts the old acquisition. Known-broken `bb602936` and `04e93fa5`
+collectors are also excluded from automatic ordinary rollback resumption. Retain
+all journals/releases/data. Inspect `bash deploy.sh --status` and `--logs`, then
+retry a reviewed correction with `bash deploy.sh` and fresh approval. Unknown
+ownership or an incomplete stop blocks further activation; never kill an
+unidentified process or erase a journal to force eligibility. No production
+installation was performed while implementing this change.
 
 This feature branch dispatches `deploy.sh` to `tools.ops.unified_deploy`.
 Legacy revisions without the unified lock retain the original deployment path.

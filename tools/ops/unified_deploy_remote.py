@@ -275,11 +275,11 @@ print('HANDSHAKE_PASS')''')
 
 class ManagedServices(release.SystemServices):
     def installation_precheck(self):
-        release.assert_after_market()
+        if not getattr(self,'live_installation',False): release.assert_after_market()
         current=installation_baseline(self.settings,self.plan,self.installation_previous)
         if current!=self.installation_evidence: raise ValueError('Installation baseline changed before service action')
         if time.time()>=self.approval_expires: raise ValueError('Installation approval expired before service changes')
-        release.assert_after_market()
+        if not getattr(self,'live_installation',False): release.assert_after_market()
 
     def installation_restore_precheck(self,record):
         self.installation_evidence=record['installation_evidence']
@@ -314,6 +314,18 @@ class ManagedServices(release.SystemServices):
                 if old.intersection(process_sockets(int(proc.name))): raise ValueError('Old upstream socket inherited by another process')
             except FileNotFoundError: pass
         no_dhan_socket_owner()
+        if getattr(self,'live_installation',False):
+            self.verify_writer_completion()
+
+    def verify_writer_completion(self):
+        old=getattr(self,'last_stopped_collector',0)
+        if not old: return
+        result=command(['systemctl','show',SERVICES[3],'-p','Result','--value'])
+        logs=command(['journalctl','-u',SERVICES[3],'_PID='+str(old),'--since','@'+str(int(self.interruption_started)),
+                      '--no-pager','-o','cat'])
+        if (result!='success' or 'All core Parquet writers drained before singleton lock release' not in logs or
+            'Equity writer shutdown: pending=0 drops=0 errors=0 alive=False' not in logs):
+            raise ValueError('Graceful collector writer completion was not confirmed; refusing replacement')
 
     def __init__(self, plan, settings, rendered):
         self.plan,self.settings,self.rendered=plan,settings,Path(rendered)
@@ -322,6 +334,9 @@ class ManagedServices(release.SystemServices):
         return subprocess.run(['systemctl','is-active','--quiet',name],capture_output=True,timeout=io_timeout(5)).returncode==0
 
     def action(self,action,name):
+        if action=='stop' and name==SERVICES[3] and getattr(self,'live_installation',False):
+            pid=int(command(['systemctl','show',name,'-p','MainPID','--value']))
+            if pid: self.last_stopped_collector=pid
         if action=='stop' and command(['systemctl','show',name,'-p','LoadState','--value'])=='not-found':
             state=command(['systemctl','show',name,'-p','ActiveState','--value'])
             pid=command(['systemctl','show',name,'-p','MainPID','--value'])
@@ -384,6 +399,14 @@ class ManagedServices(release.SystemServices):
                 if self.plan['collector_service'] not in command(['systemctl','show',name,'-p','After','--value']): raise ValueError('Missing service ordering')
 
     def local_health(self):
+        if getattr(self,'live_installation',False):
+            validator=EmergencyServices(self.plan,self.settings,self.rendered,{'inactive':True})
+            validator.started=self.interruption_started; validator.before=self.parquet_before
+            accepted=validator.local_health()
+            self.live_evidence=validator.live_evidence
+            self.feed_state=getattr(validator,'feed_state',None)
+            if not accepted: self.last_health_failure=self.live_evidence.get('failure','Strict live acceptance failed')
+            return accepted
         # Isolate all probes in a disposable process. A trickling HTTP response
         # or blocked syscall cannot outlive the controller's startup allowance.
         deadline=time.monotonic()+HEALTH_STARTUP_SECONDS
@@ -489,7 +512,7 @@ def deploy(request, settings, template, state):
     if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned revision required')
     if not emergency:
         if not installation and request['approval'] != 'cutover:'+revision: raise ValueError('Pinned cutover approval required')
-        release.assert_after_market()
+        if not installation: release.assert_after_market()
     preflight(settings,template)
     state['last_result']='STAGING'
     save(settings['state_file'],state)
@@ -1067,7 +1090,9 @@ def installation_baseline(settings,plan,state):
     no_dhan_socket_owner(owners)
     units={n:hashlib.sha256((UNIT_ROOT/n).read_bytes()).hexdigest() if (UNIT_ROOT/n).exists() else None for n in SERVICES[3:]}
     deployment=state.get('deployment') or {}
-    can_resume=bool(collector and deployment.get('status')=='EMERGENCY_LIVE_VERIFIED' and
+    can_resume=bool(collector and deployment.get('revision') not in (
+                    'bb602936c1c71ea9365ecc4c397b15b0598dc19e','04e93fa5bad883118c1e39d7e2ac52138aa2b1d8') and
+                    deployment.get('status')=='EMERGENCY_LIVE_VERIFIED' and
                     identities.get(SERVICES[3],{}).get('revision')==deployment.get('revision'))
     kind=('active_unified' if unified else 'active_legacy' if collector else
           'inactive_collector' if pids[SERVICES[4]] else 'clean_installation')
@@ -1076,7 +1101,6 @@ def installation_baseline(settings,plan,state):
 
 
 def prepare_installation(request,settings,template,state):
-    release.assert_after_market()
     revision=request['revision']
     if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('Pinned committed revision required')
     preflight(settings,template)
@@ -1109,7 +1133,6 @@ def installation_previous(ticket):
 
 
 def prevalidate_installation(settings,template,state):
-    release.assert_after_market()
     ticket=state['installation']; plan=ticket['plan']; root=Path(ticket['root'])
     if Path(ticket['journal']).exists() or any(plan[r+'_release']!=str(root/r) for r in ('collector','terminal')):
         raise ValueError('Prevalidated installation has an existing service transaction or mismatched role path')
@@ -1120,17 +1143,21 @@ def prevalidate_installation(settings,template,state):
     report=json.loads(command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')]))
     if report.get('status')!='PASS' or report.get('broker_connections')!=0: raise ValueError('Fresh Linux IPC acceptance failed')
     command(['systemd-analyze','verify',*[str(root/'units'/plan[k]) for k in ('collector_service','terminal_service')]])
-    ticket.update(status='PREVALIDATED',nonce=secrets.token_hex(24),expires=time.time()+300,used=False)
+    ticket.update(status='PREVALIDATED',nonce=secrets.token_hex(24),expires=time.time()+300,used=False,
+                  interruption=release.market_collection_hours())
     state['last_result']='INSTALLATION_PREVALIDATED'; save(settings['state_file'],state)
     return dict(state='INSTALLATION_PREVALIDATED',revision=plan['revision'],nonce=ticket['nonce'],
-                expires=ticket['expires'],baseline=proof['kind'],services_modified=False)
+                expires=ticket['expires'],baseline=proof['kind'],services_modified=False,
+                interruption=ticket['interruption'])
 
 
 def activate_installation(request,settings,template,state):
-    release.assert_after_market()
     ticket=state.get('installation') or {}; revision=request.get('revision')
+    live=bool(ticket.get('interruption'))
+    if (release.market_collection_hours() and not live) or (live and request.get('interrupt_live') is not True):
+        raise ValueError('Trading-session interruption requires a fresh staged warning and INTERRUPT-LIVE approval')
     if (ticket.get('status')!='PREVALIDATED' or ticket.get('used') or ticket.get('revision')!=revision or
-        request.get('approval')!='cutover:'+str(revision) or time.time()>=ticket.get('expires',0) or
+        request.get('approval')!='cutover:'+str(revision)+(' INTERRUPT-LIVE' if live else '') or time.time()>=ticket.get('expires',0) or
         not secrets.compare_digest(str(request.get('nonce','')),str(ticket.get('nonce','missing')))):
         raise ValueError('Fresh single-use cutover:revision approval and nonce required')
     ticket.update(status='ACTIVATING',used=True); save(settings['state_file'],state)
@@ -1138,10 +1165,13 @@ def activate_installation(request,settings,template,state):
     services=ManagedServices(plan,settings,journal.parent/'units')
     services.installation_evidence=ticket['baseline']; services.installation_previous=previous
     services.approval_expires=ticket['expires']
+    services.live_installation=live
+    if live:
+        services.interruption_started=time.time(); services.parquet_before=parquet_inventory(settings)
     state['pending']=dict(revision=revision,plan=plan,journal=str(journal),previous=copy.deepcopy(previous.get('deployment')))
     state['last_result']='CUTOVER_PENDING'; save(settings['state_file'],state)
     try:
-        release.transition(plan,'cutover',request['approval'],journal,services)
+        release.transition(plan,'cutover','cutover:'+revision,journal,services)
     except BaseException as exc:
         record=json.loads(journal.read_text()) if journal.exists() else {}
         reason=getattr(services,'last_health_failure',None) or (redact_logs(str(exc)) if isinstance(exc,RuntimeError) else public_error(exc))
@@ -1149,14 +1179,16 @@ def activate_installation(request,settings,template,state):
         state['last_result']=('FAILED_PREVALIDATION' if not record else
                               'FAILED_ROLLED_BACK' if record.get('status') in ('rolled_back','rolled_back_degraded') else 'FAILED_SEE_TRANSACTION')
         save(settings['state_file'],state)
-        if isinstance(exc,Exception): raise ValueError('Installation '+state['last_result']+': '+reason) from None
+        if isinstance(exc,Exception): raise ValueError('Installation '+state['last_result']+': '+reason+
+            '; preserve journals. Inspect bash deploy.sh --status and --logs; retry a reviewed fix with bash deploy.sh and fresh approval. Do not restart the broken collector.') from None
         raise
     ticket['status']='INSTALLED'
-    state['deployment']=dict(revision=revision,status='DEPLOYED_AWAITING_LIVE_VALIDATION',feed=services.feed_state,
+    status='DEPLOYED_LIVE_VERIFIED' if live else 'DEPLOYED_AWAITING_LIVE_VALIDATION'
+    state['deployment']=dict(revision=revision,status=status,feed=services.feed_state,
                              plan=plan,journal=str(journal),previous=previous.get('deployment'))
-    state['last_result']='DEPLOYED_AWAITING_LIVE_VALIDATION'; save(settings['state_file'],state)
+    state['last_result']=status; save(settings['state_file'],state)
     return dict(state=state['last_result'],revision=revision,feed=services.feed_state,ipc='HANDSHAKE_PASS',
-                installation_verified=True,live_dhan_verified=False)
+                installation_verified=True,live_dhan_verified=live)
 
 
 def parquet_inventory(settings):
@@ -1396,7 +1428,7 @@ def live_predicates(sample,health,market):
         fresh('terminal_'+stream+'_age_ms',local.get('source_timestamps_ms',{}).get(stream))
         fresh('ipc_'+stream+'_age_ms',sample.get('stamps',{}).get(stream))
     check('depth_sides',sample.get('sides'),['bid','ask'],set(sample.get('sides',[]))=={'bid','ask'})
-    for key in ('slow_callbacks','invalid_events','callback_errors','subscriber_drops','processing_overflows','processing_discarded','unfinished_readers','unfinished_processing'):
+    for key in ('gaps','slow_callbacks','invalid_events','callback_errors','subscriber_drops','processing_overflows','processing_discarded','unfinished_readers','unfinished_processing'):
         check('terminal_'+key,local.get(key,0),0,local.get(key,0)==0)
     maximum=local.get('max_callback_ms',0)
     check('terminal_max_callback_ms',maximum,'0..2500',type(maximum) in (int,float) and 0<=maximum<=2500)

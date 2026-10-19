@@ -231,7 +231,7 @@ def transition(plan, action, approval, journal, services=None):
     if emergency:
         services.emergency_precheck()
     else:
-        assert_after_market()
+        if not getattr(services,'live_installation',False): assert_after_market()
         if hasattr(services,'installation_evidence'): services.installation_precheck()
     # Exact lock identity is mandatory, not merely a matching string.
     verify_lock_identity(plan)
@@ -254,6 +254,8 @@ def transition(plan, action, approval, journal, services=None):
     if hasattr(services,'installation_evidence'):
         record.update(installation_evidence=services.installation_evidence,
                       resume_acquisition=services.installation_evidence['resume_acquisition'])
+        if getattr(services,'live_installation',False):
+            record.update(resume_acquisition=False,live_installation=True)
     if emergency:
         record.update(emergency=True,keep_terminal=services.keep_terminal,
                       emergency_evidence=getattr(services,'evidence',{}))
@@ -261,6 +263,9 @@ def transition(plan, action, approval, journal, services=None):
     if hasattr(services,'snapshot_configuration'):
         services.snapshot_configuration(record); save(record)
     try:
+        if record.get('live_installation'):
+            record['cutover_gap']={'interruption_started_ts':time.time(),'research_continuity':'PARTIAL',
+                                   'kind':'conservative_interruption_window'}; save(record)
         for key in ('terminal_service','collector_service','legacy_terminal_service','constituents_service','legacy_collector_service'):
             if key == 'terminal_service' and record.get('keep_terminal'): continue
             if services.active(plan[key]): services.action('stop',plan[key])
@@ -272,20 +277,30 @@ def transition(plan, action, approval, journal, services=None):
         if not record.get('keep_terminal'): services.action('start',plan['terminal_service'])
         if not services.active(plan['terminal_service']): raise RuntimeError('Candidate terminal failed')
         if not services.local_health(): raise RuntimeError('Terminal must expose feed_source=local')
+        if record.get('live_installation'):
+            record['acceptance']=services.live_evidence
+            record['cutover_gap']['fresh_data_confirmed_ts']=time.time()
         record['status']='emergency_live_verified' if emergency else 'started_acceptance_pending'
         if emergency: record['acceptance']=getattr(services,'live_evidence',{})
         save(record)
     except BaseException:
+        if record.get('live_installation'):
+            record['acceptance']=getattr(services,'live_evidence',{})
+            record['cutover_gap']['failure_ts']=time.time(); save(record)
         restore(record)
         raise
     return record
 
 
 def assert_after_market():
+    if market_collection_hours():
+        raise ValueError('Automatic transitions are refused during market collection hours')
+
+
+def market_collection_hours():
     now=datetime.now(ZoneInfo('Asia/Kolkata'))
     minutes=now.hour*60+now.minute
-    if now.weekday()<5 and 9*60+15 <= minutes <= 15*60+40:
-        raise ValueError('Automatic transitions are refused during market collection hours')
+    return now.weekday()<5 and 9*60+15 <= minutes <= 15*60+40
 
 
 def verify_staged_inputs(plan):

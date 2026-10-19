@@ -169,6 +169,7 @@ class Installed(Services):
 
 
 def activation(tmp_path,monkeypatch,active=False,resume=False,fail=False):
+    monkeypatch.setattr(release,'market_collection_hours',lambda:False)
     p=plan(); journal=tmp_path/'transaction.json'; archive=tmp_path/'prior-state.json'; archive.write_text('{}')
     proof=dict(pids={n:0 for n in remote.SERVICES},resume_acquisition=resume)
     proof['pids'][remote.SERVICES[4]]=20
@@ -218,12 +219,85 @@ def test_failure_restores_only_safe_acquisition_and_original_terminal(tmp_path,m
     assert json.loads(j.read_text())['resume_acquisition'] is resume
 
 
-def test_market_hours_refused_before_any_mutation(tmp_path,monkeypatch):
-    p,state,_,_=host(tmp_path,monkeypatch,True)
-    monkeypatch.setattr(release,'assert_after_market',Mock(side_effect=ValueError('market hours')))
-    before=copy.deepcopy(state)
-    with pytest.raises(ValueError,match='market hours'): remote.prepare_installation(dict(revision='a'*40),{},p,state)
-    assert state==before
+def test_market_hours_refuse_approval_without_interruption_warning(tmp_path,monkeypatch):
+    request,settings,p,state,s,j=activation(tmp_path,monkeypatch,active=True)
+    monkeypatch.setattr(release,'market_collection_hours',lambda:True)
+    with pytest.raises(ValueError,match='INTERRUPT-LIVE'): remote.activate_installation(request,settings,p,state)
+    assert not s.calls and not state['installation']['used']
+
+
+@pytest.mark.parametrize('approved',[False,True])
+@pytest.mark.parametrize('fail',[False,True])
+def test_live_ordinary_transaction_requires_explicit_context_and_never_restarts_old(tmp_path,monkeypatch,approved,fail):
+    request,settings,p,state,s,j=activation(tmp_path,monkeypatch,active=True,resume=True,fail=fail)
+    monkeypatch.setattr(release,'market_collection_hours',lambda:True)
+    monkeypatch.setattr(remote,'parquet_inventory',lambda settings:{'synthetic':{}})
+    state['installation']['interruption']=True
+    s.live_evidence=dict(phase='accepted' if not fail else 'deadline')
+    if approved:
+        request.update(interrupt_live=True,approval=request['approval']+' INTERRUPT-LIVE')
+    if not approved:
+        with pytest.raises(ValueError,match='INTERRUPT-LIVE'): remote.activate_installation(request,settings,p,state)
+        assert not s.calls and not state['installation']['used']; return
+    if fail:
+        with pytest.raises(ValueError,match='FAILED_ROLLED_BACK'): remote.activate_installation(request,settings,p,state)
+        assert not s.active(p['collector_service'])
+        assert s.calls.count(('start',p['collector_service']))==1
+    else:
+        result=remote.activate_installation(request,settings,p,state)
+        assert result['state']=='DEPLOYED_LIVE_VERIFIED' and result['live_dhan_verified']
+    record=json.loads(j.read_text())
+    assert record['resume_acquisition'] is False and record['cutover_gap']['research_continuity']=='PARTIAL'
+    assert record['acceptance']==s.live_evidence and state['installation']['used']
+
+
+def test_local_live_warning_and_exact_approval(monkeypatch,capsys):
+    monkeypatch.setattr(local.sys,'stdin',SimpleNamespace(isatty=lambda:True))
+    challenge=dict(nonce='fresh',interruption=True)
+    monkeypatch.setattr('builtins.input',lambda prompt:'cutover:'+'a'*40+' fresh')
+    with pytest.raises(ValueError,match='declined'): local.approve_installation('a'*40,challenge)
+    monkeypatch.setattr('builtins.input',lambda prompt:'cutover:'+'a'*40+' fresh INTERRUPT-LIVE')
+    assert local.approve_installation('a'*40,challenge)=='cutover:'+'a'*40+' INTERRUPT-LIVE'
+    assert 'unavoidable research data gap' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('fault',['ordinary_approval','nonce','expired','used'])
+def test_live_approval_is_server_validated_and_single_use(tmp_path,monkeypatch,fault):
+    request,settings,p,state,s,j=activation(tmp_path,monkeypatch,active=True)
+    monkeypatch.setattr(release,'market_collection_hours',lambda:True)
+    state['installation']['interruption']=True
+    request.update(interrupt_live=True,approval=request['approval']+' INTERRUPT-LIVE')
+    if fault=='ordinary_approval': request['approval']='cutover:'+p['revision']
+    elif fault=='nonce': request['nonce']='old'
+    elif fault=='expired': state['installation']['expires']=0
+    else: state['installation']['used']=True
+    with pytest.raises(ValueError,match='single-use'): remote.activate_installation(request,settings,p,state)
+    assert not s.calls
+
+
+@pytest.mark.parametrize('fault',[None,'core','equity','timeout'])
+def test_live_writer_completion_proof_required(monkeypatch,tmp_path,fault):
+    s=remote.ManagedServices(plan(),{},tmp_path); s.last_stopped_collector=123; s.interruption_started=100
+    core='All core Parquet writers drained before singleton lock release'
+    equity='Equity writer shutdown: pending=0 drops=0 errors=0 alive=False'
+    logs=('' if fault=='core' else core)+'\n'+('' if fault=='equity' else equity)
+    monkeypatch.setattr(remote,'command',lambda args:('timeout' if fault=='timeout' else 'success') if args[0]=='systemctl' else logs)
+    if fault:
+        with pytest.raises(ValueError,match='writer completion'): s.verify_writer_completion()
+    else: s.verify_writer_completion()
+
+
+@pytest.mark.parametrize('accepted',[False,True])
+def test_ordinary_live_acceptance_reuses_strict_validator(monkeypatch,tmp_path,accepted):
+    service=remote.ManagedServices(plan(),{},tmp_path)
+    service.live_installation=True; service.interruption_started=100; service.parquet_before={'prior':{}}
+    validator=SimpleNamespace(local_health=lambda:accepted,live_evidence=dict(failure='stale market data'),feed_state='RECEIVING')
+    factory=Mock(return_value=validator); monkeypatch.setattr(remote,'EmergencyServices',factory)
+    assert service.local_health() is accepted
+    assert factory.call_args.args[-1]=={'inactive':True}
+    assert validator.started==100 and validator.before=={'prior':{}}
+    assert service.live_evidence==validator.live_evidence
+    if not accepted: assert service.last_health_failure=='stale market data'
 
 
 def test_ordinary_approval_ignores_reusable_environment(monkeypatch):

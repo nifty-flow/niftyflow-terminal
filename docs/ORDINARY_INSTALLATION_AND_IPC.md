@@ -21,8 +21,9 @@ revisions, interpreters, lock ownership and Dhan socket owners. It supports acti
 healthy or unhealthy services, a stopped collector and running local terminal,
 completed degraded rollback records, and a clean provisioned installation.
 Unknown processes, multiple acquisition owners, ambiguous systemd state,
-unresolved service journals and changed evidence are refused. Market-hours
-protection remains intact for the ordinary command.
+unresolved service journals and changed evidence are refused. During trading,
+the ordinary command requires a fresh explicit `INTERRUPT-LIVE` approval and
+strict live acceptance; see [the approval procedure](ONE_COMMAND_DEPLOYMENT.md).
 
 Completed failure tickets are historical evidence, not a requirement to restart
 their broken collector. The controller follows and checksum-validates retained

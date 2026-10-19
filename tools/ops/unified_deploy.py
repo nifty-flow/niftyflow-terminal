@@ -95,13 +95,17 @@ def approve_emergency(action, revision, challenge):
 def approve_installation(revision,challenge):
     """The ordinary command requests one fresh approval after both roles stage."""
     expected='cutover:'+revision+' '+challenge['nonce']
+    if challenge.get('interruption'):
+        print('WARNING: ACTIVE TRADING SESSION. This stops live collection and both services, flushes writers, and creates an unavoidable research data gap. Failed acquisition will remain stopped; the broken collector will not restart.',flush=True)
+        expected+=' INTERRUPT-LIVE'
     print(json.dumps(challenge,indent=2),flush=True)
     if not sys.stdin.isatty():
         raise ValueError('Installation staged; interactive approval required. Rerun bash deploy.sh in Git Bash or a Windows console')
-    try: answer=input('After-hours installation: type '+expected+' to change services: ')
+    label='Trading-session interruption' if challenge.get('interruption') else 'After-hours installation'
+    try: answer=input(label+': type '+expected+' to change services: ')
     except EOFError: raise ValueError('Approval input closed; rerun bash deploy.sh to revalidate retained staging') from None
     if answer!=expected: raise ValueError('Installation approval declined; staging retained')
-    return 'cutover:'+revision
+    return 'cutover:'+revision+(' INTERRUPT-LIVE' if challenge.get('interruption') else '')
 
 
 def main(argv=None):
@@ -173,7 +177,8 @@ def main(argv=None):
         else:
             challenge=remote(config,'deploy',revision=revision)
             approval=approve_installation(revision,challenge)
-            result=remote(config,'deploy',revision=revision,approval=approval,nonce=challenge['nonce'])
+            result=remote(config,'deploy',revision=revision,approval=approval,nonce=challenge['nonce'],
+                          **({'interrupt_live':True} if challenge.get('interruption') else {}))
     print(json.dumps(result,indent=2))
 
 
