@@ -277,7 +277,10 @@ class ManagedServices(release.SystemServices):
     def installation_precheck(self):
         if not getattr(self,'live_installation',False): release.assert_after_market()
         current=installation_baseline(self.settings,self.plan,self.installation_previous)
-        if current!=self.installation_evidence: raise ValueError('Installation baseline changed before service action')
+        compare_installation_baseline(self.installation_evidence,current,'before service action')
+        # Freshly verified sockets are shutdown evidence, not a deployment
+        # invariant: accepted IPC connections and upstream sockets can rotate.
+        self.installation_evidence=current
         if time.time()>=self.approval_expires: raise ValueError('Installation approval expired before service changes')
         if not getattr(self,'live_installation',False): release.assert_after_market()
 
@@ -1034,6 +1037,22 @@ def completed_transactions(state):
     return result
 
 
+def compare_installation_baseline(expected,actual,phase):
+    """Compare reviewed invariants only, after fresh ownership verification."""
+    differences=[]
+    def compare(a,b,path):
+        if isinstance(a,dict) and isinstance(b,dict):
+            for key in sorted(a.keys()|b.keys()):
+                if not path and key=='collector_sockets': continue
+                field=path+'.'+key if path else key
+                if key not in a or key not in b: differences.append(field)
+                else: compare(a[key],b[key],field)
+        elif a!=b: differences.append(path)
+    compare(expected,actual,'')
+    if differences:
+        raise ValueError('Installation baseline changed '+phase+': '+', '.join(differences[:64]))
+
+
 def installation_baseline(settings,plan,state):
     """Read-only ordinary installation eligibility, including stopped acquisition."""
     release.verify_lock_identity(plan); check_process_owners()
@@ -1138,7 +1157,7 @@ def prevalidate_installation(settings,template,state):
         raise ValueError('Prevalidated installation has an existing service transaction or mismatched role path')
     previous=installation_previous(ticket)
     proof=installation_baseline(settings,template,previous)
-    if proof!=ticket['baseline']: raise ValueError('Installation baseline changed; no service changed')
+    compare_installation_baseline(ticket['baseline'],proof,'before approval; no service changed')
     release.verify_staged_inputs(plan)
     report=json.loads(command([sys.executable,str(root/'collector/tools/ops/unified_linux_verify.py')]))
     if report.get('status')!='PASS' or report.get('broker_connections')!=0: raise ValueError('Fresh Linux IPC acceptance failed')
