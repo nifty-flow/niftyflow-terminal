@@ -40,6 +40,7 @@ EMERGENCY_FAILURE_SECONDS = 60
 EMERGENCY_ACCEPTANCE_SECONDS = 420
 EMERGENCY_APPROVAL_SECONDS = 300
 VALIDATION_REPORT_SECONDS = 5
+IPC_OBSERVER_SECONDS = 5
 
 
 def io_timeout(normal):
@@ -734,13 +735,19 @@ class IPCObservationError(ValueError):
 
 def ipc_observation():
     """Observe real events independently of terminal HTTP. No broker imports."""
+    remaining=(HEALTH_DEADLINE.get()-time.monotonic()) if HEALTH_DEADLINE.get() is not None else None
+    if remaining is not None and remaining<IPC_OBSERVER_SECONDS:
+        raise IPCObservationError(dict(phase='not_started_budget',counts={},failed_predicates=[dict(
+            predicate='observer_budget',actual=max(0,remaining),required='at least 5 seconds remaining')]))
     code='''import os
 os.nice(10)
 import socket,struct,json,time,math,datetime
-out=dict(counts={},stamps={},sides=[],equities=[],control={},ids={},predicates={},failed_predicates=[],phase='starting')
+started=time.monotonic()
+out=dict(counts={},stamps={},sides=[],equities=[],control={},ids={},predicates={},failed_predicates=[],phase='starting',pid=os.getpid())
 class Rejected(Exception): pass
 def report():
- out['reported_ts_ms']=int(time.time()*1000); print(json.dumps(out,separators=(',',':')),flush=True)
+ out['reported_ts_ms']=int(time.time()*1000); out['elapsed_seconds']=time.monotonic()-started
+ print(json.dumps(out,separators=(',',':')),flush=True)
 def check(name,actual,required,valid):
  out['predicates'][name]=dict(actual=actual,required=required,passed=bool(valid))
  if not valid:
@@ -773,13 +780,13 @@ try:
   s.sendall(struct.pack('!I',len(b))+b)
   h=read(s); check('hello',[h.get('event_type'),h.get('schema_version')],['hello',1],h.get('event_type')=='hello' and h.get('schema_version')==1)
   check('hello_sequence',h.get('sequence'),'nonnegative integer',type(h.get('sequence'))==int and h['sequence']>=0)
-  seq=h['sequence']; end=time.monotonic()+2; out['phase']='observing'; report(); last_report=time.monotonic()
+  seq=h['sequence']; out['sequence']=seq; end=time.monotonic()+2; out['phase']='observing'; report(); last_report=time.monotonic()
   while time.monotonic()<end:
    try: e=read(s)
    except TimeoutError: break
    check('schema',e.get('schema_version'),1,e.get('schema_version')==1)
    check('epoch',e.get('epoch'),h.get('epoch'),bool(h.get('epoch')) and e.get('epoch')==h['epoch'])
-   check('sequence',e.get('sequence'),seq+1,e.get('sequence')==seq+1); seq=e['sequence']
+   check('sequence',e.get('sequence'),seq+1,e.get('sequence')==seq+1); seq=e['sequence']; out['sequence']=seq
    k=e.get('stream'); p=e.get('payload',{})
    check('stream',k,'control/depth/futures/spot/equity_quote',k in ('control','depth','futures','spot','equity_quote'))
    check('payload',type(p).__name__,'dict',isinstance(p,dict))
@@ -812,15 +819,27 @@ except Rejected: out['phase']='rejected'
 except Exception as exc:
  out['failed_predicates'].append(dict(predicate='observer_io_or_decode',actual=type(exc).__name__,required='complete valid frame')); out['phase']='rejected'
 report()'''
+    args=['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-I','-S','-B','-c',code]
+    started=time.monotonic()
+    process=dict(command=args[:-1]+['[observer source sha256='+hashlib.sha256(code.encode()).hexdigest()+']'],
+                 configured_timeout_seconds=IPC_OBSERVER_SECONDS,remaining_budget_seconds=remaining)
     try:
-        raw=command(['runuser','-u','ubuntu','-g','niftyflow-feed','--',sys.executable,'-I','-S','-B','-c',code],timeout=5,isolated=True)
+        raw=command(args,timeout=IPC_OBSERVER_SECONDS,isolated=True)
     except (subprocess.TimeoutExpired,subprocess.CalledProcessError) as exc:
         raw=getattr(exc,'stdout',None) or ''
         if isinstance(raw,bytes): raw=raw.decode('utf-8',errors='replace')
         sample=observer_result(raw)
-        sample.setdefault('failed_predicates',[]).append(dict(predicate='observer_process',actual=type(exc).__name__,required='complete within 5 seconds'))
+        process.update(elapsed_seconds=time.monotonic()-started,actual_timeout_seconds=getattr(exc,'timeout',None),
+            returncode=getattr(exc,'returncode',None),stderr=redact_logs(str(getattr(exc,'stderr','') or ''))[-2000:],
+            cleanup='process_group_killed_launcher_reaped' if isinstance(exc,subprocess.TimeoutExpired) else 'launcher_reaped')
+        sample['observer_process']=process
+        timeout=getattr(exc,'timeout',IPC_OBSERVER_SECONDS)
+        required='complete within '+str(timeout)+' seconds' if isinstance(exc,subprocess.TimeoutExpired) else 'exit 0'
+        sample.setdefault('failed_predicates',[]).append(dict(predicate='observer_process',actual=type(exc).__name__,required=required))
         raise IPCObservationError(sample) from None
     sample=observer_result(raw)
+    process.update(elapsed_seconds=time.monotonic()-started,returncode=0,cleanup='launcher_reaped')
+    sample['observer_process']=process
     if sample.get('phase')!='complete' or sample.get('failed_predicates'): raise IPCObservationError(sample)
     return sample
 
@@ -1488,6 +1507,12 @@ print(json.dumps(dict(accepted=ok,evidence=getattr(s,'live_evidence',{}))))
                     self.feed_state='RECEIVING'
                     return True
                 except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                    if isinstance(exc,IPCObservationError) and exc.sample.get('phase')=='not_started_budget':
+                        # Preserve the actual previous data-quality rejection;
+                        # a shortened final probe cannot overturn that evidence.
+                        self.validation_progress('deadline',failure=last_error,failure_kind='predicate_deadline',
+                                                 observer_budget=exc.sample)
+                        return False
                     last_error=public_error(exc)
                     if isinstance(exc,IPCObservationError):
                         self.live_evidence['ipc_probe']=exc.sample
