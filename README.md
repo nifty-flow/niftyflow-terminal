@@ -1,16 +1,36 @@
-# NIFTYFlow Terminal v0.15.4.3
+# NIFTYFlow Terminal
 
-The current analytical architecture is documented in [the master roadmap](docs/NIFTYFlow_Master_Roadmap_and_Architecture.md). Phase 9 provides historical replay research tools; execution modelling and out-of-sample strategy validation remain pending.
+A real-time and replayable NIFTY market-microstructure research terminal. It combines 5-minute AMT context, 1-minute execution context and high-resolution depth/flow evidence. Signals are deterministic paper observations, not broker orders or proof of profitability. Application version: [VERSION](VERSION).
 
-See [repository layout and commands](docs/REPOSITORY_LAYOUT.md), [Phase 9 guide](docs/phases/phase9/PHASE9_GUIDE.md), and [phase documents](docs/phases/).
+## Start with the assigned Issue
 
-## Historical implementation notes — v0.9.1
+- [GitHub Issues](https://github.com/hashimm10/niftyflow-terminal/issues): task scope and acceptance criteria; one Issue per focused implementation task.
+- [CURRENT_STATUS](docs/CURRENT_STATUS.md): dated source/installation/live-verification evidence and unresolved issues.
+- [Master architecture](docs/NIFTYFlow_Master_Roadmap_and_Architecture.md): design and research/data semantics; dated roadmap sections are historical checkpoints.
+- [AGENTS.md](AGENTS.md): contributor/Codex instructions; read only material relevant to the assigned task.
 
-The following notes describe earlier releases. Use `VERSION` and the master roadmap for current status.
+Use the [repository layout](docs/REPOSITORY_LAYOUT.md) to locate components and focused checks. Consult the [Phase 9 guide](docs/phases/phase9/PHASE9_GUIDE.md) only for assigned historical-research work. Existing analytical engines are not a new build assignment.
+
+## Deployment
+
+The ordinary operator workflow, from a clean committed checkout in Windows Git Bash or a configured Bash environment, is:
+
+```bash
+bash deploy.sh
+```
+
+See [DEPLOYMENT.md](docs/DEPLOYMENT.md) for configuration, fresh approval, safeguards and result meanings. The unified collector and local terminal are separate services; do not use manual legacy service restarts or create another deployment mode. Installation success and live-feed verification are different outcomes. Current production state is documented only with its evidence date in [CURRENT_STATUS](docs/CURRENT_STATUS.md).
+
+## Historical implementation notes
+
+<details>
+<summary>Earlier release notes (v0.9.1/Phase 3 and initial unified candidate)</summary>
+
+These notes are retained for provenance, not current operating instructions or a task list. Within this section, “current”, “not yet implemented” and “not deployed” describe the release being discussed. Use VERSION, CURRENT_STATUS and the assigned Issue for present work. Technical research limitations remain applicable unless later verified evidence establishes otherwise.
 
 NIFTYFlow is a live NIFTY microstructure terminal with a deterministic historical replay path. The live system uses Dhan 200-level DOM + NIFTY Futures Full + Spot. The research path uses recorded Parquet data and feeds the **same Event Engine V1 and Liquidity Zone Engine V1**.
 
-## Current architecture
+## Architecture at the historical release
 
 ```text
 Dhan / Parquet
@@ -35,7 +55,7 @@ Live mode and replay mode share the engine contracts. Replay uses recorded times
 
 ## Important v0.7 issue fixed in v0.8
 
-The first replay against 2026-10-05 processed 256795 records but reconstructed **0 complete depth books**. The supplied result showed 25855 futures inputs, 230940 spot inputs, `flow_missing_book=4991`, `events=0`, and `zones=0`. This was a data-reconstruction problem, not evidence that the Event/Zone engines had no activity. fileciteturn1file0L2-L24
+The first replay against 2026-10-05 processed 256795 records but reconstructed **0 complete depth books**. The supplied result showed 25855 futures inputs, 230940 spot inputs, `flow_missing_book=4991`, `events=0`, and `zones=0`. This was a data-reconstruction problem, not evidence that the Event/Zone engines had no activity. (Earlier supplied replay report; its chat attachment is not stored in this repository.)
 
 The v0.8 reader no longer assumes `snapshot_id` represents a complete paired bid+ask book. It reconstructs bid/ask side packets using packet timestamps and the same 1500ms pairing tolerance used by the live OrderBookEngine. The old zero-depth replay artifacts must not be used for research.
 
@@ -90,28 +110,9 @@ Interactive Replay UI
 
 Every recorded engine input is still processed. The UI frame stream is only visually decimated to the configured frame interval (100ms by default) so the browser remains responsive.
 
-## Prepare and run
+## Historical runtime setup (superseded)
 
-The existing FastAPI service serves the replay page. Keep the existing 8090 service running.
-
-```bash
-cd ~/trading-bot/dhan-pipeline/niftyflow-terminal
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m pip install -r requirements-replay.txt
-
-sudo systemctl restart niftyflow
-```
-
-Open:
-
-```text
-http://localhost:8090/replay
-```
-
-Choose `2026-10-05` and press `PREPARE / LOAD`.
-
-The first cache build may take time because the full historical session is replayed through the V1 engines. After the cache is built, playback/seek/step operations are interactive and do not rerun the Parquet replay.
+The earlier single-service restart/setup procedure is obsolete. Use the current [deployment guide](docs/DEPLOYMENT.md); do not apply legacy production commands from old release notes. The replay route remains `/replay`.
 
 ## CLI replay
 
@@ -279,11 +280,13 @@ python -m py_compile backend/*.py
 ```
 
 The Feature Engine adds no profitability claim. The `MARKET_SIDE_EXIT_OR_CROSS_LIKELY` multi-session result remains an offline research candidate and is not automatically promoted into a live signal feature: that offline exit classification is not yet emitted by the live engine as a finalized event.
-## Unified market data candidate
+## Historical unified-market candidate note (superseded)
 
-The `feature/unified-dhan-market-data` branch includes opt-in unified Dhan
-acquisition and a credential-free local terminal feed. This is not deployed or
-production-ready. See [verification](docs/UNIFIED_MARKET_DATA_VERIFICATION.md),
+The initial `feature/unified-dhan-market-data` review described an opt-in,
+not-yet-deployed candidate. That release-time statement is not current deployment
+evidence. See [CURRENT_STATUS](docs/CURRENT_STATUS.md). Earlier
+[verification](docs/UNIFIED_MARKET_DATA_VERIFICATION.md),
 [deployment](docs/UNIFIED_MARKET_DATA_DEPLOYMENT.md), and
-[rollback](docs/UNIFIED_MARKET_DATA_ROLLBACK.md) before enabling it. Existing
-collector feature flags default off; analytical engine and replay rules are unchanged.
+[rollback](docs/UNIFIED_MARKET_DATA_ROLLBACK.md) records remain historical references.
+
+</details>

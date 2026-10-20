@@ -1,5 +1,7 @@
 # NIFTYFlow Phase 9 — Historical Research V1 (v0.15.0-research)
 
+> **Scope:** Release-time research guide; use only for an assigned historical-research Issue. It is not a mandatory first-session task or a production deployment runbook. See [CURRENT_STATUS](../../CURRENT_STATUS.md), [AGENTS.md](../../../AGENTS.md) and the [current deployment guide](../../DEPLOYMENT.md). Run research in an isolated workstation environment using the appropriate pinned dependencies; package-install/path examples below are historical examples, not instructions to change the production environment. Research semantics and release results below are preserved.
+
 > File paths and commands reflect the repository reorganization. Release-time scope and results are unchanged.
 
 **Deployment model:** additive research-only tools; no changes to live backend, `systemd`, brokers, dashboards, or Phase 8 engine rules. No restart necessary. Designed against the Phase 8 `backend.replay_engine` and `backend.replay_timeline` APIs.
