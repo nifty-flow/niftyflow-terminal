@@ -513,7 +513,6 @@ def normalize_futures_packet(row: Mapping[str, Any], stats: Counter) -> Optional
 def _iter_quote_packets(files, stats, kind, priority, normalize):
     sequence = 0
     last_ns = -1
-    seen_at_time = set()
     for path in files:
         for row in dataframe_records(path):
             normalized = normalize(row, stats)
@@ -524,13 +523,6 @@ def _iter_quote_packets(files, stats, kind, priority, normalize):
             if ns < last_ns:
                 stats[f"{kind}_out_of_order_rows"] += 1
                 raise ValueError(f"{kind} receive time reversed in original row order: {path.name}")
-            if ns != last_ns:
-                seen_at_time.clear()
-            identity = json.dumps(row, sort_keys=True, default=str)
-            if identity in seen_at_time:
-                stats[f"{kind}_duplicate_rows"] += 1
-                continue
-            seen_at_time.add(identity)
             last_ns = ns
             sequence += 1
             yield ReplayRecord(ts, priority, sequence, kind, payload, ns)

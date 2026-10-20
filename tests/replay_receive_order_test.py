@@ -138,7 +138,7 @@ def test_cross_stream_merge_file_boundaries_and_causal_latest_book(tmp_path):
             key=lambda record: record.sort_key()))
     merged = records()
     assert merged == records()
-    assert [r.kind for r in merged] == ['depth', 'futures', 'depth', 'futures', 'spot', 'depth']
+    assert [r.kind for r in merged] == ['depth', 'futures', 'depth', 'futures', 'futures', 'spot', 'depth']
     snapshots = []
     engine = ReplayEngineV1()
     engine.run(merged, on_record=lambda record, current: snapshots.append(
@@ -146,7 +146,7 @@ def test_cross_stream_merge_file_boundaries_and_causal_latest_book(tmp_path):
     assert snapshots[1] == ('futures', 100, 101)
     assert snapshots[3] == ('futures', 100.25, 101)
     assert snapshots[-1] == ('depth', 100.25, 101.25)
-    assert engine.execution_context_engine.health()['stats']['price_observations'] == 2
+    assert engine.execution_context_engine.health()['stats']['price_observations'] == 3
 
 def test_quote_reversal_reported_instead_of_sorted(tmp_path):
     path = tmp_path/'quotes.parquet'
@@ -154,6 +154,34 @@ def test_quote_reversal_reported_instead_of_sorted(tmp_path):
                   for offset in (800, 700)]).to_parquet(path)
     with pytest.raises(ValueError, match='reversed'):
         list(iter_spot_packets([path], Counter()))
+
+@pytest.mark.parametrize('reader,kind', [
+    (iter_futures_packets, 'futures'), (iter_spot_packets, 'spot'),
+])
+@pytest.mark.parametrize('prices', [(100, 101, 100), (100, 100, 100)])
+@pytest.mark.parametrize('split', [None, 1, 2])
+@pytest.mark.parametrize('received_at', [
+    TS, pd.Timestamp('2026-10-06T09:15:09.000123+05:30'),
+])
+def test_same_timestamp_quotes_preserve_every_source_row(tmp_path, reader, kind, prices, split, received_at):
+    rows = pd.DataFrame([{'received_at': received_at, 'ltp': price} for price in prices])
+    first, second = tmp_path/'first.parquet', tmp_path/'second.parquet'
+    if split is None:
+        rows.to_parquet(first, index=False)
+        files = [first]
+    else:
+        rows.iloc[:split].to_parquet(first, index=False)
+        rows.iloc[split:].to_parquet(second, index=False)
+        files = [first, second]
+    stats = Counter()
+    records = list(reader(files, stats))
+    assert [record.payload['ltp'] for record in records] == list(prices)
+    assert [record.sequence for record in records] == [1, 2, 3]
+    assert all(record.timestamp_ms == TS for record in records)
+    assert all(record.source_timestamp_ns == parse_timestamp_ns(received_at) for record in records)
+    assert records == list(reader(files, Counter()))
+    assert stats[f'{kind}_packets'] == 3
+    assert stats.get(f'{kind}_duplicate_rows', 0) == 0
 
 def test_old_cache_is_preserved_and_not_rebuilt_on_discovery(tmp_path):
     import json
