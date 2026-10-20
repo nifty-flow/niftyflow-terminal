@@ -1,5 +1,7 @@
 # NIFTYFlow — Master Architecture, Scope, Roadmap & Non-Deviation Reference
 
+> **Navigation (20 October 2026):** This remains the design reference. Dated status, deployment and next-action sections below retain their original audit scope. See [CURRENT_STATUS](CURRENT_STATUS.md) for the latest recorded checkpoint and evidence limits; [GitHub Issues](https://github.com/hashimm10/niftyflow-terminal/issues) assign implementation work. Read only sections relevant to the assigned Issue, as directed by [AGENTS.md](../AGENTS.md). This note does not revise the architecture or historical research conclusions.
+
 **Document purpose:** Canonical project-reference document for NIFTYFlow. Use this file as the source of truth when continuing development in a future chat so the project does not drift away from the original goal.
 
 

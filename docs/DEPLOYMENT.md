@@ -1,3 +1,47 @@
+# Unified collector + terminal deployment
+
+This is the current operator entry point for the unified implementation branch. Read [CURRENT_STATUS](CURRENT_STATUS.md) for the source baseline, last observed installation and evidence date. A successful test run or an active unit alone is not live verification.
+
+## Ordinary workflow
+
+Use a clean committed checkout of the reviewed unified revision, with the existing ignored `.env.deploy` JSON configuration, trusted SSH configuration and protected Oracle settings already provisioned. Use the isolated `.venv-unified` development environment and the pinned `requirements-unified-dev.txt` / `requirements-unified.lock` dependencies; local Git/Bash/OpenSSH and Node.js are required. The existing Oracle controller uses `/home/ubuntu/miniconda/bin/python` 3.14 and builds separate role environments. Do not apply the legacy Python/service/environment assumptions archived below.
+
+From the repository in Windows Git Bash (or a configured Bash environment):
+
+```bash
+bash deploy.sh
+```
+
+The same existing controller tests and packages immutable committed code, checks service/process ownership and the original singleton lock, stages both roles with checksums/Linux IPC/systemd validation, then requests one fresh revision-specific approval before service changes. Existing data, credentials, separate environments, failed journals and rollback snapshots are preserved.
+
+Prefer after-hours maintenance. Type exactly the displayed `cutover:<full revision> <fresh nonce>` approval. During collection hours, the existing explicit warning and additional `INTERRUPT-LIVE` acknowledgement are mandatory; they authorize an interruption and its recorded data gap. Do not bypass that protection or add another deployment mode.
+
+The controller gracefully stops services, checks writer completion and lock/process/socket release, starts one collector and one local terminal, and validates startup. Unrelated TLS alone is not proof of Dhan ownership; ambiguous acquisition ownership still blocks activation. On failure it retains evidence and restores a safe baseline. A failed/unverified or known-broken collector can remain inactive after rollback; do not manually restart it. The ordinary command already handles a supported inactive-collector/completed degraded-rollback baseline after fresh validation and approval.
+
+## Services and result meanings
+
+| Component | Unified service |
+|---|---|
+| Sole upstream Dhan acquisition, IPC publisher and collector writers | `dhan-unified-collector.service` |
+| Credential-free IPC consumer, analytical engines, API and UI | `niftyflow-local.service` |
+
+`dhan-collector.service`, `niftyflow.service` and `nifty-constituents-collector.service` are legacy rollback references, not additional services to start. Exact active/installed state belongs in CURRENT_STATUS with an evidence date.
+
+- `DEPLOYED_AWAITING_LIVE_VALIDATION`: after-hours installation/startup checks passed; real market packets have not been certified.
+- `DEPLOYED_LIVE_VERIFIED`: that transaction passed strict live acceptance: fresh paired depth, futures/spot, constituent coverage, clean IPC/continuity/latency and new readable Parquet writes. It is not a permanent health guarantee or strategy validation.
+- Failure/rollback states: inspect the exact retained journal and acceptance evidence. Do not infer successful collection or automatically retry a cutover from a generic last error.
+
+For diagnostics, `bash deploy.sh --status` and `bash deploy.sh --logs` are read-only. `bash deploy.sh --dry-run` runs local checks/packaging without contacting Oracle. None is a different installation workflow. Do not use a rollback/bootstrap/emergency command as an ordinary recovery shortcut.
+
+Detailed controller background is in [ordinary installation and IPC](ORDINARY_INSTALLATION_AND_IPC.md) and [one-command deployment](ONE_COMMAND_DEPLOYMENT.md). Their dated provisioning/candidate examples and incident reports are historical evidence, not permission to reprovision an existing host or a statement of current installed status. This documentation change authorizes no deployment or VPS modification.
+
+## Archived single-service procedure (superseded)
+
+<details>
+<summary>Legacy procedure and release-time verification record — do not execute for unified production</summary>
+
+The following original material is retained for history. Its `niftyflow` service, `.venv`, `REMOTE_DIR`, `SSH_KEY`/`REMOTE_PYTHON` overrides, symlink activation and automatic-restart assumptions do not describe the unified dispatcher above. Its test counts and verification statements are release-time observations, not the current checkpoint.
+
 # Local deployment to Oracle VPS
 
 Run deploy.sh from Git Bash or WSL. The script anchors itself to its own repository, so your current directory does not select the upload source. It deploys a clean, committed revision only. It does not deploy uncommitted edits.
@@ -49,3 +93,5 @@ This script is for you to execute when deployment is intended. Development and t
 - The script’s exact package-version check: PASS against the local environment.
 
 Deployment tests now explicitly intercept SSH/scp and use a loopback-only fallback. During the initial harness setup, Git Bash selected the real SSH binary and an authentication attempt to the VPS failed; no remote commands were executed. No deployment or VPS service operation was performed. Full Linux release migration remains untested against the actual VPS.
+
+</details>
