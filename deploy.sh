@@ -4,6 +4,33 @@ set -Eeuo pipefail
 umask 077
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
+# Dispatch before legacy argument parsing; the legacy path below stays intact.
+if git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
+  unified_python="${PYTHON_BIN:-}"
+  if [[ -z "$unified_python" ]]; then
+    if [[ -f .venv-unified/Scripts/python.exe ]]; then unified_python=.venv-unified/Scripts/python.exe
+    elif [[ -x .venv-unified/bin/python ]]; then unified_python=.venv-unified/bin/python
+    else unified_python=python3; fi
+  fi
+  # Mintty/MSYS can report a tty while native Windows Python sees a pipe.
+  # Give interactive deployment prompts a real Windows console through winpty.
+  # This only repairs transport: Python still requires a tty and exact input.
+  emergency_prompt=1
+  for argument in "$@"; do
+    case "$argument" in
+      --emergency-recovery|--emergency-recover-inactive|--emergency-resume|--emergency-rollback) emergency_prompt=1 ;;
+      --dry-run|--status|--logs|--preflight|--recovery-status|--emergency-inspect|--inactive-recovery-inspect|--bootstrap) emergency_prompt=0 ;;
+    esac
+  done
+  if [[ "$emergency_prompt" == 1 && "$OSTYPE" == msys* ]] && test -t 0; then
+    if ! command -v winpty >/dev/null; then
+      echo 'Interactive approval requires Git for Windows winpty; use a Windows console or repair Git installation.' >&2
+      exit 1
+    fi
+    exec winpty "$unified_python" -m tools.ops.unified_deploy "$@"
+  fi
+  exec "$unified_python" -m tools.ops.unified_deploy "$@"
+fi
 usage() {
   cat <<'HELP'
 Usage: bash deploy.sh [--dry-run]
@@ -34,6 +61,10 @@ for command_name in git tar mktemp; do command -v "$command_name" >/dev/null || 
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || fail 'Commit your changes and use a clean checkout before deploying'
 REVISION="$(git rev-parse HEAD)"
 [[ "$REVISION" =~ ^[0-9a-f]{40,64}$ ]] || fail 'Invalid Git revision'
+# Refuse incomplete unified source rather than falling through to legacy packing.
+if git cat-file -e HEAD:backend/local_adapter.py 2>/dev/null || git cat-file -e HEAD:requirements-unified.lock 2>/dev/null; then
+  fail 'Incomplete unified infrastructure revision: legacy deploy.sh is forbidden.'
+fi
 # Explicit committed-source allowlist; .gitignore is not a deployment filter.
 SOURCE_FILES=()
 while IFS= read -r -d '' entry; do

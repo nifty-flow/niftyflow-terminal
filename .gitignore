@@ -24,6 +24,8 @@ credentials/
 service-account*.json
 
 # Python environments and caches
+.venv-unified/
+.venv-unified-linux/
 .venv/
 venv/
 __pycache__/
@@ -50,6 +52,10 @@ logs/
 tmp/
 temp/
 backups/
+.env.deploy
+!.env.deploy.example
+.deploy-settings.json
+.deploy-layout.json
 *.zip
 *.tar
 *.tar.gz

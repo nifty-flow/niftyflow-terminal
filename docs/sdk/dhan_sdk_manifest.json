@@ -1,0 +1,102 @@
+{
+    "python_version": "3.14.7 | packaged by Anaconda, Inc. | (main, Aug 14 2026, 10:21:40) [GCC 14.3.0]",
+    "python_executable": "/home/ubuntu/miniconda/bin/python",
+    "dhanhq_version": "2.2.0",
+    "sdk_files": {
+        "marketfeed.py": {
+            "sha256": "ffa0b8d131b9912e2e620e17902153ffd184d57a84dd1bba95a7d520d5fb46b7",
+            "bytes": 25996
+        },
+        "dhan_context.py": {
+            "sha256": "0b3cfe8e130bbcc64da08755ef2a5e3c1f6672c61125f2acb7651fb9adb22c3f",
+            "bytes": 2159
+        },
+        "dhanhq.py": {
+            "sha256": "8f827bc3f0c608d563b4b36bb31d82b83d53c3d8c69d4567e3e4159ab6ec9ecc",
+            "bytes": 2171
+        }
+    },
+    "marketfeed_modes": {
+        "Ticker": 15,
+        "Quote": 17,
+        "Full": 21,
+        "NSE_FNO": 2,
+        "NSE": 1,
+        "NSE_EQ": "not defined",
+        "IDX": 0
+    },
+    "MarketFeed": {
+        "module": "dhanhq.marketfeed",
+        "signature": "(dhan_context, instruments, version='v2', on_connect=None, on_message=None, on_close=None, on_error=None, on_ticks=None)",
+        "methods": {
+            "_is_ws_closed": "(self)",
+            "_run_async": "(self)",
+            "_run_coroutine": "(self, coro)",
+            "authorize": "(self)",
+            "close_connection": "(self)",
+            "connect": "(self)",
+            "create_header": "(self, feed_request_code, message_length, client_id)",
+            "create_subscription_packet": "(self, instruments, feed_request_code)",
+            "disconnect": "(self)",
+            "get_data": "(self)",
+            "get_exchange_segment": "(self, exchange_code)",
+            "get_instrument_data": "(self)",
+            "pad_with_zeros": "(self, data, length)",
+            "process_data": "(self, data)",
+            "process_full": "(self, data)",
+            "process_market_depth": "(self, data)",
+            "process_oi": "(self, data)",
+            "process_prev_close": "(self, data)",
+            "process_quote": "(self, data)",
+            "process_status": "(self, data)",
+            "process_ticker": "(self, data)",
+            "run": "(self)",
+            "run_forever": "(self)",
+            "server_disconnection": "(self, data)",
+            "start": "(self)",
+            "subscribe_instruments": "(self)",
+            "subscribe_symbols": "(self, symbols)",
+            "unsubscribe_symbols": "(self, symbols)",
+            "utc_time": "(self, epoch_time)",
+            "validate_and_process_tuples": "(self, tuples_list, batch_size=100)"
+        }
+    },
+    "FullDepth": {
+        "module": "dhanhq.fulldepth",
+        "signature": "(dhan_context, instruments, depth_level=20)",
+        "methods": {
+            "close_connection": "(self)",
+            "combine_and_format_depth": "(self, bid_data, ask_data)",
+            "connect": "(self)",
+            "create_header": "(self, feed_request_code, message_length, client_id)",
+            "create_subscription_packet": "(self, instruments, feed_request_code)",
+            "disconnect": "(self)",
+            "get_data": "(self)",
+            "get_exchange_segment": "(self, exchange_code)",
+            "get_instrument_data": "(self)",
+            "pad_with_zeros": "(self, data, length)",
+            "process_200_depth_data": "(self, data, offset)",
+            "process_200_depth_data_body": "(self, data, no_of_rows, is_bid=True)",
+            "process_20_depth_data": "(self, data, offset)",
+            "process_20_depth_data_body": "(self, data, is_bid=True)",
+            "process_data": "(self, data)",
+            "run_forever": "(self)",
+            "server_disconnection": "(self, data)",
+            "subscribe_instruments": "(self)",
+            "subscribe_symbols": "(self, symbols)",
+            "unsubscribe_symbols": "(self, symbols)",
+            "utc_time": "(self, epoch_time)",
+            "validate_and_process_tuples": "(self, tuples_list, batch_size=None)"
+        }
+    },
+    "DhanContext": {
+        "module": "dhanhq.dhan_context",
+        "signature": "(client_id, access_token, disable_ssl=False, pool=None)",
+        "methods": {
+            "get_access_token": "(self)",
+            "get_client_id": "(self)",
+            "get_dhan_http": "(self)",
+            "get_dhan_login": "(self)"
+        }
+    }
+}

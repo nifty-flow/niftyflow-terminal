@@ -1,0 +1,33 @@
+{
+  "revision": "REPLACE_WITH_REVIEWED_40_CHARACTER_GIT_REVISION",
+  "layout_manifest": "/REPLACE_WITH_PROTECTED_CONFIG/layout.json",
+  "collector_release": "/REPLACE_WITH_STAGED/collector",
+  "terminal_release": "/REPLACE_WITH_STAGED/terminal",
+  "collector_venv": "/REPLACE_WITH_STAGED/collector/.venv-collector",
+  "terminal_venv": "/REPLACE_WITH_STAGED/terminal/.venv-terminal",
+  "legacy_collector_venv": "/REPLACE_WITH_ORIGINAL/collector-env",
+  "legacy_terminal_venv": "/REPLACE_WITH_ORIGINAL/terminal-env",
+  "paths": {
+    "COLLECTOR_DATA_ROOT": "/REPLACE_WITH_ORIGINAL/data",
+    "CONSTITUENTS_DATA_DIR": "/REPLACE_WITH_ORIGINAL/data/dhan/nifty/constituents",
+    "COLLECTOR_ENV_FILE": "/REPLACE_WITH_ORIGINAL/.env",
+    "NSE_HOLIDAY_FILE": "/REPLACE_WITH_ORIGINAL/nse_holidays.json",
+    "COLLECTOR_LOCK_FILE": "/REPLACE_WITH_ORIGINAL/dhan_depth_collector.lock"
+  },
+  "baseline_paths": {
+    "COLLECTOR_DATA_ROOT": "/REPLACE_WITH_ORIGINAL/data",
+    "CONSTITUENTS_DATA_DIR": "/REPLACE_WITH_ORIGINAL/data/dhan/nifty/constituents",
+    "COLLECTOR_ENV_FILE": "/REPLACE_WITH_ORIGINAL/.env",
+    "NSE_HOLIDAY_FILE": "/REPLACE_WITH_ORIGINAL/nse_holidays.json",
+    "COLLECTOR_LOCK_FILE": "/REPLACE_WITH_ORIGINAL/dhan_depth_collector.lock"
+  },
+  "baseline_lock_identity": [0, 0],
+  "legacy_collector_service": "dhan-collector.service",
+  "legacy_terminal_service": "niftyflow.service",
+  "constituents_service": "nifty-constituents-collector.service",
+  "collector_service": "dhan-unified-collector.service",
+  "terminal_service": "niftyflow-local.service",
+  "linux_report": "/REPLACE_WITH_PROTECTED_CONFIG/linux-acceptance.json",
+  "linux_acceptance_passed": false,
+  "after_market_approved": false
+}

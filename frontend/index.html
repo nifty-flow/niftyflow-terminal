@@ -1030,7 +1030,16 @@ function addEvent(e) {
 }
 
 function handle(msg) {
-  if (msg.type === 'orderbook') {
+  if (msg.type === 'feed_reset') {
+    for (const key of ['orderbook','trade','marketState','spot','liquidityZones','majorLiquidity',
+                       'latestLtp','prevLtp','selectedEventId']) state[key] = null;
+    state.events = [];
+    analyst.setReplayLoaded({}); // Existing clear-only API; this is the live chart instance.
+    const spotEl = document.getElementById('spotLtp');
+    if (spotEl) spotEl.textContent = price(null);
+    renderTrade(); renderFeatureState(); renderMajorLiquidity(); renderSetupV1();
+    renderPaperSignalV1(); renderEvents(); renderDetail(); renderZones(); drawHeatmap();
+  } else if (msg.type === 'orderbook') {
     state.orderbook = msg;
     analyst.onBook(msg);
     scheduleLegacyDom();

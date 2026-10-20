@@ -1,0 +1,14 @@
+{
+  "inventory_root": "/home/ubuntu/trading-bot/dhan-pipeline",
+  "inventory_report_sha256": null,
+  "observed_at": null,
+  "protected_active_and_rollback_paths": [],
+  "candidates": [],
+  "estimated_recoverable_logical_bytes_after_approval": null,
+  "estimated_recoverable_allocated_bytes_after_approval": null,
+  "off_vps_backup_verified": false,
+  "restore_test_record": null,
+  "operator_approval": null,
+  "deletion_authorized": false,
+  "note": "No deletion tool is provided. Review exact paths, current inodes, active references and verified off-VPS backups independently. Retain all market data, original runtimes and rollback assets."
+}

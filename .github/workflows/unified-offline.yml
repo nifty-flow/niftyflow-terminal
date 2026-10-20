@@ -1,0 +1,20 @@
+name: Unified offline Linux acceptance
+on: [push, pull_request]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements-unified-dev.txt
+      - run: python -m pip check
+      - run: python -m pytest -q
+      - run: python tools/ops/unified_linux_verify.py
+      - run: python -m tests.smoke_test
+      - run: python -m compileall -q backend collectors tools
+      - run: for file in tests/*test.js; do node "$file" || exit 1; done
