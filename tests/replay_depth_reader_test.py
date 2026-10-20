@@ -42,6 +42,110 @@ def test_latest_side_state_pairs_when_opposite_arrives():
     print('PASS latest side state is paired with arriving opposite side')
 
 
+def _write_timestamp_tie_fixture(tmp_path):
+    """Synthetic BID→ASK evidence; no historical prices/data are bundled."""
+    import pandas as pd
+
+    rows = []
+    for snapshot, (received, side, best) in enumerate([
+        ('2026-10-06T09:15:09.000000+05:30', 'Bid', 100.0),
+        ('2026-10-06T09:15:09.100000+05:30', 'Ask', 101.0),
+        ('2026-10-06T09:15:09.247646+05:30', 'Bid', 100.25),
+        ('2026-10-06T09:15:09.248419+05:30', 'Ask', 101.25),
+    ], start=1):
+        for level in range(1, 201):
+            rows.append({
+                'received_at': pd.Timestamp(received), 'side': side,
+                'snapshot_id': snapshot, 'security_id': 999,
+                'level': level,
+                'price': best + (level - 1) * (-0.1 if side == 'Bid' else 0.1),
+                'quantity': 100, 'orders': 1,
+            })
+    path = tmp_path / 'depth200_synthetic.parquet'
+    pd.DataFrame(rows).to_parquet(path, index=False)
+    return path
+
+
+def test_recorded_bid_then_ask_order_survives_millisecond_rounding(tmp_path):
+    """Regression: do not sort the later ASK ahead of the recorded BID."""
+    from collections import Counter
+    from backend.replay_engine import _iter_depth_side_packets
+
+    packets = list(_iter_depth_side_packets([_write_timestamp_tie_fixture(tmp_path)], Counter()))
+    assert [p['side'] for p in packets] == ['BID', 'ASK', 'BID', 'ASK']
+
+
+def test_distinct_side_updates_both_produce_their_intermediate_book(tmp_path):
+    """Regression: retain both the intermediate and final recorded book."""
+    from collections import Counter
+    from backend.replay_engine import iter_depth_books
+
+    books = list(iter_depth_books([_write_timestamp_tie_fixture(tmp_path)], Counter()))
+    assert [(b.payload['best_bid'], b.payload['best_ask']) for b in books] == [
+        (100.0, 101.0), (100.25, 101.0), (100.25, 101.25),
+    ]
+
+
+def test_same_millisecond_merge_needs_original_cross_stream_order():
+    """Explicit source metadata orders a quote before later same-ms depth."""
+    from backend.replay_engine import ReplayRecord
+
+    # The later depth update must not become available to the earlier quote.
+    depth = ReplayRecord(1000, 0, 1, 'depth', {}, source_timestamp_ns=1_000_800_000)
+    futures = ReplayRecord(1000, 1, 1, 'futures', {}, source_timestamp_ns=1_000_700_000)
+    ordered = sorted([depth, futures], key=lambda r: r.sort_key())
+    assert [r.kind for r in ordered] == ['futures', 'depth']
+
+
+def test_depth_and_futures_timestamp_projection_is_monotone_in_source_order():
+    """All readers truncate, so outward clocks remain nondecreasing."""
+    from collections import Counter
+    import pandas as pd
+    from backend.replay_engine import _vectorized_depth_timestamp_ms, normalize_futures_packet
+
+    earlier = pd.Series([pd.Timestamp('2026-10-06T09:15:09.100800+05:30')])
+    later = pd.Timestamp('2026-10-06T09:15:09.100900+05:30')
+    depth_ms = int(_vectorized_depth_timestamp_ms(earlier, pd).iloc[0])
+    futures_ms, _ = normalize_futures_packet({'received_at': later, 'ltp': 100.5}, Counter())
+    assert depth_ms <= futures_ms
+
+
+def test_pairing_tolerance_includes_1500_ms_but_not_1501_ms():
+    for difference, expected in [(1500, 1), (1501, 0)]:
+        books = list(pair_depth_side_packets([
+            packet(1000, 'BID', 100), packet(1000 + difference, 'ASK', 101),
+        ]))
+        assert len(books) == expected
+
+
+def test_identical_repeated_side_does_not_duplicate_a_book():
+    ask = packet(1001, 'ASK', 101)
+    books = list(pair_depth_side_packets([packet(1000, 'BID', 100), ask, dict(ask)]))
+    assert len(books) == 1
+
+
+def test_one_side_split_across_files_is_reconstructed_once(tmp_path):
+    import pandas as pd
+    from collections import Counter
+    from backend.replay_engine import _iter_depth_side_packets, iter_depth_books
+
+    source = pd.read_parquet(_write_timestamp_tie_fixture(tmp_path)).iloc[:400]
+    first, second = tmp_path / 'first.parquet', tmp_path / 'second.parquet'
+    source.iloc[:100].to_parquet(first, index=False)
+    source.iloc[100:].to_parquet(second, index=False)
+    packets = list(_iter_depth_side_packets([first, second], Counter()))
+    assert [len(p['levels']) for p in packets] == [200, 200]
+    assert len(list(iter_depth_books([first, second], Counter()))) == 1
+
+
+def test_depth_reconstruction_is_deterministic(tmp_path):
+    from collections import Counter
+    from backend.replay_engine import iter_depth_books
+
+    source = _write_timestamp_tie_fixture(tmp_path)
+    assert list(iter_depth_books([source], Counter())) == list(iter_depth_books([source], Counter()))
+
+
 def main():
     test_side_ids_pair_by_timestamp()
     test_outside_tolerance_does_not_pair()

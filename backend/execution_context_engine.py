@@ -36,6 +36,7 @@ class ExecutionContextEngineV1:
         self._lock = RLock()
         self._day = None
         self._last_ts = None
+        self._replay_last_order = None
         self._current = None
         self._bars = deque(maxlen=self.config.max_bars)
         self._stats = Counter()
@@ -44,6 +45,7 @@ class ExecutionContextEngineV1:
     def _reset(self, day):
         self._day = day
         self._last_ts = None
+        self._replay_last_order = None
         self._current = None
         self._bars.clear()
         self._latest = None
@@ -56,7 +58,8 @@ class ExecutionContextEngineV1:
         except (ValueError, TypeError):
             return None
 
-    def on_market_state(self, state: Mapping[str,Any]) -> dict:
+    def on_market_state(self, state: Mapping[str,Any], *, replay_order: tuple[int, int, int] | None = None) -> dict:
+        # Only replay callers supply ordering; durations/public timestamps remain ms.
         ts = int(state['timestamp_ms'])
         local = datetime.fromtimestamp(ts/1000, IST)
         with self._lock:
@@ -65,7 +68,12 @@ class ExecutionContextEngineV1:
             if not (time(9,15) <= local.time() < time(15,30)):
                 self._stats['outside_session_ignored'] += 1
                 return self.context(ts)
-            if self._last_ts is not None and ts <= self._last_ts:
+            replay_stale = (replay_order is not None and self._replay_last_order is not None
+                            and replay_order <= self._replay_last_order)
+            same_ms_distinct = (replay_order is not None and self._replay_last_order is not None
+                                and replay_order > self._replay_last_order)
+            if replay_stale or (self._last_ts is not None and
+                                (ts < self._last_ts or (ts == self._last_ts and not same_ms_distinct))):
                 self._stats['out_of_order_ignored'] += 1
                 return self.context(self._last_ts)
             price = self._finite(state.get('futures'))
@@ -87,6 +95,7 @@ class ExecutionContextEngineV1:
             if self._last_ts is not None:
                 b['largest_gap_ms']=max(b['largest_gap_ms'],ts-self._last_ts)
             b['high']=max(b['high'],price);b['low']=min(b['low'],price);b['close']=price;b['observations']+=1
+            self._replay_last_order = replay_order
             self._last_ts=ts
             self._stats['price_observations']+=1
             self._latest=self._context(state,ts)
