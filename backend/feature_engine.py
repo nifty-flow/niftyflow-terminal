@@ -360,7 +360,11 @@ class UnifiedFeatureEngineV1:
             self._stats["liquidity_updates"] += 1
 
     def on_event(self, event_payload: Mapping[str, Any]) -> None:
-        """Accept a complete Event Engine result or its ``ui_payload`` shape."""
+        """Accept a full result or UI payload; finalization is causal availability.
+
+        Logical completion describes the evidence window, never visibility.
+        Legacy payloads retain their supplied finalization/anchor fallback.
+        """
         full: Mapping[str, Any] = event_payload
         ui = event_payload.get("ui_payload")
         if isinstance(ui, Mapping):

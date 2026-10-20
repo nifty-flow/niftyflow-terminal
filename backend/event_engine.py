@@ -654,6 +654,7 @@ class NIFTYFlowEventEngineV1:
                 stale,
                 capacity_finalize_ts,
                 reason="capacity",
+                available_ts_ms=flow_ts,
             )
             output.append(emitted)
 
@@ -860,7 +861,11 @@ class NIFTYFlowEventEngineV1:
         return self.flush(ts_ms)
 
     def flush(self, now_ms: Optional[float] = None) -> List[Dict[str, Any]]:
-        """Finalize candidates whose causal window has expired."""
+        """Finalize expired windows, available at this processing clock.
+
+        Replay supplies its observation clock; an explicit live flush may use
+        wall time. Logical expiry never backdates the emitted observation.
+        """
         if now_ms is None:
             now_ms = time.time() * 1000.0
 
@@ -877,13 +882,18 @@ class NIFTYFlowEventEngineV1:
                     event,
                     event.anchor_ts_ms + self.config.direct_window_ms,
                     reason="window_expired",
+                    available_ts_ms=now_ms,
                 )
             )
 
         return emitted
 
-    def finalize_all(self) -> List[Dict[str, Any]]:
-        """Force-finalize remaining candidates without inventing future data."""
+    def finalize_all(self, *, available_ts_ms: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Force-finalize without extending evidence to the caller's clock.
+
+        A replay caller can supply its final clock (including spot observations).
+        The legacy no-argument path uses the latest Event Engine input time.
+        """
         emitted: List[Dict[str, Any]] = []
         effective_now = max(
             [
@@ -908,6 +918,7 @@ class NIFTYFlowEventEngineV1:
                     event,
                     finalize_ts,
                     reason="manual_finalize",
+                    available_ts_ms=max(effective_now, available_ts_ms) if available_ts_ms is not None else effective_now,
                 )
             )
         return emitted
@@ -1290,6 +1301,8 @@ class NIFTYFlowEventEngineV1:
         event: PendingEvent,
         finalize_ts_ms: float,
         reason: str,
+        *,
+        available_ts_ms: float,
     ) -> Dict[str, Any]:
         if event.finalized:
             return event.as_dict()
@@ -1303,7 +1316,8 @@ class NIFTYFlowEventEngineV1:
             "engine_version": ENGINE_VERSION,
             "engine_event_id": event.engine_event_id,
             "anchor_timestamp_ms": event.anchor_ts_ms,
-            "finalized_timestamp_ms": finalize_ts_ms,
+            "finalized_timestamp_ms": available_ts_ms,
+            "logical_completion_timestamp_ms": finalize_ts_ms,
             "finalization_reason": reason,
             "direct_window_ms": self.config.direct_window_ms,
             "direct_window_elapsed_ms": elapsed,
@@ -1378,10 +1392,11 @@ class NIFTYFlowEventEngineV1:
             "type": "event",
             "engine": ENGINE_VERSION,
             "event_id": event.engine_event_id,
-            # A bubble becomes observable only when its causal window finalizes.
-            "ts": finalize_ts_ms,
+            # Expiry determines evidence; emission determines availability.
+            "ts": available_ts_ms,
             "anchor_timestamp_ms": event.anchor_ts_ms,
-            "finalized_timestamp_ms": finalize_ts_ms,
+            "finalized_timestamp_ms": available_ts_ms,
+            "logical_completion_timestamp_ms": finalize_ts_ms,
             "event_price": event.flow_price,
             "direction": event.direction,
             "price": event.flow_price,

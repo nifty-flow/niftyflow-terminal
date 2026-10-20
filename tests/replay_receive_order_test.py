@@ -183,7 +183,11 @@ def test_same_timestamp_quotes_preserve_every_source_row(tmp_path, reader, kind,
     assert stats[f'{kind}_packets'] == 3
     assert stats.get(f'{kind}_duplicate_rows', 0) == 0
 
-def test_old_cache_is_preserved_and_not_rebuilt_on_discovery(tmp_path):
+@pytest.mark.parametrize('old_version', [
+    'NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4',
+    'NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2',
+])
+def test_old_cache_is_preserved_and_not_rebuilt_on_discovery(tmp_path, old_version):
     import json
     import sqlite3
     from unittest.mock import patch
@@ -193,7 +197,6 @@ def test_old_cache_is_preserved_and_not_rebuilt_on_discovery(tmp_path):
     try:
         path = manager.cache_root / ('replay_old' + CACHE_SUFFIX)
         fake_cache(path)
-        old_version = 'NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4'
         with sqlite3.connect(path) as conn:
             conn.execute('UPDATE meta SET value=? WHERE key=?', (json.dumps(old_version), 'cache_version'))
         before = path.read_bytes()
