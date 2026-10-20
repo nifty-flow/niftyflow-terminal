@@ -81,58 +81,48 @@ def finite_number(value: Any) -> Optional[float]:
         return None
 
 
-def parse_timestamp_ms(value: Any, *, default_tz=IST) -> Optional[int]:
-    """Parse epoch seconds/ms/us/ns or ISO/datetime-like strings to epoch ms."""
+def parse_timestamp_ns(value: Any, *, default_tz=IST) -> Optional[int]:
+    """Retain recorded precision; unit conversion adds no observation-time offsets."""
     if value is None:
         return None
-    if isinstance(value, datetime):
-        dt = value
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=default_tz)
-        return int(dt.timestamp() * 1000)
-
-    numeric = finite_number(value)
-    if numeric is not None:
-        magnitude = abs(numeric)
-        if magnitude >= 1e17:      # nanoseconds
-            return int(numeric / 1_000_000)
-        if magnitude >= 1e14:      # microseconds
-            return int(numeric / 1_000)
-        if magnitude >= 1e11:      # milliseconds
-            return int(numeric)
-        if magnitude >= 1e9:       # epoch seconds
-            return int(numeric * 1000)
-
-    text_value = str(value).strip()
-    if not text_value:
-        return None
-
-    # Fast path for numeric-looking strings.
     try:
-        numeric = float(text_value)
-        if math.isfinite(numeric):
-            return parse_timestamp_ms(numeric, default_tz=default_tz)
-    except ValueError:
-        pass
-
-    # pandas is already a dependency in most research environments, but keep
-    # this path isolated so the replay module can still be imported when pandas
-    # is unavailable and the caller only uses the pure engine.
-    try:
-        import pandas as pd  # type: ignore
-
-        parsed = pd.to_datetime(text_value, errors="coerce")
-        if pd.isna(parsed):
-            return None
-        if hasattr(parsed, "to_pydatetime"):
-            dt = parsed.to_pydatetime()
+        from decimal import Decimal, InvalidOperation
+        import pandas as pd
+        if isinstance(value, datetime):
+            stamp = pd.Timestamp(value)
         else:
-            dt = parsed
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=default_tz)
-        return int(dt.timestamp() * 1000)
-    except Exception:
+            try:
+                number = Decimal(str(value))
+                if not number.is_finite():
+                    return None
+                magnitude = abs(number)
+                scale = (1 if magnitude >= Decimal('1e17') else
+                         1000 if magnitude >= Decimal('1e14') else
+                         1_000_000 if magnitude >= Decimal('1e11') else
+                         1_000_000_000 if magnitude >= Decimal('1e9') else None)
+                if scale is not None:
+                    return int(number * scale)
+                return None
+            except InvalidOperation:
+                pass
+            # Time-only LTT and relative strings have no recorded session date.
+            # Do not let pandas fill one from the workstation clock.
+            if not re.search(r"\b\d{4}\b", str(value)):
+                return None
+            stamp = pd.Timestamp(value)
+        if pd.isna(stamp):
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize(default_tz)
+        return int(stamp.value)
+    except (ValueError, TypeError, OverflowError):
         return None
+
+
+def parse_timestamp_ms(value: Any, *, default_tz=IST) -> Optional[int]:
+    """Consistently truncate recorded timestamps to public integer milliseconds."""
+    ns = parse_timestamp_ns(value, default_tz=default_tz)
+    return ns // 1_000_000 if ns is not None else None
 
 
 def parse_cli_time(value: str) -> dt_time:
@@ -213,9 +203,11 @@ class ReplayRecord:
     sequence: int
     kind: str
     payload: Any
+    source_timestamp_ns: Optional[int] = None
 
     def sort_key(self) -> Tuple[int, int, int]:
-        return self.timestamp_ms, self.priority, self.sequence
+        return (self.source_timestamp_ns if self.source_timestamp_ns is not None
+                else self.timestamp_ms * 1_000_000), self.priority, self.sequence
 
 
 @dataclass
@@ -272,44 +264,20 @@ def dataframe_records(path: Path) -> Iterator[Dict[str, Any]]:
         yield record
 
 
+def _vectorized_depth_timestamp_ns(series: Any, pd: Any) -> Any:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        parsed = series
+        if parsed.dt.tz is None:
+            parsed = parsed.dt.tz_localize(IST)
+        nanos = parsed.astype("datetime64[ns, UTC]").astype("int64").astype("Int64")
+        return nanos.mask(parsed.isna())
+    # Parse once per distinct recorded timestamp, not once per depth level.
+    values = {value: parse_timestamp_ns(value) for value in series.dropna().unique()}
+    return series.map(pd.Series(values, dtype="Int64")).astype("Int64")
+
+
 def _vectorized_depth_timestamp_ms(series: Any, pd: Any) -> Any:
-    """Convert a pandas Series of epoch/ISO timestamps to integer epoch ms.
-
-    The collector normally stores epoch milliseconds in ``received_at``.  The
-    fallback handles ISO/datetime values, including naive values interpreted
-    in IST.  Keeping this vectorized avoids the very slow row-by-row parser that
-    made the first historical replay needlessly expensive.
-    """
-    numeric = pd.to_numeric(series, errors="coerce")
-    numeric_valid = int(numeric.notna().sum())
-    if numeric_valid >= max(1, int(len(series) * 0.90)):
-        sample = numeric.dropna()
-        if len(sample):
-            magnitude = float(sample.abs().median())
-            if magnitude >= 1e17:
-                return (numeric / 1_000_000).round().astype("Int64")
-            if magnitude >= 1e14:
-                return (numeric / 1_000).round().astype("Int64")
-            if magnitude >= 1e11:
-                return numeric.round().astype("Int64")
-            if magnitude >= 1e9:
-                return (numeric * 1000).round().astype("Int64")
-
-    parsed = pd.to_datetime(series, errors="coerce", utc=False)
-    try:
-        if getattr(parsed.dt, "tz", None) is None:
-            parsed = parsed.dt.tz_localize(IST, ambiguous="NaT", nonexistent="NaT")
-        else:
-            parsed = parsed.dt.tz_convert(IST)
-    except Exception:
-        parsed = pd.to_datetime(series, errors="coerce", utc=True).dt.tz_convert(IST)
-    nanos = parsed.astype("int64")
-    out = (nanos // 1_000_000).astype("Int64")
-    try:
-        out = out.mask(parsed.isna())
-    except Exception:
-        pass
-    return out
+    return _vectorized_depth_timestamp_ns(series, pd) // 1_000_000
 
 
 def _normalize_depth_side_series(series: Any, pd: Any) -> Any:
@@ -331,11 +299,11 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
     paired book.  On the recorded 2026-10-05 data that assumption is false: the
     source contains side packets that can have distinct IDs, and the important
     pairing primitive is the packet timestamp.  We therefore reconstruct the
-    live adapter's behavior from ``received_at + side`` and pair the latest bid
-    and ask packets when they are within the same 1.5s causal tolerance.
+    live adapter's behavior from contiguous recorded receive-time/side/packet-ID
+    runs and pair the latest sides within the same 1.5s causal tolerance.
     """
     pd = _require_parquet()
-    pending_key: Optional[Tuple[int, str]] = None
+    pending_key: Optional[Tuple[int, str, str]] = None
     pending_packet: Optional[Dict[str, Any]] = None
 
     def emit_pending() -> Optional[Dict[str, Any]]:
@@ -365,7 +333,8 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
             continue
 
         work = pd.DataFrame({
-            "__ts": _vectorized_depth_timestamp_ms(df[ts_name], pd),
+            "__ts": _vectorized_depth_timestamp_ns(df[ts_name], pd),
+            "__snapshot": df["snapshot_id"].astype(str) if "snapshot_id" in df else "",
             "__side": _normalize_depth_side_series(df[side_name], pd),
             "__price": pd.to_numeric(df[price_name], errors="coerce"),
             "__qty": pd.to_numeric(df[qty_name], errors="coerce").fillna(0.0),
@@ -378,14 +347,16 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
             continue
 
         work["__ts"] = work["__ts"].astype("int64")
-        # Preserve chronological order within a file.  Side packets are then
-        # contiguous by exact packet timestamp.
-        work = work.sort_values(["__ts", "__side"], kind="stable")
-
-        for (ts, side), group in work.groupby(["__ts", "__side"], sort=False):
-            key = (int(ts), str(side))
+        # Contiguous packet runs in recorded row order; never sort side labels.
+        boundaries = (work[["__ts", "__side", "__snapshot"]] !=
+                      work[["__ts", "__side", "__snapshot"]].shift()).any(axis=1).cumsum()
+        for _, group in work.groupby(boundaries, sort=False):
+            ts, side, snapshot = group.iloc[0][["__ts", "__side", "__snapshot"]]
+            key = (int(ts), str(side), str(snapshot))
             packet = {
-                "timestamp_ms": int(ts),
+                "timestamp_ms": int(ts) // 1_000_000,
+                "source_timestamp_ns": int(ts),
+                "snapshot_id": str(snapshot),
                 "side": str(side),
                 "levels": {},
                 "orders": {},
@@ -434,9 +405,18 @@ def pair_depth_side_packets(
     sequence = 0
     latest_bid: Optional[Mapping[str, Any]] = None
     latest_ask: Optional[Mapping[str, Any]] = None
-    last_emitted_ts = -1
+    last_source_ns = -1
     for packet in packets:
         side = str(packet.get("side", "")).upper()
+        if side not in {"BID", "ASK"}:
+            continue
+        source_ns = int(packet.get("source_timestamp_ns", int(packet["timestamp_ms"]) * 1_000_000))
+        previous = latest_bid if side == "BID" else latest_ask
+        if previous is not None and dict(previous) == dict(packet):
+            continue
+        if source_ns < last_source_ns:
+            raise ValueError("Depth receive time reversed in original packet order")
+        last_source_ns = source_ns
         if side == "BID":
             latest_bid = packet
         elif side == "ASK":
@@ -448,20 +428,19 @@ def pair_depth_side_packets(
             continue
         bid_ts = int(latest_bid["timestamp_ms"])
         ask_ts = int(latest_ask["timestamp_ms"])
-        if abs(bid_ts - ask_ts) > tolerance_ms:
+        bid_ns = int(latest_bid.get("source_timestamp_ns", bid_ts * 1_000_000))
+        ask_ns = int(latest_ask.get("source_timestamp_ns", ask_ts * 1_000_000))
+        if abs(bid_ns - ask_ns) > tolerance_ms * 1_000_000:
             continue
         ts = max(bid_ts, ask_ts)
-        if ts <= last_emitted_ts:
-            continue
         bids = dict(latest_bid.get("levels") or {})
         asks = dict(latest_ask.get("levels") or {})
         if not bids or not asks:
             continue
         sequence += 1
-        last_emitted_ts = ts
         book = {
             "timestamp_ms": ts,
-            "snapshot_id": f"{bid_ts}:{ask_ts}",
+            "snapshot_id": f"{bid_ns}:{ask_ns}:{sequence}",
             "best_bid": max(bids),
             "best_ask": min(asks),
             "bids": bids,
@@ -471,7 +450,7 @@ def pair_depth_side_packets(
             "bid_packet_ts": bid_ts,
             "ask_packet_ts": ask_ts,
         }
-        yield ReplayRecord(ts, 0, sequence, "depth", book)
+        yield ReplayRecord(ts, 0, sequence, "depth", book, max(bid_ns, ask_ns))
 
 def iter_depth_books(files: Sequence[Path], stats: Counter) -> Iterator[ReplayRecord]:
     """Reconstruct paired DOM books from Dhan bid/ask side packets."""
@@ -488,7 +467,8 @@ def normalize_futures_packet(row: Mapping[str, Any], stats: Counter) -> Optional
         row,
         ("received_at", "timestamp_ms", "ts", "timestamp", "time", "created_at", "ltt", "LTT"),
     )
-    ts = parse_timestamp_ms(ts_raw)
+    source_ns = parse_timestamp_ns(ts_raw)
+    ts = source_ns // 1_000_000 if source_ns is not None else None
     if ts is None:
         stats["futures_invalid_timestamp"] += 1
         return None
@@ -517,6 +497,7 @@ def normalize_futures_packet(row: Mapping[str, Any], stats: Counter) -> Optional
     normalized = dict(row)
     normalized.update({
         "timestamp_ms": ts,
+        "_replay_source_ns": source_ns,
         "ltp": ltp,
         "ltq": ltq,
         "ltt": ltt,
@@ -529,24 +510,34 @@ def normalize_futures_packet(row: Mapping[str, Any], stats: Counter) -> Optional
     return ts, normalized
 
 
-def iter_futures_packets(files: Sequence[Path], stats: Counter) -> Iterator[ReplayRecord]:
+def _iter_quote_packets(files, stats, kind, priority, normalize):
     sequence = 0
-    last_ts = -1
+    last_ns = -1
+    seen_at_time = set()
     for path in files:
-        rows = list(dataframe_records(path))
-        rows_with_ts: List[Tuple[int, Dict[str, Any]]] = []
-        for row in rows:
-            normalized = normalize_futures_packet(row, stats)
-            if normalized is not None:
-                rows_with_ts.append(normalized)
-        rows_with_ts.sort(key=lambda x: x[0])
-        for ts, payload in rows_with_ts:
-            if ts < last_ts:
-                stats["futures_out_of_order_rows"] += 1
+        for row in dataframe_records(path):
+            normalized = normalize(row, stats)
+            if normalized is None:
                 continue
-            last_ts = ts
+            ts, payload = normalized
+            ns = payload["_replay_source_ns"]
+            if ns < last_ns:
+                stats[f"{kind}_out_of_order_rows"] += 1
+                raise ValueError(f"{kind} receive time reversed in original row order: {path.name}")
+            if ns != last_ns:
+                seen_at_time.clear()
+            identity = json.dumps(row, sort_keys=True, default=str)
+            if identity in seen_at_time:
+                stats[f"{kind}_duplicate_rows"] += 1
+                continue
+            seen_at_time.add(identity)
+            last_ns = ns
             sequence += 1
-            yield ReplayRecord(ts, 1, sequence, "futures", payload)
+            yield ReplayRecord(ts, priority, sequence, kind, payload, ns)
+
+
+def iter_futures_packets(files: Sequence[Path], stats: Counter) -> Iterator[ReplayRecord]:
+    yield from _iter_quote_packets(files, stats, "futures", 1, normalize_futures_packet)
 
 
 def normalize_spot_packet(row: Mapping[str, Any], stats: Counter) -> Optional[Tuple[int, Dict[str, Any]]]:
@@ -554,7 +545,8 @@ def normalize_spot_packet(row: Mapping[str, Any], stats: Counter) -> Optional[Tu
         row,
         ("received_at", "timestamp_ms", "ts", "timestamp", "time", "created_at"),
     )
-    ts = parse_timestamp_ms(ts_raw)
+    source_ns = parse_timestamp_ns(ts_raw)
+    ts = source_ns // 1_000_000 if source_ns is not None else None
     if ts is None:
         stats["spot_invalid_timestamp"] += 1
         return None
@@ -562,27 +554,11 @@ def normalize_spot_packet(row: Mapping[str, Any], stats: Counter) -> Optional[Tu
     if ltp is None:
         return None
     stats["spot_packets"] += 1
-    return ts, {"timestamp_ms": ts, "ltp": ltp}
+    return ts, {"timestamp_ms": ts, "ltp": ltp, "_replay_source_ns": source_ns}
 
 
 def iter_spot_packets(files: Sequence[Path], stats: Counter) -> Iterator[ReplayRecord]:
-    sequence = 0
-    last_ts = -1
-    for path in files:
-        rows = list(dataframe_records(path))
-        rows_with_ts: List[Tuple[int, Dict[str, Any]]] = []
-        for row in rows:
-            normalized = normalize_spot_packet(row, stats)
-            if normalized is not None:
-                rows_with_ts.append(normalized)
-        rows_with_ts.sort(key=lambda x: x[0])
-        for ts, payload in rows_with_ts:
-            if ts < last_ts:
-                stats["spot_out_of_order_rows"] += 1
-                continue
-            last_ts = ts
-            sequence += 1
-            yield ReplayRecord(ts, 2, sequence, "spot", payload)
+    yield from _iter_quote_packets(files, stats, "spot", 2, normalize_spot_packet)
 
 
 # ---------------------------------------------------------------------------
@@ -791,11 +767,12 @@ class ReplayEngineV1:
         timestamp_ms: int,
         *,
         evaluation_start_ms: Optional[int],
+        replay_order: Optional[Tuple[int, int, int]] = None,
     ) -> None:
         self.latest_book = dict(book)
         self.stats["depth_inputs"] += 1
         self.latest_timestamp_ms = timestamp_ms
-        self._profile_call("depth.zone_on_book", self.zone_engine.on_book, book)
+        self._profile_call("depth.zone_on_book", self.zone_engine.on_book, book, replay_order=replay_order)
         recording = evaluation_start_ms is None or timestamp_ms >= evaluation_start_ms
         self._profile_call("depth.zone_observe", self._observe_zones,
                            timestamp_ms, "depth", record_updates=recording)
@@ -804,7 +781,7 @@ class ReplayEngineV1:
         # Engine. A second complete zone archive scan immediately after it
         # cannot observe any changed zone state and emitted zero transitions.
         # Removing that redundant scan preserves zone/update semantics.
-        emitted = self._profile_call("depth.event_on_book", self.event_engine.on_book, book)
+        emitted = self._profile_call("depth.event_on_book", self.event_engine.on_book, book, replay_order=replay_order)
         self._profile_call("depth.record_events", self._record_events,
                            emitted, evaluation_start_ms=evaluation_start_ms)
         self._profile_call("depth.feature_book", self.feature_engine.on_book, book)
@@ -829,6 +806,7 @@ class ReplayEngineV1:
         timestamp_ms: int,
         *,
         evaluation_start_ms: Optional[int],
+        replay_order: Optional[Tuple[int, int, int]] = None,
     ) -> None:
         self.stats["futures_inputs"] += 1
         self.latest_timestamp_ms = timestamp_ms
@@ -868,7 +846,7 @@ class ReplayEngineV1:
             recording = evaluation_start_ms is None or timestamp_ms >= evaluation_start_ms
             self._observe_zones(timestamp_ms, "flow", record_updates=recording)
 
-            emitted = self.event_engine.on_flow(flow, self.latest_book)
+            emitted = self.event_engine.on_flow(flow, self.latest_book, replay_order=replay_order)
             self._record_events(emitted, evaluation_start_ms=evaluation_start_ms)
         else:
             self.stats["non_directional_futures_updates"] += 1
@@ -877,7 +855,7 @@ class ReplayEngineV1:
         self.latest_zone_snapshot = zone_snapshot
         self.feature_engine.on_liquidity(zone_snapshot)
         self._update_major_liquidity(timestamp_ms, reference_price=ltp)
-        execution_context = self.execution_context_engine.on_market_state(self.feature_engine.snapshot(timestamp_ms, record=False))
+        execution_context = self.execution_context_engine.on_market_state(self.feature_engine.snapshot(timestamp_ms, record=False), replay_order=replay_order)
         self.feature_engine.update_context(execution_1m=execution_context)
         setup_context = self.setup_engine.on_market_state(self.feature_engine.snapshot(timestamp_ms, record=False))
         self.feature_engine.update_context(setup_v1=setup_context)
@@ -947,11 +925,13 @@ class ReplayEngineV1:
                     self._profile_call("record.depth_total", self._process_depth,
                         record.payload, record.timestamp_ms,
                         evaluation_start_ms=evaluation_start_ms if evaluation_start_ms is not None else None,
+                        **({"replay_order": record.sort_key()} if record.source_timestamp_ns is not None else {}),
                     )
                 elif record.kind == "futures":
                     self._profile_call("record.futures_total", self._process_futures,
                         record.payload, record.timestamp_ms,
                         evaluation_start_ms=evaluation_start_ms if evaluation_start_ms is not None else None,
+                        **({"replay_order": record.sort_key()} if record.source_timestamp_ns is not None else {}),
                     )
                 elif record.kind == "spot":
                     self._profile_call("record.spot_total", self._process_spot, record.payload, record.timestamp_ms)

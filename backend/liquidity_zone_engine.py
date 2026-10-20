@@ -24,7 +24,7 @@ from bisect import bisect_right
 
 import math
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 
 from .event_engine import NormalizedBook, _price_from_key
@@ -115,6 +115,7 @@ class LiquidityZone:
     last_seen_ts_ms: float
     last_update_ts_ms: float
     last_interaction_ts_ms: Optional[float] = None
+    _replay_seen_order: Optional[Tuple[int, int, int]] = field(default=None, kw_only=True, repr=False)
 
     observed_books: int = 0
     consecutive_books: int = 0
@@ -199,6 +200,7 @@ class LiquidityZoneEngineV1:
         # to reproduce the pre-fix v0.8 lifecycle/accounting semantics.
         self.legacy_v0_8_lifecycle = bool(legacy_v0_8_lifecycle)
         self.latest_book: Optional[NormalizedBook] = None
+        self._replay_last_book_order = None
         self.latest_mid: Optional[float] = None
         self.reference_price: Optional[float] = None
         self.zones: Dict[Tuple[str, int], LiquidityZone] = {}
@@ -469,12 +471,19 @@ class LiquidityZoneEngineV1:
             "strongest_ask": strongest_ask.as_public_dict(self.reference_price, self.config.tick_size) if strongest_ask else None,
         }
 
-    def on_book(self, book: Mapping[str, Any] | NormalizedBook) -> Dict[str, Any]:
+    def on_book(self, book: Mapping[str, Any] | NormalizedBook, *,
+                replay_order: Optional[Tuple[int, int, int]] = None) -> Dict[str, Any]:
+        # Explicit replay metadata distinguishes arrivals, never elapsed time.
         normalized = self._normalize_book(book)
         if self.last_book_ts_ms is not None and normalized.timestamp_ms < self.last_book_ts_ms:
             self.stats["book_out_of_order"] += 1
             return self._snapshot()
 
+        if (replay_order is not None and self._replay_last_book_order is not None
+                and replay_order <= self._replay_last_book_order):
+            self.stats["replay_duplicate_or_stale_books"] += 1
+            return self._snapshot()
+        self._replay_last_book_order = replay_order
         previous_mid = self.latest_mid
         current_mid = self._book_mid(normalized)
         self.latest_book = normalized
@@ -546,6 +555,7 @@ class LiquidityZoneEngineV1:
                     self._keys_by_side[side][pkey] = None
                     self.stats["zones_created"] += 1
 
+                existing._replay_seen_order = replay_order
                 existing.size_percentile = percentile
                 self._update_zone(existing, qty, normalized.timestamp_ms)
                 self._update_crossing(previous_mid, current_mid, existing, normalized.timestamp_ms)
@@ -568,7 +578,10 @@ class LiquidityZoneEngineV1:
                 if key in seen_keys:
                     continue
                 zone = self.zones[key]
-                if normalized.timestamp_ms <= zone.last_seen_ts_ms:
+                later_replay_observation = (replay_order is not None and zone._replay_seen_order is not None
+                                            and replay_order > zone._replay_seen_order)
+                if (normalized.timestamp_ms < zone.last_seen_ts_ms or
+                        (normalized.timestamp_ms == zone.last_seen_ts_ms and not later_replay_observation)):
                     continue
                 previous_state = zone.state
                 self.stats["level_missing_observations"] += 1

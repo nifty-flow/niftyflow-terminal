@@ -1,106 +1,65 @@
-# Issue #5 replay timestamp fidelity: reproduced, awaiting contract approval
+﻿# Issue #5: replay receive-time and packet-order fidelity
 
-Related: [Issue #5](https://github.com/hashimm10/niftyflow-terminal/issues/5).
-Status: **diagnostic draft, not an implemented fix**. No production, collector,
-IPC, analytical engine, Signal Engine, deployment or eligibility-policy changes.
+Related: [Issue #5](https://github.com/hashimm10/niftyflow-terminal/issues/5), Draft PR #15.
+Evidence date: 2026-10-20. Implemented within the approved replay-only scope.
+No production access, deployment, historical-data edits, full-day replay, cache rebuild or eligibility-policy relaxation.
 
-## Confirmed defect
+## Confirmed defects and correction
 
-The depth reader rounds recorded receive timestamps to integer milliseconds,
-sorts each file by timestamp and side (ASK before BID), then groups side rows.
-The pairer updates its latest side but emits only when the paired millisecond
-timestamp strictly increases. Distinct recorded BID→ASK observations can reverse
-order, lose their intermediate book, and finish without emitting the updated bid.
+Depth rounded timestamps to milliseconds, sorted ASK before BID at ties, then suppressed books unless their millisecond timestamp advanced. Futures/spot truncated timestamps and the merge used milliseconds plus feed priority. This could both lose intermediate books and expose later-received depth to an earlier quote.
 
-The synthetic regression uses four 200-level side packets. After a seed pair,
-BID at `09:15:09.247646` precedes ASK at `09:15:09.248419` (IST). Both round to
-`09:15:09.248`. Expected books are `(100,101)`, `(100.25,101)`,
-`(100.25,101.25)`; current output is `(100,101)`, `(100,101.25)`.
-These are synthetic prices and identifiers, not archived market data.
+The existing readers now retain recorded receive precision in optional `ReplayRecord.source_timestamp_ns`. Contiguous depth packet runs retain original row/file order, including a packet split across files. Recorded snapshot IDs distinguish same-time same-side packets. The existing heap merge uses source time, feed priority and stream sequence; outward timestamps consistently truncate to integer milliseconds. No artificial clock offsets are introduced. Opaque reconstructed snapshot IDs now use source-side times plus reconstruction sequence, so distinct books do not share an identity merely because their public milliseconds match.
 
-## Why a depth-only patch is insufficient
+Pairing retains the 1,500 ms tolerance, evaluated at recorded precision. Exact repeated side packets and identical same-time quote rows do not emit duplicates. Distinct snapshots are retained. Original-order timestamp reversals fail explicitly instead of being silently sorted away. Undated LTT/time-only strings cannot acquire a date from the workstation clock.
 
-Two additional tests make the shared-contract conflict explicit:
+## Explicit replay engine gates
 
-1. `ReplayRecord.sort_key()` merges by `(timestamp_ms, feed priority, sequence)`.
-   Depth priority 0 precedes futures priority 1 at the same millisecond, regardless
-   of original receive order. Simply emitting extra depth books can therefore
-   expose a depth update received at `...1.000800` to a futures quote received
-   earlier at `...1.000700`. Stream-local sequence numbers cannot repair this.
-2. Depth rounds forward, whereas futures/spot normalization truncates. A depth
-   observation at `09:15:09.100800` becomes millisecond `...9101`, while a later
-   futures quote at `09:15:09.100900` becomes `...9100`. Sorting precisely while
-   preserving both existing values produces decreasing outward timestamps;
-   replay's global-order guard then rejects the quote.
+Only explicitly supplied keyword-only `replay_order=(source_ns, feed_priority, stream_sequence)` enables the new gate behavior:
 
-Preserving every old timestamp value, true source order and nondecreasing engine
-timestamps is impossible for that example. Incrementing/fabricating timestamps
-or ignoring dropped observations is not an acceptable correction.
+- Execution Context accepts a distinct later observation at the same public millisecond, rejecting repeated/stale order identities.
+- Liquidity Zone Engine counts a missing-level observation following a distinct same-millisecond book, preserving removal/lifecycle thresholds.
+- Event Engine separates pre-anchor/exact-anchor books from subsequent same-millisecond response observations and suppresses replay duplicates/stale updates. A source-later latest book cannot anchor an earlier replay flow.
 
-## Specific approval required before changing behavior
+The replay orchestrator supplies this metadata only for records with source-order metadata. Engines do not extract it from broker/live payloads. Legacy calls retain their existing millisecond gates. Public clocks, elapsed durations, expiry/availability rules, analytical thresholds and signal logic remain unchanged. Metadata is private and excluded from public event/zone output. Optional dataclass fields are keyword-only to preserve positional constructors.
 
-The smallest proposed scope extension is within the existing replay machinery:
+## Bounded October 6 comparison
 
-- Retain original receive precision and packet identity in depth reconstruction;
-  preserve contiguous original packet/file order and distinct observations.
-- Carry original receive-time ordering metadata through the existing
-  `ReplayRecord` path for depth, futures and spot, and use it for their merge.
-  Keep legacy/coarse input behavior explicit; do not invent fine timestamps.
-- Make the millisecond projection consistent with truncation of recorded time.
-  Depth's outward integer values can move **back by one millisecond** relative
-  to the current rounding. Units/types remain integer epoch milliseconds.
-- Use actual packet/pair identity to avoid duplicate emissions. Preserve the
-  1,500 ms tolerance and strict data-quality exclusions.
+Read only the same three 09:15 depth files (300,000 rows / 1,500 side packets), plus the first futures and spot files filtered by original receive time to **09:15:07.375332-09:18:07.435190 IST**. No whole-session replay was run. Baseline reader/orchestrator source came from committed revision `68a10add52a4149b8f474bffcc8e0df5983ed308`; engines without replay metadata retain legacy behavior.
 
-This changes shared replay ordering and the depth timestamp projection, so the
-user's requested approval boundary applies. No such change is implemented here.
-No new framework, generalized sequencer or analytical threshold is proposed.
+| Measure | Original | Corrected |
+| --- | ---: | ---: |
+| Reconstructed books | 1,490 | 1,498 |
+| Merged observations | 3,492 | 3,500 |
+| Source-time reversals in merged order | 15 | 0 |
+| Quotes exposed to later-received depth | 1 | 0 |
+| Futures / spot observations | 201 / 1,801 | 201 / 1,801 |
+| Zone creations / lifecycle transitions | 5,146 / 13,507 | 5,161 / 13,550 |
+| Emitted events | 66 | 66 |
+| Event classifications: no-clear / absorption candidate | 61 / 5 | 61 / 5 |
 
-Analytical engines still operate at millisecond resolution: Event Engine ignores
-book updates at/before a pending event's millisecond anchor; liquidity-zone
-missing-level checks also use millisecond comparisons. A precise replay merge
-would preserve arrival causality without making those engines microsecond-aware.
-Any requirement to change those engine semantics needs separate approval.
+Eight same-millisecond depth steps are recovered. All five source SHA-256 hashes match before/after. Of 66 paired event payloads, **36 change**: first-reduction/disappearance/replenishment/reach/lock/cross timings and two book-observation/held-book/UI payload counts. Equal event counts do not imply identical analytical output. Execution Context still processes all 201 futures observations and closes three bars in this sample. Synthetic tests independently exercise same-ms futures observations missing from this bounded historical example.
 
-## Bounded October 6 evidence
+Final comparison took **25.345 s**, peak process working set **418.812 MiB**, on the local Windows Intel Family 6 Model 183 workstation, Python 3.14.8 (alongside offline tests; not an isolated throughput benchmark). Private details, hashes and per-engine counters remain in `reports/generated/issue5-20261006/corrected-reader-comparison/comparison.json`; raw data is not committed.
 
-Only the first three `09:15` depth files were read: 300,000 rows / 1,500 side
-packets, spanning `09:15:07.375332–09:18:07.435190` IST. The unchanged reader
-produces **1,490 books**. A diagnostic original-microsecond pairing schedule has
-**1,498 pairable side observations**, excluding initialization and one stale-side
-gap. All three source hashes match before/after reading.
+## Cache compatibility
 
-The eight-observation difference is a scheduling reference, **not** an implemented
-corrected reader, book-content comparison, new eligibility decision or successful
-engine replay. Crossed/locked, duplicate-price and limited-depth observations
-remain subject to the existing Issue #5 exclusions. The complete private report
-is `reports/generated/issue5-20261006/reader-contract-probe/bounded-comparison.json`;
-the preceding policy review is under `eligibility-policy-review/POLICY_REVIEW.md`.
-No historical files are included in Git.
+Historical analytical output changes, so replay UI cache identity is versioned with suffix `ReceiveOrderV2`. Existing preparation IDs already include this version; existing discovery rejects mismatched metadata. Regression coverage proves old cache bytes remain unchanged and discovery does not rebuild them. No historical cache was deleted, opened for migration or rebuilt by this work. Preparing a corrected historical cache remains an explicit existing preparation operation.
 
-## Regression status
+## Verification
 
-Four tests are intentionally red on this diagnostic branch: two reproduce the
-reader defect and two demonstrate the contract incompatibility. They are not
-skipped or marked expected-failure. Existing pairing tests and new duplicate,
-exact-tolerance, file-boundary and determinism guards remain separate checks.
-The cross-stream test expresses the required causal ordering, not an existing
-payload-parsing guarantee of `sort_key`; its source-metadata fixture must be wired
-to the agreed explicit record metadata when that contract is approved.
+- `python -m pytest -q`: **581 passed, 5 skipped**, 43.80 s. The four original failing reproductions and all three engine-gate regressions pass.
+- `python -m compileall -q backend`: passed.
+- All seven existing `tests/*test.js` suites: passed with Node.
+- `git diff --check`: passed.
 
-Run:
+Focused coverage includes cross-stream source order, no future-depth exposure, same-ms observations, replay duplicates/stale inputs, pre/exact/post-anchor books, the exact 2,000 ms event expiry boundary, zone lifecycle/removal, legacy gates, exact 1,500 ms pairing and a just-outside packet, file-spanning packets, same-time distinct snapshot IDs, deterministic reconstruction/merged replay, precise timestamp normalization, and old-cache preservation.
 
-```bash
-python -m pytest -q tests/replay_depth_reader_test.py tests/replay_engine_v1_test.py
-python -m compileall -q backend
-```
+## Remaining limits and research status
 
-Observed locally on 2026-10-20: **11 passed, 4 failed** in the focused pytest
-command, with exactly the four documented failures; backend compilation passed.
-The application source is unchanged from `origin/main` revision `2f5b8de`.
+- Original receive times establish recorded arrival order, not exchange-native matching/execution order. Exactly equal source times across feeds have no recorded global acquisition ordinal; the existing deterministic feed-priority tie-break remains explicit. Coarse source timestamps cannot yield missing precision, and floating source epochs cannot regain precision already lost before recording.
+- Public timestamps and elapsed durations remain integer milliseconds; distinct causal observations may share a timestamp and a sub-millisecond response may have elapsed duration zero. UI cache sampling remains intentionally coarse.
+- Setup and Signal Engines keep their existing millisecond evaluation/deduplication gates. This change does not certify sub-millisecond setup/signal decisions or extend their contracts.
+- Price-keyed reconstruction still collapses repeated positive prices, and trailing-zero padding remains limited observed depth. Crossed/locked, duplicate-price and other original Issue #5 exclusions remain applicable. No sorting, interpolation or silent repair grants eligibility.
+- Full AMT/zone/signal certification and stateful-history requirements remain pending. The sample's changed analytical outputs are correctness evidence, not performance or profitability evidence.
 
-Do not merge this diagnostic draft. After approval, implement only the agreed
-shared replay changes, make the red regressions pass, compare corrected bounded
-output with the original, and rerun focused causal/deterministic checks. Full
-AMT/zone/signal certification, the current data-quality policy and deployment
-status remain unchanged.
+Keep PR #15 Draft for review; do not merge or deploy automatically.

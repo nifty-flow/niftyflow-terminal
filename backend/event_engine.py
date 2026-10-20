@@ -423,9 +423,12 @@ class PendingEvent:
     books_observed: int = 0
     last_event_update_ms: Optional[float] = None
     finalized: bool = False
+    _replay_anchor_order: Optional[Tuple[int, int, int]] = field(default=None, kw_only=True, repr=False)
 
     def as_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        result.pop("_replay_anchor_order", None)
+        return result
 
 
 # ============================================================================
@@ -446,6 +449,8 @@ class NIFTYFlowEventEngineV1:
     ) -> None:
         self.config = config or EventEngineConfig()
         self.latest_book: Optional[NormalizedBook] = None
+        self._replay_last_book_order = None
+        self._replay_last_flow_order = None
         self.latest_price: Optional[float] = None
         self.latest_price_ts_ms: Optional[float] = None
         self.pending: Deque[PendingEvent] = deque()
@@ -466,6 +471,7 @@ class NIFTYFlowEventEngineV1:
         self,
         flow_event: Mapping[str, Any],
         current_book: Optional[Mapping[str, Any] | NormalizedBook] = None,
+        *, replay_order: Optional[Tuple[int, int, int]] = None,
     ) -> List[Dict[str, Any]]:
         """Start a causal event candidate from a flow observation.
 
@@ -512,6 +518,14 @@ class NIFTYFlowEventEngineV1:
             self.stats["flow_out_of_order"] += 1
             return []
 
+        if replay_order is not None:
+            if self._replay_last_flow_order is not None and replay_order <= self._replay_last_flow_order:
+                self.stats["replay_duplicate_or_stale_flows"] += 1
+                return []
+            if self._replay_last_book_order is not None and self._replay_last_book_order > replay_order:
+                self.stats["future_book_rejected"] += 1
+                return []
+        self._replay_last_flow_order = replay_order
         output = self.flush(flow_ts)
 
         candidate_book: Optional[NormalizedBook] = self.latest_book
@@ -595,6 +609,7 @@ class NIFTYFlowEventEngineV1:
         pending = PendingEvent(
             engine_event_id=self.next_event_id,
             anchor_ts_ms=flow_ts,
+            _replay_anchor_order=replay_order,
             direction=direction,
             flow_price=flow_price,
             flow_volume=flow_volume,
@@ -660,12 +675,14 @@ class NIFTYFlowEventEngineV1:
         if self.latest_book is not None and normalized.timestamp_ms < self.latest_book.timestamp_ms:
             self.stats["book_out_of_order"] += 1
             return
+        self._replay_last_book_order = None
         self.latest_book = normalized
         self.last_book_input_ts_ms = normalized.timestamp_ms
 
     def on_book(
         self,
         book: Mapping[str, Any] | NormalizedBook,
+        *, replay_order: Optional[Tuple[int, int, int]] = None,
     ) -> List[Dict[str, Any]]:
         """Apply a new complete normalized book to all pending candidates.
 
@@ -687,11 +704,19 @@ class NIFTYFlowEventEngineV1:
             self.stats["book_out_of_order"] += 1
             return []
 
+        if (replay_order is not None and self._replay_last_book_order is not None
+                and replay_order <= self._replay_last_book_order):
+            self.stats["replay_duplicate_or_stale_books"] += 1
+            return []
+        self._replay_last_book_order = replay_order
         self.latest_book = normalized
         self.last_book_input_ts_ms = normalized.timestamp_ms
 
         for event in list(self.pending):
-            if normalized.timestamp_ms <= event.anchor_ts_ms:
+            later_replay_observation = (replay_order is not None and event._replay_anchor_order is not None
+                                        and replay_order > event._replay_anchor_order)
+            if (normalized.timestamp_ms < event.anchor_ts_ms or
+                    (normalized.timestamp_ms == event.anchor_ts_ms and not later_replay_observation)):
                 continue
             elapsed = normalized.timestamp_ms - event.anchor_ts_ms
             if elapsed > self.config.direct_window_ms:

@@ -67,7 +67,7 @@ def _write_timestamp_tie_fixture(tmp_path):
 
 
 def test_recorded_bid_then_ask_order_survives_millisecond_rounding(tmp_path):
-    """Known failure: the current reader sorts the later ASK ahead of BID."""
+    """Regression: do not sort the later ASK ahead of the recorded BID."""
     from collections import Counter
     from backend.replay_engine import _iter_depth_side_packets
 
@@ -76,7 +76,7 @@ def test_recorded_bid_then_ask_order_survives_millisecond_rounding(tmp_path):
 
 
 def test_distinct_side_updates_both_produce_their_intermediate_book(tmp_path):
-    """Known failure: a valid intermediate book and the final BID update disappear."""
+    """Regression: retain both the intermediate and final recorded book."""
     from collections import Counter
     from backend.replay_engine import iter_depth_books
 
@@ -87,18 +87,18 @@ def test_distinct_side_updates_both_produce_their_intermediate_book(tmp_path):
 
 
 def test_same_millisecond_merge_needs_original_cross_stream_order():
-    """Known incompatibility: no current ReplayRecord field carries source precision."""
+    """Explicit source metadata orders a quote before later same-ms depth."""
     from backend.replay_engine import ReplayRecord
 
     # The later depth update must not become available to the earlier quote.
-    depth = ReplayRecord(1000, 0, 1, 'depth', {'received_at': '1970-01-01T00:00:01.000800+00:00'})
-    futures = ReplayRecord(1000, 1, 1, 'futures', {'received_at': '1970-01-01T00:00:01.000700+00:00'})
+    depth = ReplayRecord(1000, 0, 1, 'depth', {}, source_timestamp_ns=1_000_800_000)
+    futures = ReplayRecord(1000, 1, 1, 'futures', {}, source_timestamp_ns=1_000_700_000)
     ordered = sorted([depth, futures], key=lambda r: r.sort_key())
     assert [r.kind for r in ordered] == ['futures', 'depth']
 
 
 def test_depth_and_futures_timestamp_projection_is_monotone_in_source_order():
-    """Known incompatibility: depth rounds forward while the quote normalizer truncates."""
+    """All readers truncate, so outward clocks remain nondecreasing."""
     from collections import Counter
     import pandas as pd
     from backend.replay_engine import _vectorized_depth_timestamp_ms, normalize_futures_packet

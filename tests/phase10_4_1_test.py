@@ -112,8 +112,9 @@ class Tests(unittest.TestCase):
                 self.assertEqual(cache.all_events(),[])
             finally: cache.close()
 
-    def test_prepared_cache_version_does_not_change(self):
-        self.assertEqual(CACHE_VERSION,'NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4')
+    def test_prepared_cache_version_includes_receive_order_contract(self):
+        # Precise reconstruction/order changes historical analytical outputs.
+        self.assertEqual(CACHE_VERSION,'NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2')
 
 
 if __name__=='__main__': unittest.main(verbosity=2)
