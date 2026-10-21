@@ -113,19 +113,25 @@ def callback_load(path, monkeypatch, *, baseline=False):
     original = load.LocalAdapter
     original_publisher = load.Publisher
     instances = {}
-    current = [callback_harness()]
-    seeded = []
+    # Construct historical fixture state before starting acquisition/transport.
+    # Building 2,000 candidates is test setup, not work done by on_depth. Doing
+    # it inside the first callback competes with publisher/readers for the GIL.
+    prepared = callback_harness()
+    if baseline:
+        prepared['handle_engine_outputs'] = legacy_handler(prepared)
+    seed_expiry_burst(prepared, int(time.time()*1000)-3000)
+    current = [prepared]
+    consumed = []
     delivered_events = []
     def adapter(depth, futures, spot, status, reset):
         def reset_all(reason):
-            current[0] = callback_harness()
+            # The hello/session callbacks precede the fixture's first input.
+            # Every subsequent reset discards it, just like the real engines.
+            current[0] = callback_harness() if consumed else prepared
             reset(reason)
         def actual_depth(side, values, ts):
-            if not seeded:
-                seeded.append(True)
-                if baseline:
-                    current[0]['handle_engine_outputs'] = legacy_handler(current[0])
-                seed_expiry_burst(current[0], ts-3000)
+            if not consumed:
+                consumed.append(True)
             current[0]['on_depth'](side, values, ts)
             if current[0]['ui_events'] and not delivered_events:
                 delivered_events.extend(current[0]['ui_events'])
@@ -145,6 +151,25 @@ def callback_load(path, monkeypatch, *, baseline=False):
     report['processing_overflows'] = counts['processing_overflows']
     report['slow_callbacks'] = counts['slow_callbacks']
     return report
+
+
+def test_expiry_fixture_is_prepared_before_transport_starts(tmp_path, monkeypatch):
+    from tools.ops import unified_ipc_load_verify as load
+    seeded = []
+    original = seed_expiry_burst
+    def prepare(*args, **kwargs):
+        result = original(*args, **kwargs)
+        seeded.append(True)
+        return result
+    class TransportBoundary(Exception):
+        pass
+    def transport(*args, **kwargs):
+        assert seeded == [True]
+        raise TransportBoundary
+    monkeypatch.setattr(__name__+'.seed_expiry_burst', prepare)
+    monkeypatch.setattr(load, 'run_load', transport)
+    with pytest.raises(TransportBoundary):
+        callback_load(tmp_path/'unused.sock', monkeypatch)
 
 
 @pytest.mark.skipif(not hasattr(socket, 'AF_UNIX'), reason='Real Unix sockets required')

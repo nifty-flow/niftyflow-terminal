@@ -127,3 +127,66 @@ attribution still needs incident-time per-stage CPU/wall latency and host-pressu
 evidence if pauses recur; unrelated transport/host delays are not fixed here.
 
 Final Linux focused run: **3 passed in 10.65 s**; callback maximum 506 ms, terminal publisher queue high-water **120/128**, processing queue high-water **548/1024**, **zero** stale/invalid rejections, slow callbacks, processing overflows, terminal drops or sequence gaps. The one observer drop and forced reconnect remain explicit.
+
+## PR #18 CI follow-up: fixture construction versus live callback work
+
+The merged Linux Actions run [39616865152](https://github.com/hashimm10/niftyflow-terminal/actions/runs/39616865152)
+failed with 669 passed / one failed. The earlier branch run
+[39616252273](https://github.com/hashimm10/niftyflow-terminal/actions/runs/39616252273)
+also failed, while [39616292599](https://github.com/hashimm10/niftyflow-terminal/actions/runs/39616292599)
+passed. These are Linux reproductions of the intermittent failure, not an
+assertion that the original fixture failed on every host.
+
+The quoted 554 ms callback / 79.76 ms send / 0.435 ms decode metrics belong to
+39616252273. Its terminal connected at epoch ms 1792592570653 and queue-full
+closed at 1792592571044: **391 ms after connection**, with 403 enqueued, 265
+sent, pending/high-water 128. The merged-main run closed **462 ms** after
+connection (556 ms maximum callback, 87.90 ms max send, 0.468 ms max decode).
+The deliberate 500 ms sleep is only triggered after 700 ms from test start.
+It was not the initial queue-full cause in these runs. The cumulative callback
+maximum includes later processing/reconnection; it is not a timestamped profile
+of the failed connection. The producer's 250-equity bursts remain part of the test.
+
+`callback_load.actual_depth` was constructing all 2,000 historical candidates
+and their Feature flow history **after the publisher and socket reader started**.
+That construction is test setup, not production depth-callback behavior. It
+competed for CPU/GIL scheduling with publisher, sender and reader threads in the
+same test process. Send wall time includes scheduling delays; the retained
+metrics alone cannot partition kernel socket wait from Python scheduling.
+There is no evidence here requiring a production socket/queue change.
+
+On local WSL Python 3.12.3 with affinity restricted to two CPUs, three unchanged
+runs passed, but fixture construction cost **345, 347 and 363 ms inside the first
+callback**, with terminal publisher queue high-water **72, 93, 80**. After moving
+that construction before transport startup, three identical runs passed with
+high-water **48, 104, 64** and maximum callbacks **503, 504, 507 ms**, including
+the unchanged 500 ms pause. All had zero terminal drops, gaps, stale/invalid
+rejections and processing overflows; processing high-water remained 548/1024.
+Local runs did not reproduce the drop; the failed Actions runs provide that
+Linux evidence. Do not present the local successful A/B as a deterministic
+throughput threshold or proof of Oracle scheduling behavior.
+
+The correction changes only the test fixture, this report, and repeated coverage
+in the existing Actions workflow. Initial hello/session resets select the prepared
+fixture; every reset after its first consumption discards it and creates fresh
+engines. The actual first depth callback still finalizes all 2,000 events.
+Traffic, queue capacities, pause duration, forced disconnect, observer isolation,
+original packet timestamps and all strict acceptance predicates are unchanged.
+The workflow requires three additional focused runs to **all** pass; it never
+retries a failure until green.
+
+A focused regression requires fixture preparation before the transport-start
+boundary. The original callback defect is independently checked by the unchanged
+batch-output test: substituting `backend/app.py` from pre-PR #18 commit `3a74b96`
+produces the expected failure (2,000 aggregate snapshots instead of one), while
+preserving its comparisons of ordered events and final Feature state. Thus the
+negative regression no longer relies on an opportunistic socket disconnect.
+The earlier real-socket before/after numbers in this report included fixture
+construction inside the callback and were confounded by that extra work; the
+isolated callback profile and exact snapshot-count regression remain valid.
+
+Focused local validation: **20 passed, 2 Windows Unix-socket skips** for
+`tests/depth_callback_test.py tests/ipc_load_acceptance_test.py`. GitHub Actions
+results for the corrected fixture will be recorded below after completion.
+No production files, services, IPC implementation, deployment path or historical
+data were changed during this follow-up.

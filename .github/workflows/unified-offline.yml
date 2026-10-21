@@ -14,6 +14,12 @@ jobs:
       - run: python -m pip install -r requirements-unified-dev.txt
       - run: python -m pip check
       - run: python -m pytest -q
+      # Every run must pass; this is repeated coverage, not retry-until-green.
+      - name: Repeat depth callback IPC regression
+        run: |
+          for run in 1 2 3; do
+            python -m pytest -q -s tests/depth_callback_test.py || exit 1
+          done
       - run: python tools/ops/unified_linux_verify.py
       - run: python -m tests.smoke_test
       - run: python -m compileall -q backend collectors tools
