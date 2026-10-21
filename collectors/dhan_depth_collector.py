@@ -594,11 +594,16 @@ def _deliver_telegram(message):
         return False
 
 
-def send_telegram(message):
-    # Legacy polling/connect messages remain in logs; one incident owner sends alerts.
+def send_telegram(message, *, routine=False, key=None):
+    # Only explicitly classified routine messages may be suppressed.
     if globals().get('OPERATIONS') is not None:
-        logger.info('Legacy notification: %s', safe_error(message))
-        return False
+        cleaned = safe_error(message)
+        if routine:
+            logger.info('Routine notification: %s', cleaned)
+            return False
+        import hashlib
+        return OPERATIONS.once(str(now_ist().date()),
+            'critical:'+(key or hashlib.sha256(cleaned.encode()).hexdigest()[:16]), cleaned)
     return _deliver_telegram(message)
 
 
@@ -1133,7 +1138,7 @@ def pause_or_disable_option_chain(
             "Futures, Spot/Index and 200-level Depth collection continue independently."
         )
         logger.error("Option Chain disabled for session: %s", reason)
-        send_telegram(message)
+        send_telegram(message, key='option-chain-disabled')
     elif not disable_for_session:
         logger.warning(
             "Option Chain paused for %.0f seconds after authorization error: %s",
@@ -1177,6 +1182,7 @@ def rotate_access_token_for_recovery(reason):
         publish_local("control", {"state": "RECOVERING", "feed": "authentication"}, now_ist())
         SESSION_ACTIVE.clear()
         close_active_feeds()
+        AUTHENTICATED_SESSION_DATE = None
 
         try:
             token, expiry_time = generate_access_token()
@@ -1184,13 +1190,16 @@ def rotate_access_token_for_recovery(reason):
                 DHAN_ACCESS_TOKEN = token
                 TOKEN_EXPIRY = expiry_time
                 TOKEN_GENERATION += 1
-                AUTHENTICATED_SESSION_DATE = now_ist().date()
 
             valid, details = validate_access_token(token)
             if not valid:
                 raise RuntimeError(
                     f"New Dhan access token failed Profile validation: {details}"
                 )
+
+            AUTHENTICATED_SESSION_DATE = now_ist().date()
+            if globals().get('OPERATIONS') is not None:
+                OPERATIONS.authentication_validated(str(AUTHENTICATED_SESSION_DATE), time.time())
 
             logger.info(
                 "Dhan token recovery validated successfully. Generation=%d",
@@ -1199,7 +1208,8 @@ def rotate_access_token_for_recovery(reason):
             send_telegram(
                 "✅ Dhan token recovered and validated.\n"
                 f"Reason: {reason}\n"
-                f"Token expiry: {expiry_time}"
+                f"Token expiry: {expiry_time}",
+                routine=True,
             )
 
             if was_active and not STOP_EVENT.is_set():
@@ -1234,6 +1244,8 @@ def ensure_access_token_valid(context):
             ) from last_error
 
         if valid:
+            if globals().get('OPERATIONS') is not None:
+                OPERATIONS.authentication_validated(str(now_ist().date()), time.time())
             return True
 
         logger.error(
@@ -1457,6 +1469,7 @@ def authenticate_for_trading_day(force=False):
             return False
 
         attempts = max(1, AUTH_RETRY_ATTEMPTS)
+        AUTHENTICATED_SESSION_DATE = None
         last_exc = None
 
         for attempt in range(1, attempts + 1):
@@ -1481,8 +1494,7 @@ def authenticate_for_trading_day(force=False):
                 AUTHENTICATED_SESSION_DATE = session_date
                 reset_session_state(session_date)
                 if OPERATIONS is not None:
-                    OPERATIONS.once(str(session_date), 'auth-result', 'AUTH SUCCESS: Dhan token Profile validated; session '+str(session_date))
-                    OPERATIONS.observe(str(session_date), 'auth', True, time.time(), progress=time.time())
+                    OPERATIONS.authentication_validated(str(session_date), time.time())
 
                 logger.info(
                     "Daily Dhan authentication + Profile validation successful. "
@@ -1507,7 +1519,8 @@ def authenticate_for_trading_day(force=False):
                     f"Token expiry: {expiry_time}\n"
                     f"Data API plan: {data_plan}\n"
                     f"Data API validity: {data_validity}\n"
-                    f"Active segments: {active_segment}"
+                    f"Active segments: {active_segment}",
+                    routine=True,
                 )
 
                 return True
@@ -2094,7 +2107,8 @@ def update_depth_integrity(
             f"Bid packets: {metrics['bid_packets']}\n"
             f"Ask packets: {metrics['ask_packets']}\n"
             f"Non-zero Bid packets: {metrics['bid_nonzero_packets']}\n"
-            f"Non-zero Ask packets: {metrics['ask_nonzero_packets']}"
+            f"Non-zero Ask packets: {metrics['ask_nonzero_packets']}",
+            routine=True,
         )
 
     elif status == "FAILED":
@@ -2135,7 +2149,8 @@ def update_depth_integrity(
             f"Non-zero Bid packets: {metrics['bid_nonzero_packets']}\n"
             f"Non-zero Ask packets: {metrics['ask_nonzero_packets']}\n"
             f"Reason: {reason_text}\n\n"
-            "Do not use this market's 200-level DOM data until the feed recovers."
+            "Do not use this market's 200-level DOM data until the feed recovers.",
+            key='depth-integrity-failed',
         )
 
 
@@ -4156,8 +4171,6 @@ def monitor_stale_feeds():
         for component, values in feeds.items():
             OPERATIONS.observe(str(current.date()), component, values['valid_fresh'], time.time(),
                 progress=values['progress'], detail='freshness/integrity gate failed')
-        if AUTHENTICATED_SESSION_DATE == current.date() and all(feeds[k]['valid_fresh'] for k in ('depth','futures','spot')):
-            OPERATIONS.observe(str(current.date()), 'auth', True, time.time(), progress=feeds['futures']['progress'])
         for kind in feeds:
             OPERATIONS.observe(str(current.date()), 'writer:'+kind, not any(key.startswith(kind) for key in WRITER_ERRORS),
                 time.time(), progress=snapshot.get(kind+'_rows'), detail='writer failure', grace=0)
@@ -4637,7 +4650,8 @@ def run_one_trading_session():
         "Collection: 09:15–15:40 IST\n"
         "Market WebSockets: 2 total (1 combined futures+spot + 1 depth)\n"
         "Core data gate: futures + spot + 200-level depth must be fresh; Option Chain is supplemental.\n"
-        "Daily authentication: 08:50 IST"
+        "Daily authentication: 08:50 IST",
+        routine=True,
     )
 
     health_target = session['report']
@@ -4680,7 +4694,8 @@ def run_one_trading_session():
         "🛑 MARKET CLOSE - SESSION FEEDS CLOSED\n\n"
         f"Date: {session_date}\n"
         f"All market WebSocket feeds closed at {MARKET_CLOSE.strftime('%H:%M:%S')} IST.\n"
-        "No new market-feed connections will be started until the next trading session."
+        "No new market-feed connections will be started until the next trading session.",
+        routine=True,
     )
 
     flushed = flush_session_writers()
@@ -4710,7 +4725,8 @@ def main():
         "The process will remain running overnight.\n\n"
         f"Daily authentication: {DAILY_AUTH_HOUR:02d}:{DAILY_AUTH_MINUTE:02d} IST\n"
         f"Market collection: {MARKET_OPEN.strftime('%H:%M')}–"
-        f"{MARKET_CLOSE.strftime('%H:%M')} IST"
+        f"{MARKET_CLOSE.strftime('%H:%M')} IST",
+        routine=True,
     )
 
     try:

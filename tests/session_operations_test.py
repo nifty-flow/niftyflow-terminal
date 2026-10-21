@@ -200,19 +200,21 @@ def test_scheduler_auth_target_is_0850_or_special_session_offset(tmp_path,specia
     assert ns['MARKET_CLOSE'].strftime('%H:%M')==('19:00' if special else '15:40')
 
 
-@pytest.mark.parametrize('validation', [True, False, 'unavailable'])
+@pytest.mark.parametrize('validation', [True, False, 'unavailable', 'retry'])
 def test_auth_report_requires_real_profile_validation(tmp_path,validation):
     sent=[]; ops=Operations(tmp_path/'ops.json',lambda text:sent.append(text) or True)
     validator=Mock(return_value=(validation,{}))
     if validation=='unavailable': validator.side_effect=RuntimeError('profile unavailable')
+    if validation=='retry': validator.side_effect=[RuntimeError('temporary outage'),(True,{})]
     ns=dict(now_ist=lambda:at(hour=8,minute=50),trading_day_status=lambda:(True,'Trading'),
         TOKEN_LOCK=threading.RLock(),DHAN_ACCESS_TOKEN=None,TOKEN_GENERATION=0,TOKEN_EXPIRY=None,
-        AUTHENTICATED_SESSION_DATE=None,AUTH_RETRY_ATTEMPTS=1,OPERATIONS=ops,time=time,
+        AUTHENTICATED_SESSION_DATE=None,AUTH_RETRY_ATTEMPTS=2 if validation=='retry' else 1,
+        AUTH_RETRY_DELAY_SECONDS=0,OPERATIONS=ops,time=time,
         _wait_for_totp_window=lambda:None,generate_access_token=lambda:('synthetic','today'),
         validate_access_token=validator,reset_session_state=lambda d:None,
-        logger=logging.getLogger('test'),send_telegram=lambda m:None)
+        logger=logging.getLogger('test'),send_telegram=lambda m, **kw:None)
     definitions({'authenticate_for_trading_day'},ns)
-    if validation is True:
+    if validation is True or validation=='retry':
         assert ns['authenticate_for_trading_day']()
         assert len(sent)==1 and 'SUCCESS' in sent[0] and 'synthetic' not in sent[0]
         assert ns['authenticate_for_trading_day']() is False
@@ -232,7 +234,7 @@ def test_regular_session_reports_opening_then_eod_only_after_flush(tmp_path):
         reset_session_state=lambda day:None,ensure_access_token_valid=lambda why:True,
         SESSION_ACTIVE=active,OPERATIONS=None,STOP_EVENT=SimpleNamespace(is_set=lambda:False,wait=wait),
         STATE_LOCK=threading.Lock(),STATE={'last_health_report_date':None},MARKET_CLOSE=at(hour=15,minute=40).time(),
-        timedelta=timedelta,logger=logging.getLogger('test'),send_telegram=lambda message:None,
+        timedelta=timedelta,logger=logging.getLogger('test'),send_telegram=lambda message, **kw:None,
         start_session_feed_threads=lambda:calls.append('start'),stop_session_feeds=lambda:(calls.append('stop'),active.clear()),
         send_health_report=lambda:calls.append('opening'),session_feed_metrics=lambda now:({},None,None),
         flush_session_writers=lambda:calls.append('flush') or True,
@@ -317,3 +319,78 @@ def test_calendar_reads_are_bounded_and_configuration_reloads(tmp_path,monkeypat
     for _ in range(100): assert session_for(at(),calendar)['status']=='TRADING'
     current[0]=131
     assert session_for(at(),calendar)['status']=='CLOSED'
+
+
+def test_critical_notifications_survive_suppression_and_restart(tmp_path):
+    sent=[]; path=tmp_path/'ops.json'
+    ns=dict(OPERATIONS=Operations(path,lambda m:sent.append(m) or True), now_ist=at,
+            logger=logging.getLogger('test'),safe_error=str)
+    definitions({'send_telegram'},ns)
+    ns['send_telegram']('service online',routine=True)
+    for key in ('option-chain-disabled','depth-integrity-failed',None):
+        ns['send_telegram']('critical failure',key=key)
+        ns['send_telegram']('critical failure',key=key)
+    assert len(sent)==3
+    ns['OPERATIONS']=Operations(path,lambda m:sent.append(m) or True)
+    ns['send_telegram']('critical failure',key='depth-integrity-failed')
+    assert len(sent)==3
+
+
+def test_all_legacy_notification_callers_are_explicitly_classified():
+    import ast
+    tree=ast.parse(Path('collectors/dhan_depth_collector.py').read_text(encoding='utf-8'))
+    calls=[]
+    for fn in tree.body:
+        if not isinstance(fn,ast.FunctionDef): continue
+        for node in ast.walk(fn):
+            if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='send_telegram':
+                calls.append((fn.name,node))
+                if fn.name=='send_telegram_error': continue # safe critical default
+                assert any(k.arg in ('routine','key') for k in node.keywords),fn.name
+                text=ast.get_source_segment(Path('collectors/dhan_depth_collector.py').read_text(encoding='utf-8'),node)
+                if 'INTEGRITY FAILED' in text or fn.name=='pause_or_disable_option_chain':
+                    assert not any(k.arg=='routine' for k in node.keywords)
+    assert len(calls)==9
+
+
+def test_auth_failure_retries_recovery_and_restart(tmp_path):
+    sent=[]; path=tmp_path/'ops.json'; sender=lambda m:sent.append(m) or True
+    ops=Operations(path,sender)
+    ns=dict(OPERATIONS=ops,now_ist=at,time=time,WRITER_ERRORS={},logger=logging.getLogger('test'),safe_error=str)
+    definitions({'send_throttled_error'},ns)
+    for _ in range(3): ns['send_throttled_error']('dhan_daily_auth','failed')
+    assert len(sent)==1 and 'FAILED auth' in sent[0]
+    # A single real Profile validation closes auth immediately, before feeds exist.
+    ops.authentication_validated('2026-10-21',time.time())
+    assert len(sent)==2 and 'RECOVERED auth' in sent[-1]
+    ops=Operations(path,sender); ns['OPERATIONS']=ops
+    ops.authentication_validated('2026-10-21',time.time())
+    assert len(sent)==2
+    for _ in range(3): ns['send_throttled_error']('dhan_daily_auth','failed again')
+    assert len(sent)==3
+    assert ops.day('2026-10-21')['incidents']['auth']['open']
+    ops.authentication_validated('2026-10-21',time.time())
+    assert len(sent)==4
+
+
+@pytest.mark.parametrize('valid',[True,False,'unavailable'])
+def test_rotation_never_marks_unvalidated_token_authenticated(tmp_path,valid):
+    sent=[]; ops=Operations(tmp_path/'ops.json',lambda m:sent.append(m) or True)
+    validator=Mock(return_value=(valid,{}))
+    if valid=='unavailable': validator.side_effect=RuntimeError('unavailable')
+    active=threading.Event(); active.set()
+    ns=dict(OPERATIONS=ops,now_ist=at,time=time,TOKEN_RECOVERY_LOCK=threading.Lock(),
+        TOKEN_LOCK=threading.RLock(),LAST_TOKEN_RECOVERY_MONOTONIC=0,TOKEN_RECOVERY_COOLDOWN_SECONDS=0,
+        DHAN_ACCESS_TOKEN='old',TOKEN_EXPIRY=None,TOKEN_GENERATION=1,AUTHENTICATED_SESSION_DATE=at().date(),
+        SESSION_ACTIVE=active,STOP_EVENT=threading.Event(),publish_local=Mock(),close_active_feeds=Mock(),
+        generate_access_token=lambda:('synthetic','today'),validate_access_token=validator,
+        logger=logging.getLogger('test'),send_telegram=Mock())
+    definitions({'rotate_access_token_for_recovery'},ns)
+    if valid is True:
+        assert ns['rotate_access_token_for_recovery']('rejected')
+        assert ns['AUTHENTICATED_SESSION_DATE']==at().date()
+        assert len(sent)==2 and 'RECOVERED auth' in sent[-1]
+    else:
+        with pytest.raises(RuntimeError): ns['rotate_access_token_for_recovery']('rejected')
+        assert ns['AUTHENTICATED_SESSION_DATE'] is None
+        assert len(sent)==1 and 'FAILED auth' in sent[0]

@@ -200,3 +200,43 @@ this issue does not relax them based on the operational calendar. Production
 notification delivery and live behavior of this new revision still require
 operator verification. The read-only service-state observation above is not
 live-feed verification.
+
+## PR #17 acceptance hardening (2026-10-21)
+
+The remaining nine `send_telegram` calls were audited. Blanket suppression hid
+option-chain session disable and depth-integrity failure notifications. These now
+use stable per-session critical keys. The error-wrapper fallback remains critical
+by default. Six routine calls (daily auth success, token recovery, depth healthy,
+session start, session close and service online) explicitly opt into suppression;
+the persistent operations ledger owns their operational reports. Unclassified
+future callers default to a redacted, deduplicated critical notification, not silence.
+Repeated depth failures still appear in the existing health incident lifecycle;
+the immediate integrity diagnostic itself is attempted once per session.
+
+An initial exhausted authentication attempt reserved `auth-result`, hiding a later
+successful daily result. Recovery also depended on market progress, delaying it
+before open. `Operations.authentication_validated` now closes an auth incident
+immediately after successful Profile validation, once per incident. Market feed
+recovery retains its independent fresh/progressing-data gate. Retrying temporary
+failures inside the bounded authentication attempt produces only the final result;
+exhausted/persistent failures remain deduplicated across process restarts. Failed
+token generation/validation cannot retain a new authenticated-session marker;
+rotation sets that marker only after validation. No token is persisted in the ledger.
+
+Changed implementation: `collectors/dhan_depth_collector.py` and
+`collectors/session_operations.py`. Regression coverage in
+`tests/session_operations_test.py` checks every call-site classification, critical
+alert delivery/deduplication, retry success, persistent failure, restart, repeated
+auth incidents and rejected/unavailable/successful rotation validation.
+
+Hardening verification:
+- `.venv-unified/Scripts/python.exe -m pytest -q tests/session_operations_test.py tests/unified_reliability_test.py`: **48 passed**.
+- Final full-suite and compilation results are recorded below.
+
+The existing at-most-one delivery-attempt limitation remains: Telegram delivery
+can be unconfirmed; the durable ledger and journal retain evidence. No production
+access, service changes, real Telegram messages or historical-data modifications
+were performed for this review. Existing verification and rollback instructions
+above remain applicable; production delivery is not claimed verified.
+
+Final hardening run: **647 passed, 5 skipped in 45.21 seconds** (pytest -q); compileall -q backend collectors tools tests passed. Existing skips remain unverified.

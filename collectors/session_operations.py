@@ -117,6 +117,20 @@ class Operations:
             self.save()
             return delivered
 
+    def authentication_validated(self, date, now):
+        """Profile validation confirms auth recovery; market recovery is separate."""
+        with self.lock:
+            item = self.day(date)['incidents'].get('auth', {})
+            if item.get('open'):
+                item['seconds'] += max(0, now - item['opened_at'])
+                item['open'] = False
+                item.pop('bad_since', None)
+                self.once(date, f'auth:{item["number"]}:recovered',
+                          'RECOVERED auth: Dhan token Profile validated; market-data health checked separately')
+            elif not item.get('number'):
+                self.once(date, 'auth-result', 'AUTH SUCCESS: Dhan token Profile validated; session '+date)
+            self.save()
+
     def observe(self, date, component, healthy, now, *, active=True, progress=None,
                 detail='', grace=60, persistence=30, failure_key=None):
         with self.lock:
