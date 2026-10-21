@@ -21,11 +21,13 @@ from dotenv import load_dotenv
 from dhanhq import DhanContext, FullDepth, MarketFeed
 
 if __package__:
+    from .session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from .unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout)
     from .local_ipc import Publisher
 else:
+    from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout)
@@ -57,6 +59,9 @@ EQUITY_QUOTES = None
 EQUITY_THREAD = None
 EQUITY_WRITER_STOP = threading.Event()
 PARQUET_WRITER_THREADS = []
+OPERATIONS = None
+WRITER_ERRORS = {}
+RECEIVED_ROWS = {}
 IPC_PUBLISHER = None
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
 UNIFIED_RETRY = None
@@ -491,79 +496,6 @@ FEED_BACKOFF_STATE = {}
 # NSE HOLIDAYS
 # ============================================================
 
-DEFAULT_NSE_HOLIDAYS = {
-    "2026-01-26": "Republic Day",
-    "2026-03-03": "Holi",
-    "2026-03-26": "Shri Ram Navami",
-    "2026-03-31": "Shri Mahavir Jayanti",
-    "2026-04-03": "Good Friday",
-    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
-    "2026-05-01": "Maharashtra Day",
-    "2026-05-28": "Bakri Id",
-    "2026-06-26": "Muharram",
-    "2026-09-14": "Ganesh Chaturthi",
-    "2026-10-02": "Mahatma Gandhi Jayanti",
-    "2026-10-20": "Dussehra",
-    "2026-11-10": "Diwali-Balipratipada",
-    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
-    "2026-12-25": "Christmas",
-}
-
-
-def ensure_holiday_file():
-    if NSE_HOLIDAY_FILE.exists():
-        return
-
-    with NSE_HOLIDAY_FILE.open(
-        "w",
-        encoding="utf-8",
-    ) as file:
-        json.dump(
-            DEFAULT_NSE_HOLIDAYS,
-            file,
-            indent=2,
-            ensure_ascii=False,
-        )
-
-    logger.info(
-        "Created NSE holiday calendar: %s",
-        NSE_HOLIDAY_FILE,
-    )
-
-
-def load_nse_holidays():
-    ensure_holiday_file()
-
-    try:
-        with NSE_HOLIDAY_FILE.open(
-            "r",
-            encoding="utf-8",
-        ) as file:
-            holidays = json.load(file)
-
-        if not isinstance(
-            holidays,
-            dict,
-        ):
-            raise ValueError("Holiday calendar must be a JSON object.")
-
-        return holidays
-
-    except Exception as exc:
-        logger.error(
-            "Failed to load NSE holiday calendar: %s",
-            exc,
-        )
-
-        send_telegram_error(
-            "NSE holiday calendar failed to load. Using built-in 2026 calendar."
-        )
-
-        return DEFAULT_NSE_HOLIDAYS.copy()
-
-
-NSE_HOLIDAYS = load_nse_holidays()
-
 
 # ============================================================
 # TIME / SESSION HELPERS
@@ -598,16 +530,13 @@ def get_nse_holiday_name(value=None):
 
     date_key = current.strftime("%Y-%m-%d")
 
-    return NSE_HOLIDAYS.get(date_key)
+    session = session_for(current, NSE_HOLIDAY_FILE)
+    return None if session['status'] == 'TRADING' else session['reason']
 
 
 def is_nse_trading_day(value=None):
     current = to_ist(value)
-
-    if current.weekday() >= 5:
-        return False
-
-    return get_nse_holiday_name(current) is None
+    return session_for(current, NSE_HOLIDAY_FILE)['status'] == 'TRADING'
 
 
 def is_trading_session(value=None):
@@ -616,23 +545,14 @@ def is_trading_session(value=None):
     if not is_nse_trading_day(current):
         return False
 
-    current_time = current.time()
-
-    return MARKET_OPEN <= current_time <= MARKET_CLOSE
+    session = session_for(current, NSE_HOLIDAY_FILE)
+    return session['open'] <= current < session['close']
 
 
 def trading_day_status():
     current = now_ist()
-
-    if current.weekday() >= 5:
-        return False, "Weekend"
-
-    holiday_name = get_nse_holiday_name(current)
-
-    if holiday_name:
-        return False, (f"NSE holiday: {holiday_name}")
-
-    return True, "Trading day"
+    session = session_for(current, NSE_HOLIDAY_FILE)
+    return session['status'] == 'TRADING', session['reason']
 
 
 # ============================================================
@@ -640,7 +560,7 @@ def trading_day_status():
 # ============================================================
 
 
-def send_telegram(message):
+def _deliver_telegram(message):
     if not TELEGRAM_BOT_TOKEN:
         return False
 
@@ -663,25 +583,65 @@ def send_telegram(message):
 
         response.raise_for_status()
 
-        return True
+        return response.json().get('ok') is True
 
     except Exception as exc:
         logger.error(
             "Telegram send failed: %s",
-            exc,
+            type(exc).__name__,
         )
 
         return False
 
 
+def send_telegram(message):
+    # Legacy polling/connect messages remain in logs; one incident owner sends alerts.
+    if globals().get('OPERATIONS') is not None:
+        logger.info('Legacy notification: %s', safe_error(message))
+        return False
+    return _deliver_telegram(message)
+
+
 def send_telegram_error(message):
-    send_telegram(f"🚨 NIFTY-ONLY COLLECTOR ERROR\n\n{message}")
+    if OPERATIONS is not None:
+        import hashlib
+        cleaned = safe_error(message)
+        OPERATIONS.once(now_ist().date().isoformat(), 'critical:'+hashlib.sha256(cleaned.encode()).hexdigest()[:16],
+                        'CRITICAL: '+cleaned)
+    else:
+        send_telegram(f"🚨 NIFTY-ONLY COLLECTOR ERROR\n\n{message}")
 
 
 def send_throttled_error(
     key,
     message,
 ):
+    if OPERATIONS is not None:
+        with OPERATIONS.lock:
+            logger.error('%s: %s', key, safe_error(message))
+            date = now_ist().date().isoformat()
+            if 'writer' in key.lower() or 'flush' in key.lower():
+                WRITER_ERRORS[key] = WRITER_ERRORS.get(key, 0) + 1
+                OPERATIONS.day(date)['writer_errors'] = dict(WRITER_ERRORS)
+                OPERATIONS.save()
+                OPERATIONS.observe(date, 'writer:'+key.split('_')[0], False, time.time(), detail=safe_error(message), grace=0, persistence=0)
+                return
+            if 'queue_full' in key:
+                OPERATIONS.once(date, 'loss:'+key, 'DATA LOSS: '+safe_error(message))
+                OPERATIONS.day(date).setdefault('queue_loss', {})[key] = True
+                OPERATIONS.save()
+                return
+            # Transport errors are evidence for health, not proof of recovery.
+            # Feed incidents are emitted by the single validity-aware monitor.
+            if any(x in key for x in ('depth', 'market_feed', 'combined', 'option', 'unified-ipc')):
+                return
+            if 'auth' in key or 'token' in key:
+                first_result = 'auth-result' not in OPERATIONS.day(date)['reports']
+                OPERATIONS.observe(date, 'auth', False, time.time(), detail='Token validation unsuccessful; inspect journal',
+                    grace=0, persistence=0, failure_key='auth-result' if first_result else None)
+            else:
+                OPERATIONS.once(date, 'error:'+key, f'OPERATIONAL ERROR {key}: {safe_error(message)}')
+            return
     current_timestamp = time.time()
 
     with ERROR_LOCK:
@@ -1200,6 +1160,9 @@ def rotate_access_token_for_recovery(reason):
     global LAST_TOKEN_RECOVERY_MONOTONIC
 
     with TOKEN_RECOVERY_LOCK:
+        if globals().get('OPERATIONS') is not None:
+            OPERATIONS.observe(str(now_ist().date()), 'auth', False, time.time(),
+                               detail='Token rejected; recovery required', grace=0, persistence=0)
         now_mono = time.monotonic()
         if now_mono - LAST_TOKEN_RECOVERY_MONOTONIC < TOKEN_RECOVERY_COOLDOWN_SECONDS:
             logger.warning("Token recovery suppressed by cooldown; reason=%s", reason)
@@ -1383,6 +1346,16 @@ def reset_session_state(session_date):
     global OPTION_CHAIN_DISABLED_REASON
     global OPTION_CHAIN_RETRY_NOT_BEFORE
 
+    if STATE.get('_session_date') == session_date:
+        return
+    if OPERATIONS is not None:
+        with OPERATIONS.lock:
+            OPERATIONS.started = time.time()
+            day = OPERATIONS.day(str(session_date))
+            day['boots'] = day.get('boots', 0) + 1
+            day['late_start'] = day.get('late_start', False) or now_ist().time() > MARKET_OPEN
+            WRITER_ERRORS.update(day.get('writer_errors', {}))
+            OPERATIONS.save()
     with OPTION_CHAIN_STATE_LOCK:
         OPTION_CHAIN_DISABLED_FOR_SESSION = False
         OPTION_CHAIN_DISABLED_REASON = None
@@ -1496,24 +1469,20 @@ def authenticate_for_trading_day(force=False):
                     DHAN_ACCESS_TOKEN = token
                     TOKEN_EXPIRY = expiry_time
                     TOKEN_GENERATION += 1
-                    AUTHENTICATED_SESSION_DATE = session_date
+                    AUTHENTICATED_SESSION_DATE = None
 
-                try:
-                    valid, details = validate_access_token(token)
-                except RuntimeError as validation_exc:
-                    logger.warning(
-                        "Dhan token generated successfully but Profile validation is temporarily unavailable: %s",
-                        validation_exc,
-                    )
-                    valid = True
-                    details = "temporary validation outage"
+                valid, details = validate_access_token(token)
 
                 if not valid:
                     raise RuntimeError(
                         f"New token failed Dhan Profile validation: {details}"
                     )
 
+                AUTHENTICATED_SESSION_DATE = session_date
                 reset_session_state(session_date)
+                if OPERATIONS is not None:
+                    OPERATIONS.once(str(session_date), 'auth-result', 'AUTH SUCCESS: Dhan token Profile validated; session '+str(session_date))
+                    OPERATIONS.observe(str(session_date), 'auth', True, time.time(), progress=time.time())
 
                 logger.info(
                     "Daily Dhan authentication + Profile validation successful. "
@@ -1659,43 +1628,17 @@ def wait_until_time(target_time):
 
 
 def wait_until_next_daily_auth():
+    global MARKET_OPEN, MARKET_CLOSE
     while not STOP_EVENT.is_set():
         current = now_ist()
-
-        if is_nse_trading_day(current):
-            auth_target = current.replace(
-                hour=DAILY_AUTH_HOUR,
-                minute=DAILY_AUTH_MINUTE,
-                second=0,
-                microsecond=0,
-            )
-            close_target = current.replace(
-                hour=MARKET_CLOSE.hour,
-                minute=MARKET_CLOSE.minute,
-                second=MARKET_CLOSE.second,
-                microsecond=0,
-            )
-
-            if current < auth_target:
-                wait_seconds = min(
-                    30.0,
-                    max(0.5, (auth_target - current).total_seconds()),
-                )
-                STOP_EVENT.wait(wait_seconds)
-                continue
-
-            # After market close, do not authenticate or start any feed for
-            # the remainder of the day. The loop remains alive and waits for
-            # the next trading day's authentication time.
-            if current >= close_target:
-                STOP_EVENT.wait(30.0)
-                continue
-
-            return True
-
-        # Weekend/holiday: remain alive and check periodically.
-        STOP_EVENT.wait(60.0)
-
+        session = session_for(current, NSE_HOLIDAY_FILE)
+        if session['status'] == 'UNKNOWN' and OPERATIONS is not None:
+            OPERATIONS.once(session['date'], 'calendar', 'CRITICAL: calendar unavailable or year uncovered; session disabled')
+        if session['status'] == 'TRADING':
+            MARKET_OPEN, MARKET_CLOSE = session['open'].time(), session['close'].time()
+            if session['auth'] <= current < session['close']:
+                return True
+        STOP_EVENT.wait(30.0)
     return False
 
 
@@ -1962,6 +1905,7 @@ def write_parquet_atomic(
     rows,
     output_path,
 ):
+    import os
     if not rows:
         return
 
@@ -1976,6 +1920,8 @@ def write_parquet_atomic(
     )
 
     temp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    if output_path.exists() or temp_path.exists():
+        raise FileExistsError('Refusing to overwrite existing Parquet evidence')
 
     dataframe.to_parquet(
         temp_path,
@@ -1984,7 +1930,18 @@ def write_parquet_atomic(
         compression="snappy",
     )
 
+    import pyarrow.parquet as pq
+    if pq.ParquetFile(temp_path).metadata.num_rows != len(rows):
+        raise IOError('Parquet row verification failed')
+    with temp_path.open('rb+') as completed:
+        os.fsync(completed.fileno())
+    if output_path.exists():
+        raise FileExistsError('Refusing to overwrite immutable Parquet part')
     temp_path.replace(output_path)
+    if os.name != 'nt':
+        fd = os.open(output_path.parent, os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
 
 
 def write_rows_to_chunk(
@@ -2029,7 +1986,7 @@ def write_rows_to_chunk(
 
         existing_parts = list(day_directory.glob(f"{base_name}_part*.parquet"))
 
-        part_number = len(existing_parts)
+        part_number = max((int(p.stem.rsplit("part",1)[1]) for p in existing_parts), default=-1) + 1
 
         for offset in range(
             0,
@@ -2039,6 +1996,9 @@ def write_rows_to_chunk(
             part_rows = chunk_rows[offset : offset + MAX_ROWS_PER_PART]
 
             output_path = day_directory / (f"{base_name}_part{part_number}.parquet")
+            while output_path.exists() or output_path.with_suffix('.parquet.tmp').exists():
+                part_number += 1
+                output_path = day_directory / (f"{base_name}_part{part_number}.parquet")
 
             write_parquet_atomic(
                 part_rows,
@@ -3223,6 +3183,9 @@ def safe_queue_put(
             item,
             timeout=2,
         )
+        if globals().get('OPERATIONS') is not None:
+            with STATE_LOCK:
+                RECEIVED_ROWS[queue_name] = RECEIVED_ROWS.get(queue_name,0) + (len(item) if isinstance(item,list) else 1)
 
     except Full:
         send_throttled_error(
@@ -3804,19 +3767,23 @@ def _multi_market_writer(
     """
     buffers = {}
     latest_bucket = {}
+    failed_buckets = set()
 
     def flush_bucket(market, chunk_start):
         bucket_key = (market, chunk_start)
-        rows = buffers.pop(bucket_key, None)
+        rows = buffers.get(bucket_key)
 
         if not rows:
             return 0
 
-        written = write_rows_to_chunk(
-            rows,
-            market_data_dir(market, kind),
-            base_name,
-        )
+        if bucket_key in failed_buckets:
+            raise IOError('Prior partial write requires reconciliation; refusing duplicate retry')
+        try:
+            written = write_rows_to_chunk(rows, market_data_dir(market, kind), base_name)
+        except Exception:
+            failed_buckets.add(bucket_key)
+            raise
+        del buffers[bucket_key]
 
         with STATE_LOCK:
             STATE[state_key] += written
@@ -3878,6 +3845,13 @@ def _multi_market_writer(
 
             if item is None:
                 break
+            if globals().get('FlushBarrier') and isinstance(item, FlushBarrier):
+                try:
+                    flush_all()
+                    item.ok = True
+                finally:
+                    item.done.set()
+                continue
 
             items = item if isinstance(item, list) else [item]
 
@@ -4008,74 +3982,7 @@ def calculate_age(
 
 
 def send_health_report():
-    current = now_ist()
-
-    if not is_nse_trading_day(current):
-        return
-
-    with STATE_LOCK:
-        market_snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
-        totals = {
-            key: STATE[key]
-            for key in (
-                "depth_rows",
-                "futures_rows",
-                "spot_rows",
-                "options_rows",
-                "depth_snapshots",
-                "option_requests",
-            )
-        }
-
-    message = (
-        "🟢 NIFTY-ONLY COLLECTOR HEALTH\n\n"
-        f"Date: {current:%Y-%m-%d}\n"
-        "Session monitoring active\n"
-    )
-
-    for market in MARKETS:
-        snapshot = market_snapshots[market]
-
-        message += f"\n{market}\n"
-
-        for title, key, threshold in (
-            ("200-Level Depth", "last_depth", STALE_AFTER_SECONDS),
-            ("Futures", "last_futures", STALE_AFTER_SECONDS),
-            ("Spot/Index", "last_spot", STALE_AFTER_SECONDS),
-            ("Option Chain", "last_options", OPTION_STALE_AFTER_SECONDS),
-        ):
-            timestamp = snapshot[key]
-            age = calculate_age(current, timestamp)
-            message += (
-                f"{title}: {format_timestamp(timestamp)} (age={age:.1f}s)\n"
-                if age is not None
-                else f"{title}: N/A\n"
-            )
-
-        message += (
-            f"Depth snapshots: {snapshot['depth_snapshots']:,}\n"
-            f"Depth integrity: {snapshot['depth_integrity_status']}\n"
-            f"Integrity packets: {snapshot['depth_integrity_packets']:,} "
-            f"(bid={snapshot['depth_integrity_bid_packets']:,}, "
-            f"ask={snapshot['depth_integrity_ask_packets']:,})\n"
-            f"Non-zero depth packets: "
-            f"(bid={snapshot['depth_integrity_bid_nonzero_packets']:,}, "
-            f"ask={snapshot['depth_integrity_ask_nonzero_packets']:,})\n"
-            f"Data gate: {('FRESH' if market_data_gate(market)[0] else 'BLOCKED')}\n"
-            f"Option requests: {snapshot['option_requests']:,}\n"
-        )
-
-    message += (
-        "\nCollected totals since session reset:\n"
-        f"Depth rows: {totals['depth_rows']:,}\n"
-        f"Futures rows: {totals['futures_rows']:,}\n"
-        f"Spot rows: {totals['spot_rows']:,}\n"
-        f"Option rows: {totals['options_rows']:,}\n"
-        f"Depth snapshots: {totals['depth_snapshots']:,}\n"
-        f"Option requests: {totals['option_requests']:,}"
-    )
-
-    send_telegram(message)
+    return operational_report("opening")
 
 
 # ============================================================
@@ -4165,155 +4072,127 @@ def market_data_gate(market):
 # ============================================================
 
 
-def check_stale_feed(
-    market,
-    feed_name,
-    last_timestamp,
-    stale_after_seconds,
-    state_key,
-):
-    if last_timestamp is None:
-        return
-
-    current = now_ist()
-    age = calculate_age(
-        current,
-        last_timestamp,
-    )
-
-    if age is None or age <= stale_after_seconds:
-        return
-
+def session_feed_metrics(current):
+    def connected(feed):
+        ws = getattr(feed, 'ws', None)
+        state = getattr(getattr(ws, 'state', None), 'name', None)
+        return state == 'OPEN' if state is not None else getattr(ws, 'open', None)
     with STATE_LOCK:
-        market_state = MARKET_STATE[market]
-        if market_state[state_key]:
-            return
-        market_state[state_key] = True
+        snapshot = dict(MARKET_STATE['NIFTY'])
+    with FEED_OBJECTS_LOCK:
+        connections = {key: connected(feed)
+                       for key, feed in FEED_OBJECTS.items()}
+    feeds = {}
+    for kind in ('depth', 'futures', 'spot', 'options'):
+        at = snapshot.get('last_'+kind)
+        age = calculate_age(current, at)
+        limit = OPTION_STALE_AFTER_SECONDS if kind == 'options' else STALE_AFTER_SECONDS
+        valid = age is not None and 0 <= age <= limit
+        if kind == 'depth':
+            integrity_age = calculate_age(current, snapshot.get('depth_integrity_checked_at'))
+            valid = (valid and snapshot['depth_integrity_status'] == 'HEALTHY'
+                     and integrity_age is not None and 0 <= integrity_age <= STALE_AFTER_SECONDS)
+        if kind != 'options':
+            socket_key = 'depth_nifty' if kind == 'depth' else 'combined_market'
+            valid = valid and connections.get(socket_key) is True
+        feeds[kind] = dict(valid_fresh=bool(valid), age_seconds=age,
+                           progress=at.timestamp() if at is not None else None,
+                           sampled_at=current.isoformat())
+    return feeds, snapshot, connections
 
-    send_telegram(
-        "⚠️ DATA FEED STALE\n\n"
-        f"Market: {market}\n"
-        f"Feed: {feed_name}\n"
-        f"Last update: {format_timestamp(last_timestamp)}\n"
-        f"Age: {age:.1f} seconds"
-    )
+
+def operational_report(kind, feeds=None, flush_ok=None):
+    current = now_ist()
+    session = session_for(current, NSE_HOLIDAY_FILE)
+    if OPERATIONS is None or session['status'] != 'TRADING': return
+    if kind in OPERATIONS.day(session['date'])['reports']: return
+    checkpoint_received(session['date'])
+    current_feeds, snapshot, connections = session_feed_metrics(current)
+    feed_sample = 'PRE_STOP' if feeds is not None else 'CURRENT'
+    feeds = feeds or current_feeds
+    persistence = parquet_evidence({k: MARKET_DIRS['NIFTY'][k] for k in ('depth','futures','spot','options')}, session['date'])
+    metrics = IPC_PUBLISHER.health() if IPC_PUBLISHER is not None else {}
+    drops = {k: metrics.get(k) for k in ('publisher_drops','subscriber_drops','subscriber_drops_terminal')}
+    import copy
+    with OPERATIONS.lock:
+        state = copy.deepcopy(OPERATIONS.day(session['date']))
+    core = ('depth','futures','spot')
+    core_flush = (all(flush_ok.get(k,False) for k in core) if isinstance(flush_ok,dict)
+                  else (kind != 'eod' if flush_ok is None else flush_ok))
+    core_errors = any(key.startswith(core) for key in WRITER_ERRORS)
+    core_loss = any(key.startswith(core) for key in state.get('queue_loss',{}))
+    writer_ok = core_flush and not core_errors and not core_loss
+    status = report_status(feeds, persistence, writer_ok, drops)
+    if status == 'PASS' and (WRITER_ERRORS or EQUITY_WRITER.errors or EQUITY_WRITER.drops or
+            state.get('queue_loss') or (isinstance(flush_ok,dict) and not all(flush_ok.values()))):
+        status = 'DEGRADED'
+    if status == 'PASS' and (state.get('boots', 0) != 1 or state.get('late_start')):
+        status = 'DEGRADED'
+    interruptions = {k: round(v['seconds'] + (max(0,time.time()-v['opened_at']) if v['open'] else 0),1)
+                     for k,v in state['incidents'].items()}
+    report = dict(date=session['date'], outcome=status, websocket_connected=connections,
+        feeds=feeds, feed_sample=feed_sample, depth_integrity=snapshot['depth_integrity_status'],
+        collected_rows_checkpoint_lower_bound=state['received'], persisted=persistence,
+        writer_errors=WRITER_ERRORS, flush_completed=flush_ok, drops=drops,
+        equity_writer=dict(errors=EQUITY_WRITER.errors,drops=EQUITY_WRITER.drops),
+        observed_interruption_seconds=interruptions, collection_totals='checkpoint lower bound; crash tail UNAVAILABLE')
+    text=json.dumps(report,default=str)
+    OPERATIONS.once(session['date'], kind, kind.upper()+' '+text.replace('null','"UNAVAILABLE"'))
 
 
 def monitor_stale_feeds():
-    while True:
+    while not STOP_EVENT.wait(5):
         current = now_ist()
-
-        if is_trading_session(current):
-            with STATE_LOCK:
-                snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
-
-            for market in MARKETS:
-                snapshot = snapshots[market]
-
-                check_stale_feed(
-                    market,
-                    "200-Level Depth",
-                    snapshot["last_depth"],
-                    STALE_AFTER_SECONDS,
-                    "reported_stale_depth",
-                )
-
-                check_stale_feed(
-                    market,
-                    "Futures",
-                    snapshot["last_futures"],
-                    STALE_AFTER_SECONDS,
-                    "reported_stale_futures",
-                )
-
-                check_stale_feed(
-                    market,
-                    "Spot/Index",
-                    snapshot["last_spot"],
-                    STALE_AFTER_SECONDS,
-                    "reported_stale_spot",
-                )
-
-                check_stale_feed(
-                    market,
-                    "Option Chain",
-                    snapshot["last_options"],
-                    OPTION_STALE_AFTER_SECONDS,
-                    "reported_stale_options",
-                )
-
-        time.sleep(5)
+        session = session_for(current, NSE_HOLIDAY_FILE)
+        if OPERATIONS is not None and session['status'] == 'TRADING':
+            if session['report'] <= current < session['close']:
+                operational_report('opening')
+            if (current >= session['close'] and not SESSION_ACTIVE.is_set() and AUTHENTICATED_SESSION_DATE != current.date()
+                    and 'eod' not in OPERATIONS.day(session['date'])['reports']):
+                operational_report('eod', flush_ok=flush_session_writers())
+        if not SESSION_ACTIVE.is_set() or not is_trading_session(current) or OPERATIONS is None:
+            continue
+        feeds, snapshot, _ = session_feed_metrics(current)
+        for component, values in feeds.items():
+            OPERATIONS.observe(str(current.date()), component, values['valid_fresh'], time.time(),
+                progress=values['progress'], detail='freshness/integrity gate failed')
+        if AUTHENTICATED_SESSION_DATE == current.date() and all(feeds[k]['valid_fresh'] for k in ('depth','futures','spot')):
+            OPERATIONS.observe(str(current.date()), 'auth', True, time.time(), progress=feeds['futures']['progress'])
+        for kind in feeds:
+            OPERATIONS.observe(str(current.date()), 'writer:'+kind, not any(key.startswith(kind) for key in WRITER_ERRORS),
+                time.time(), progress=snapshot.get(kind+'_rows'), detail='writer failure', grace=0)
+        OPERATIONS.observe(str(current.date()), 'writer:equities', not EQUITY_WRITER.errors and not EQUITY_WRITER.drops,
+            time.time(), progress=EQUITY_WRITER.parts, detail='constituent writer failure', grace=0)
+        checkpoint_received(str(current.date()))
 
 
-# ============================================================
-# RECOVERY MONITOR
-# ============================================================
+def checkpoint_received(date):
+    with OPERATIONS.lock:
+        day = OPERATIONS.day(date)
+        with STATE_LOCK:
+            for key, count in RECEIVED_ROWS.items():
+                day['received'][key] = day['received'].get(key,0)+count
+            RECEIVED_ROWS.clear()
+        OPERATIONS.save()
 
 
 def monitor_recovery():
-    previous_states = {
-        market: {
-            "depth": False,
-            "futures": False,
-            "spot": False,
-            "options": False,
-        }
-        for market in MARKETS
-    }
+    # Kept as a compatibility entry point; the single monitor owns both transitions.
+    return
 
-    while True:
-        current = now_ist()
 
-        if is_trading_session(current):
-            with STATE_LOCK:
-                snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
-
-            thresholds = {
-                "depth": STALE_AFTER_SECONDS,
-                "futures": STALE_AFTER_SECONDS,
-                "spot": STALE_AFTER_SECONDS,
-                "options": OPTION_STALE_AFTER_SECONDS,
-            }
-
-            names = {
-                "depth": "200-Level Depth",
-                "futures": "Futures",
-                "spot": "Spot/Index",
-                "options": "Option Chain",
-            }
-
-            state_keys = {
-                "depth": "reported_stale_depth",
-                "futures": "reported_stale_futures",
-                "spot": "reported_stale_spot",
-                "options": "reported_stale_options",
-            }
-
-            for market in MARKETS:
-                snapshot = snapshots[market]
-
-                for feed_key in ("depth", "futures", "spot", "options"):
-                    timestamp = snapshot[f"last_{feed_key}"]
-
-                    if timestamp is None:
-                        stale = True
-                    else:
-                        age = calculate_age(current, timestamp)
-                        stale = age is None or age > thresholds[feed_key]
-
-                    if previous_states[market][feed_key] and not stale:
-                        send_telegram(
-                            "✅ DATA FEED RECOVERED\n\n"
-                            f"Market: {market}\n"
-                            f"Feed: {names[feed_key]}"
-                        )
-
-                        with STATE_LOCK:
-                            MARKET_STATE[market][state_keys[feed_key]] = False
-
-                    previous_states[market][feed_key] = stale
-
-        time.sleep(5)
+def flush_session_writers(timeout=60):
+    with SESSION_FEED_THREADS_LOCK:
+        producers_stopped = not any(thread.is_alive() for thread in SESSION_FEED_THREADS)
+    barriers = {}
+    deadline = time.monotonic()+timeout
+    for kind, queue in zip(('depth','futures','spot','options'), (depth_queue, futures_queue, spot_queue, options_queue)):
+        barrier = FlushBarrier()
+        try: queue.put(barrier, timeout=max(.01,deadline-time.monotonic()))
+        except Full: continue
+        barriers[kind] = barrier
+    return {kind: kind in barriers and barriers[kind].done.wait(max(0,deadline-time.monotonic())) and barriers[kind].ok and producers_stopped
+            for kind in ('depth','futures','spot','options')}
 
 
 # ============================================================
@@ -4330,57 +4209,7 @@ def monitor_recovery():
 
 
 def send_eod_report():
-    current = now_ist()
-
-    with STATE_LOCK:
-        market_snapshots = {market: dict(MARKET_STATE[market]) for market in MARKETS}
-        totals = {
-            key: STATE[key]
-            for key in (
-                "depth_rows",
-                "futures_rows",
-                "spot_rows",
-                "options_rows",
-                "depth_snapshots",
-                "option_requests",
-            )
-        }
-
-    message = (
-        "📊 NIFTY-ONLY COLLECTOR EOD REPORT\n\n"
-        f"Date: {current:%Y-%m-%d}\n"
-        "Session: 09:15–15:40 IST\n"
-    )
-
-    for market in MARKETS:
-        snapshot = market_snapshots[market]
-        message += (
-            f"\n{market}\n"
-            f"Depth rows: {snapshot['depth_rows']:,}\n"
-            f"Futures rows: {snapshot['futures_rows']:,}\n"
-            f"Spot rows: {snapshot['spot_rows']:,}\n"
-            f"Option rows: {snapshot['options_rows']:,}\n"
-            f"Depth snapshots: {snapshot['depth_snapshots']:,}\n"
-            f"Depth integrity: {snapshot['depth_integrity_status']}\n"
-            f"Option requests: {snapshot['option_requests']:,}\n"
-            f"Last depth: {format_timestamp(snapshot['last_depth'])}\n"
-            f"Last futures: {format_timestamp(snapshot['last_futures'])}\n"
-            f"Last spot: {format_timestamp(snapshot['last_spot'])}\n"
-            f"Last options: {format_timestamp(snapshot['last_options'])}\n"
-            f"Data root: {MARKET_DIRS[market]['root']}\n"
-        )
-
-    message += (
-        "\nTotals\n"
-        f"Depth rows: {totals['depth_rows']:,}\n"
-        f"Futures rows: {totals['futures_rows']:,}\n"
-        f"Spot rows: {totals['spot_rows']:,}\n"
-        f"Option rows: {totals['options_rows']:,}\n"
-        f"Depth snapshots: {totals['depth_snapshots']:,}\n"
-        f"Option requests: {totals['option_requests']:,}"
-    )
-
-    send_telegram(message)
+    return operational_report("eod")
 
 
 # ============================================================
@@ -4429,7 +4258,7 @@ def shutdown():
         thread.join(timeout=max(0,deadline-time.monotonic()))
     unfinished=producer_unfinished+[thread.name for thread in PARQUET_WRITER_THREADS if thread.is_alive()]
     if EQUITY_THREAD is not None and EQUITY_THREAD.is_alive(): unfinished.append(EQUITY_THREAD.name)
-    if unfinished:
+    if unfinished or globals().get('WRITER_ERRORS'):
         raise RuntimeError('Parquet shutdown drain incomplete: '+','.join(unfinished))
     logger.info('All core Parquet writers drained before singleton lock release')
 
@@ -4635,11 +4464,6 @@ def start_background_threads():
             daemon=True,
         ),
         threading.Thread(
-            target=monitor_recovery,
-            name="recovery-monitor",
-            daemon=True,
-        ),
-        threading.Thread(
             target=stream_heartbeat,
             name="stream-heartbeat",
             daemon=True,
@@ -4777,6 +4601,8 @@ def stop_session_feeds():
 
 def run_one_trading_session():
     session_date = now_ist().date()
+    session = session_for(now_ist(), NSE_HOLIDAY_FILE)
+    if session["status"] != "TRADING": return
 
     if not wait_for_authenticated_session():
         logger.warning(
@@ -4797,6 +4623,8 @@ def run_one_trading_session():
     ensure_access_token_valid("pre-session 09:15 startup")
 
     SESSION_ACTIVE.set()
+    if OPERATIONS is not None:
+        OPERATIONS.started = time.time()
 
     start_session_feed_threads()
 
@@ -4812,12 +4640,7 @@ def run_one_trading_session():
         "Daily authentication: 08:50 IST"
     )
 
-    health_target = now_ist().replace(
-        hour=9,
-        minute=20,
-        second=0,
-        microsecond=0,
-    )
+    health_target = session['report']
 
     while not STOP_EVENT.is_set() and SESSION_ACTIVE.is_set():
         current = now_ist()
@@ -4845,6 +4668,7 @@ def run_one_trading_session():
 
         STOP_EVENT.wait(1.0)
 
+    closing_feeds, _, _ = session_feed_metrics(now_ist())
     stop_session_feeds()
 
     logger.info(
@@ -4859,24 +4683,9 @@ def run_one_trading_session():
         "No new market-feed connections will be started until the next trading session."
     )
 
-    FORCE_FLUSH_EVENT.set()
-    time.sleep(3.0)
-    FORCE_FLUSH_EVENT.clear()
-
-    with STATE_LOCK:
-        eod_already_sent = STATE["last_eod_report_date"] == (
-            session_date,
-            "eod",
-        )
-
-    if not eod_already_sent:
-        send_eod_report()
-
-        with STATE_LOCK:
-            STATE["last_eod_report_date"] = (
-                session_date,
-                "eod",
-            )
+    flushed = flush_session_writers()
+    if not STOP_EVENT.is_set() and now_ist() >= session['close']:
+        operational_report('eod', feeds=closing_feeds, flush_ok=flushed)
 
     logger.info(
         "Trading session completed for %s.",
@@ -4885,9 +4694,11 @@ def run_one_trading_session():
 
 
 def main():
+    global OPERATIONS
     if not acquire_single_instance_lock():
         return 1
 
+    OPERATIONS = Operations(DATA_ROOT / "_operations" / "notifications.json", _deliver_telegram)
     log_startup_status()
     run_reliability_self_test()
     run_depth_integrity_self_test()
@@ -4922,6 +4733,7 @@ def main():
             # immediately rather than waiting for the next day.
             while (
                 not STOP_EVENT.is_set() and AUTHENTICATED_SESSION_DATE != current_date
+                and now_ist().date() == current_date and now_ist().time() < MARKET_CLOSE
             ):
                 try:
                     authenticate_for_trading_day(force=True)

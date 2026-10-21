@@ -1687,6 +1687,46 @@ def public_error(error):
     return type(error).__name__+': controller failed; inspect transaction status before retrying'
 
 
+def notify_deployment_outcome(request, settings, template, state, state_path):
+    attempt=request['attempt_id']; revision=request['revision']
+    if not re.fullmatch('[0-9a-f]{32}',attempt) or not re.fullmatch('[0-9a-f]{40}',revision):
+        raise ValueError('Invalid deployment notification identity')
+    ledger=state.setdefault('deployment_notifications',{})
+    if attempt in ledger: return dict(notification=ledger[attempt]['delivery'])
+    outcome=request.get('outcome','FAILED')
+    successful=outcome in ('DEPLOYED_LIVE_VERIFIED','DEPLOYED_AWAITING_LIVE_VALIDATION')
+    deployment=state.get('deployment') or {}
+    if successful and (state.get('last_result')!=outcome or deployment.get('revision')!=revision):
+        outcome='UNCONFIRMED: release verification not recorded'
+    try: statuses=service_states()
+    except Exception: statuses='UNAVAILABLE'
+    text='DEPLOYMENT '+outcome+'\nRevision: '+revision+'\nReason: '+redact_logs(str(request.get('failure') or outcome))[:500]
+    text+='\nServices: '+json.dumps(statuses)+'\nAttempt: '+attempt
+    ledger[attempt]=dict(delivery='ATTEMPTED',revision=revision,outcome=outcome)
+    save(state_path,state)
+    # The existing collector environment owns Telegram credentials. The isolated
+    # child returns no credential contents, URL, response body or exception text.
+    sender='''import sys,json
+from dotenv import dotenv_values
+import requests
+try:
+    cfg=dotenv_values(sys.argv[1])
+    token=cfg.get('TELEGRAM_BOT_TOKEN'); chat=cfg.get('TELEGRAM_CHAT_ID')
+    if not token or not chat: sys.exit(2)
+    r=requests.post('https://api.telegram.org/bot'+token+'/sendMessage',json={'chat_id':chat,'text':sys.stdin.read()},timeout=10)
+    sys.exit(0 if r.ok and r.json().get('ok') else 2)
+except Exception: sys.exit(2)
+'''
+    try:
+        sender_plan=deployment.get('plan') or template
+        sent=subprocess.run([sender_plan['collector_venv']+'/bin/python','-c',sender,settings['collector_env']],
+                            input=text,text=True,capture_output=True,timeout=15).returncode==0
+    except Exception: sent=False
+    ledger[attempt]['delivery']='SENT' if sent else 'DELIVERY_UNCONFIRMED'
+    save(state_path,state)
+    return dict(notification=ledger[attempt]['delivery'])
+
+
 def entry(request):
     require_controller()
     if request['staging'] != STAGING: raise ValueError('Unexpected staging root')
@@ -1694,7 +1734,12 @@ def entry(request):
     settings=public_config(request['config']); template=public_config(settings['plan_template'])
     state_path=Path(settings['state_file']); state=public_config(state_path) if state_path.exists() else {}
     action=request['action']
-    if action=='preflight':
+    if action=='notify-outcome':
+        with open(Path(STAGING)/'deploy.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            state=public_config(state_path) if state_path.exists() else {}
+            result=notify_deployment_outcome(request,settings,template,state,state_path)
+    elif action=='preflight':
         result=preflight(settings,template)
         result['installation_baseline']=installation_baseline(settings,template,state)
     elif action=='emergency-inspect':

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 from tools.ops import unified_release as release
 
@@ -108,7 +109,7 @@ def approve_installation(revision,challenge):
     return 'cutover:'+revision+(' INTERRUPT-LIVE' if challenge.get('interruption') else '')
 
 
-def main(argv=None):
+def _main(argv=None, attempt=None):
     parser=argparse.ArgumentParser(description=__doc__)
     group=parser.add_mutually_exclusive_group()
     for action in ('dry-run','status','logs','rollback','preflight','deploy','bootstrap',
@@ -125,6 +126,8 @@ def main(argv=None):
         print(json.dumps(dict(state='STAGED_OFFLINE',revision=manifests[0]['revision'],artifacts=str(output),vps_modified=False),indent=2))
         return
     config=configuration(args.config)
+    if attempt is not None and action == 'deploy':
+        attempt.update(config=config, revision=subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip())
     if not shutil.which('ssh'): raise ValueError('OpenSSH is required')
     if action == 'bootstrap':
         if config.get('bootstrap_approval') != 'bootstrap:niftyflow-unified-v1':
@@ -157,6 +160,7 @@ def main(argv=None):
         verify_local()
         output=Path(tempfile.mkdtemp(prefix='niftyflow-unified-'))
         manifests=release.package(ROOT,output); revision=manifests[0]['revision']
+        if attempt is not None and 'config' in attempt: attempt['revision']=revision
         emergency=action in ('emergency-recovery','emergency-recover-inactive')
         approval=None
         remote(config,'preflight')
@@ -179,7 +183,28 @@ def main(argv=None):
             approval=approve_installation(revision,challenge)
             result=remote(config,'deploy',revision=revision,approval=approval,nonce=challenge['nonce'],
                           **({'interrupt_live':True} if challenge.get('interruption') else {}))
+    if attempt is not None: attempt['result']=result
     print(json.dumps(result,indent=2))
+
+
+def main(argv=None):
+    attempt = {'id': uuid.uuid4().hex}
+    try:
+        return _main(argv, attempt)
+    except BaseException as exc:
+        attempt['failure'] = (str(exc)[:500] if isinstance(exc, ValueError) else type(exc).__name__)
+        raise
+    finally:
+        if 'config' in attempt:
+            try:
+                result = remote(attempt['config'], 'notify-outcome', attempt_id=attempt['id'],
+                    revision=attempt['revision'], outcome=attempt.get('result',{}).get('state','FAILED'),
+                    failure=attempt.get('failure'))
+                if result.get('notification') != 'SENT':
+                    print('Deployment notification delivery unconfirmed; inspect retained outcome.', file=sys.stderr)
+            except Exception:
+                # Notification transport never changes deployment/rollback outcome.
+                print('Deployment notification unavailable; inspect --status and local failure output.', file=sys.stderr)
 
 
 if __name__ == '__main__':

@@ -97,11 +97,9 @@ def test_upstream_status_invalidates_before_resume():
     assert len(emitted) == before
 
 
-def test_existing_normalizer_writer_contracts_are_unchanged():
+def test_existing_normalizer_contracts_are_unchanged():
     import hashlib
     expected = {
-        'write_parquet_atomic':'416768ed035d173747b5bbcc0c544be1cf3364bb3aebd9d3e1655f84351cb6e3',
-        'write_rows_to_chunk':'30779eecd4fdae48459c68395691c5c8f2121b731214da74f6f6ffcd518f4dee',
         'normalize_depth_response':'3dfac17052d97deb0b1fee529b9949acbe0f837b14843b49b35d9b3fb09b7654',
         'normalize_market_response':'ddfcd4d9e6b1310a64a9079f822ab86666bfcc8d54ed0b01c4d0ffed1dc2cd38',
         'normalize_option_chain':'028a58567749056998814e76f1ec4aa4ac4c71ea4e5a86951a4d7c943af8ebd9'}

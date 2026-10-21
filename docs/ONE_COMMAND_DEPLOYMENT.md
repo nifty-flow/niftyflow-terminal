@@ -6,6 +6,12 @@ hours, or during trading with the fresh interruption approval described below.
 Historical emergency commands remain for compatibility; ordinary recovery
 does not require choosing one. See [current IPC and installation behavior](ORDINARY_INSTALLATION_AND_IPC.md).
 
+Ordinary deployment now attempts one Telegram outcome notification after the
+existing verification or failure, retaining its attempt identity and delivery
+status. Notifications cannot authorize a transition or replace live acceptance.
+See [session notifications and calendar operations](SESSION_NOTIFICATIONS_ISSUE14.md)
+for evidence, restart behavior, persistence reporting and delivery limitations.
+
 During market collection hours, the same command stages/tests both roles before
 warning that collection and the terminal will stop and an unavoidable data gap
 will be created. Approval must exactly match the displayed
