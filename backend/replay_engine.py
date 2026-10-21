@@ -947,7 +947,7 @@ class ReplayEngineV1:
             # End-of-stream finalization never invents observations beyond the
             # latest replay timestamp. EventEngineV1 marks incomplete windows.
             self._record_events(
-                self.event_engine.finalize_all(),
+                self.event_engine.finalize_all(available_ts_ms=previous_ts if previous_ts >= 0 else None),
                 evaluation_start_ms=evaluation_start_ms,
             )
             if writer_events is not None and self._event_records:
