@@ -143,9 +143,13 @@ closed at 1792592571044: **391 ms after connection**, with 403 enqueued, 265
 sent, pending/high-water 128. The merged-main run closed **462 ms** after
 connection (556 ms maximum callback, 87.90 ms max send, 0.468 ms max decode).
 The deliberate 500 ms sleep is only triggered after 700 ms from test start.
-It was not the initial queue-full cause in these runs. The cumulative callback
-maximum includes later processing/reconnection; it is not a timestamped profile
-of the failed connection. The producer's 250-equity bursts remain part of the test.
+The connection-relative timing points to early setup rather than that pause,
+but CI did not retain pause-start or transport-start phase timestamps; exact
+overlap cannot be established from maxima alone. Local phase measurements place
+fixture construction before the pause. The cumulative callback maximum includes
+later processing/reconnection; it is not a timestamped profile of the failed
+connection. The producer's 250-equity bursts and their overlap with the deliberate
+pause remain in the test; neither has been declared unrealistic or removed.
 
 `callback_load.actual_depth` was constructing all 2,000 historical candidates
 and their Feature flow history **after the publisher and socket reader started**.
@@ -186,7 +190,23 @@ construction inside the callback and were confounded by that extra work; the
 isolated callback profile and exact snapshot-count regression remain valid.
 
 Focused local validation: **20 passed, 2 Windows Unix-socket skips** for
-`tests/depth_callback_test.py tests/ipc_load_acceptance_test.py`. GitHub Actions
-results for the corrected fixture will be recorded below after completion.
+`tests/depth_callback_test.py tests/ipc_load_acceptance_test.py`. The full local
+Windows suite passed **665 tests, 6 Unix/platform skips in 51.17 s**.
 No production files, services, IPC implementation, deployment path or historical
 data were changed during this follow-up.
+
+Corrected fixture commit `3b32d500736cb88224de47f6745be94dd0396fa3` passed both
+[push run 39635435051](https://github.com/hashimm10/niftyflow-terminal/actions/runs/39635435051)
+and independent [PR run 39635514478](https://github.com/hashimm10/niftyflow-terminal/actions/runs/39635514478):
+**671 passed** in each full Linux suite (40.65/40.72 s), followed by **three
+additional 4-test passes per workflow**, Linux acceptance, smoke, compileall and
+all seven JavaScript suites. There were no failed attempts in these two workflows.
+
+Across the six additional focused runs, callback maximum was **503 ms** including
+the deliberate pause; terminal queue high-water was **93, 102, 100, 86, 62, 72**
+out of 128 and processing high-water was 548/1024. Every run reported **zero**
+terminal drops, sequence gaps, stale/invalid rejections, processing overflows and
+slow callbacks; the intentionally disconnected observer and forced reconnect
+remained explicit. The test also ran once inside each full suite, for eight
+successful GitHub-hosted executions of the repaired stress test. These are finite
+repeatability measurements, not a guarantee against arbitrary host starvation.
