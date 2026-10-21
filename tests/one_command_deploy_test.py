@@ -207,7 +207,7 @@ def test_one_command_orders_preflight_transfer_and_activation(tmp_path,monkeypat
         calls.append('scp'); assert ':' not in args[-2] and kwargs['cwd']==tmp_path
     monkeypatch.setattr(local,'run',fake_run)
     local.main([])
-    assert calls==['preflight','receive','scp','scp','scp','scp','deploy','deploy']
+    assert calls==['preflight','receive','scp','scp','scp','scp','deploy','deploy','notify-outcome']
     assert 'DEPLOYED_AWAITING_LIVE_VALIDATION' in capsys.readouterr().out
 
 
