@@ -441,6 +441,7 @@ def publish_market_state(*, force: bool = False) -> None:
 
 
 def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
+    published_event = False
     for result in outputs:
         if isinstance(result, dict):
             feature_engine.on_event(result)
@@ -454,6 +455,11 @@ def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
         # Only the compact UI payload is broadcast in the hot path. The full
         # event is available from GET /api/events for diagnostics/research.
         schedule_broadcast(ui_payload)
+        published_event = True
+    # One engine callback can finalize a batch. Ingest and retain every event,
+    # but build the aggregate UI snapshot only after that batch is complete.
+    # Rebuilding the entire rolling-feature window per event stalls ingestion.
+    if published_event:
         publish_market_state(force=True)
 
 
