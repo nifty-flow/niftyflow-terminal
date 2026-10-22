@@ -52,6 +52,10 @@ class LocalAdapter:
             # Trusted transport timestamp is passed only by this adapter; the
             # app uses the existing replay timestamp seam without engine edits.
             row['__local_received_ts_ms'] = ts
+            row['__local_futures_identity'] = {
+                'security_id': event.get('security_id'),
+                'exchange_segment': event.get('exchange_segment'),
+            }
             self.on_futures(row)
         elif stream == 'spot':
             self.on_spot({**payload, '__local_received_ts_ms': ts})
