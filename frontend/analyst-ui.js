@@ -16,6 +16,58 @@
     MIXED_OR_CONFLICTING: { short:'M', name:'Mixed/conflicting', color:'#b993f1', css:'mix' },
   };
   const DAY_MS = 86400000;
+  // Presentation only. Never reconstruct plans from later market-state fields.
+  class PaperObservationHistory {
+    constructor(){this.items=new Map();}
+    ingest(rows,{replace=false,asOf=Infinity}={}){
+      if(replace)this.items.clear();
+      for(const row of Array.isArray(rows)?rows:[]){
+        const signal=row?.signal_context, paper=signal?.paper_signal, plan=row?.paper_plan;
+        if(row?.schema_version!=='NIFTYFlow-PaperObservation-V1' || row.type!=='paper_observation' ||
+          typeof row.signal_id!=='string' || !row.signal_id || !Number.isSafeInteger(row.timestamp_ms) ||
+          row.timestamp_ms<=0 || row.timestamp_ms>asOf || signal?.status!=='PAPER_SIGNAL' ||
+          signal.signal_id!==row.signal_id || signal.timestamp_ms!==row.timestamp_ms ||
+          paper?.signal_id!==row.signal_id || paper.observed_at_ms!==row.timestamp_ms ||
+          plan?.signal_id!==row.signal_id || plan.timestamp_ms!==row.timestamp_ms)continue;
+        if(!this.items.has(row.signal_id))this.items.set(row.signal_id,JSON.parse(JSON.stringify(row)));
+      }
+      while(this.items.size>256)this.items.delete(this.items.keys().next().value);
+    }
+    asOf(ts){return [...this.items.values()].filter(o=>o.timestamp_ms<=ts)
+      .sort((a,b)=>b.timestamp_ms-a.timestamp_ms).map(o=>JSON.parse(JSON.stringify(o)));}
+  }
+  function paperNumber(value){
+    if(value===null||value===undefined||typeof value==='boolean'||String(value).trim()==='')return null;
+    const n=Number(value);return Number.isFinite(n)?n:null;
+  }
+  function paperObservationHtml(rows){
+    if(!rows?.length)return '';
+    const number=(v,price=false)=>{const n=paperNumber(v);return n===null||(price&&n<=0)?'Unavailable':n.toFixed(2);};
+    return `<section class="nf-paper-list" aria-label="Recorded paper observations">${rows.map((o,i)=>{
+      const p=o.signal_context.paper_signal, result=o.paper_plan, plan=result.plan;
+      const provisional=result.status==='PROVISIONAL_PLAN' && plan;
+      const time=new Date(o.timestamp_ms).toLocaleString('en-GB',{...IST,year:'numeric',month:'2-digit',day:'2-digit'});
+      const fact=(label,value)=>`<div><span>${safeText(label)}</span><b>${safeText(value)}</b></div>`;
+      const levels=provisional?[
+        ['Entry reference · not fill',number(plan.entry_reference?.price,true)],
+        ['Structural SL · not order',number(plan.stop?.price,true)],
+        ...[0,1].flatMap(j=>[[`TP${j+1} · hypothetical`,number(plan.targets?.[j]?.price,true)],
+          [`TP${j+1} gross R:R`,number(plan.targets?.[j]?.reward_to_risk)]])
+      ]:[];
+      const costs=provisional?plan.cost_model:null;
+      const reviewed=costs?.status==='INDICATIVE' && costs.policy?.policy_id && costs.policy?.review_reference;
+      if(reviewed){for(let j=0;j<2;j++)levels.push([`TP${j+1} indicative net R:R`,number(costs.tranches?.[j]?.reward_to_risk)]);}
+      const reason=provisional?'':(result.reasons||[]).join(', ')||'Plan payload unavailable';
+      const costNote=provisional?(reviewed?'Indicative reviewed-cost scenarios; no realized P&L.':
+        `Net R:R unavailable · ${costs?.status||'COST_MODEL_UNAVAILABLE'}${costs?.reason?' · '+costs.reason:''}`):'';
+      return `<details class="nf-paper-observation"${i===0?' open':''}><summary>${safeText(result.status)} · ${safeText(p.hypothetical_side||'Unavailable')} · ${safeText(time)} IST</summary>
+        <div class="nf-paper-facts">${fact('Setup family',p.setup_family||'Unavailable')}${fact('Signal ID',o.signal_id)}${levels.map(([k,v])=>fact(k,v)).join('')}</div>
+        ${reason?`<p class="nf-paper-rejection">${safeText(reason)}</p>`:''}
+        ${costNote?`<p>${safeText(costNote)}</p>`:''}
+        <p>Recorded paper observation; no active position. Entry is a planning reference, not an executed fill. SL and targets are hypothetical levels, not orders.</p>
+      </details>`;
+    }).join('')}</section>`;
+  }
   const PREF_KEY = 'niftyflow.analyst.chart.preferences.v1';
   const WINDOW_CHOICES = [300000,600000,1200000,2400000,3600000];
   const DENSITY_CHOICES = [12,22,42];
@@ -428,6 +480,7 @@
       this.clock=null;
       this.day=null;
       this.marketState=null;
+      this.paperObservations=new PaperObservationHistory();
       this.health=null;
       this.bookHistory=[];
       this.lastBookTs=0;
@@ -514,7 +567,7 @@
             <div class="nf-selected"><div class="nf-placeholder">Select a bubble or event below to inspect its classification, location and causal evidence.</div></div>
             <div class="nf-side-title">CAUSAL EVENT JOURNAL <span class="nf-journal-count">0</span></div>
             <div class="nf-journal"></div>
-            <div class="nf-context-box"><b>AUCTION / SETUP</b><div class="nf-context">Waiting for engine context</div></div>
+            <div class="nf-context-box"><b>AUCTION / SETUP</b><div class="nf-context"><div class="nf-context-current">Waiting for engine context</div><div class="nf-context-paper"></div></div></div>
           </div>
         </div>
       </div>`;
@@ -697,6 +750,21 @@
       this.day=d;
     }
     onHealth(h){this.health=h;this.requestDraw();}
+    onPaperObservations(message){
+      if(this.mode!=='live')return;
+      if(!this.paperObservations)this.paperObservations=new PaperObservationHistory();
+      this.paperObservations.ingest(message.type==='paper_observation'?[message]:message.observations);
+      this.renderContext();
+    }
+    paperObservationHtml(){
+      return paperObservationHtml(this.paperObservations?.asOf(this.mode==='live'?Infinity:this.paperObservationClock)||[]);
+    }
+    presentPaperObservations(element){
+      const html=this.paperObservationHtml();
+      // Market-state ticks must not collapse an expanded historical record.
+      if(element.paperObservationMarkup!==html){element.innerHTML=html;element.paperObservationMarkup=html;}
+      return Boolean(html);
+    }
     resetLiveFeed(){
       if(this.mode!=='live')return;
       // These arrays contain observed history, not current engine state. Keep
@@ -840,6 +908,7 @@
     }
     onEvent(e){this.onEvents([e],false);}
     setReplayLoaded({events,candles_1m,candles_5m,amt_levels}={}){
+      this.paperObservations=new PaperObservationHistory();this.paperObservationClock=0;
       this.closedBars[60000].clear();this.closedBars[300000].clear();
       this.currentBars={60000:null,300000:null};
       this.onEvents(events||[],true);
@@ -921,10 +990,14 @@
       if(this.selected)this.renderSelection();
       this.requestDraw();
     }
-    setReplayFrame(frame,windowFrames){
+    setReplayFrame(frame,windowFrames,delivery={}){
       if(!frame)return;
       const ts=finite(frame.ts);if(!ts)return;
       this.clock=ts;
+      if(!this.paperObservations)this.paperObservations=new PaperObservationHistory();
+      this.paperObservationClock=finite(delivery.paper_observations_as_of_ms)??ts;
+      this.paperObservations.ingest(Array.isArray(delivery.paper_observations)?delivery.paper_observations:
+        (frame.paper_observations||[]),{replace:true,asOf:this.paperObservationClock});
       this.marketState=frame.market_state||null;
       if(!this.amtTrail.size)this.captureAmtSample(frame.market_state?.amt_5m,Number(frame.market_state?.amt_5m?.timestamp_ms||ts));
       this.currentBars[60000]=normalizeBar(frame.market_state?.execution_1m?.current_bar,60000,ts);
@@ -1099,7 +1172,8 @@
       const details=(setup.status==='WATCH'||setup.status==='SETUP_CANDIDATE')
         ?`<div class="nf-setup-details">${safeText(sc.setup_family||setup.setup_family||'Pattern candidate')} · trigger ${formatPrice(sc.trigger_level)} · invalidation ${formatPrice(sc.risk_context?.invalidation_price??sc.risk_context?.invalidation_level)} · ${safeText((setup.blocking_reasons||[]).slice(0,3).join(', ')||'Evidence gates passed')}</div>`
         :`<div class="nf-setup-details">${safeText((setup.blocking_reasons||[]).slice(0,2).join(', ')||'No completed qualifying pattern')}</div>`;
-      this.mount.querySelector('.nf-context').innerHTML=`<div><span>5M auction</span><b>${safeText(amt.auction_state||'—')}</b></div><div><span>Major regions</span><b>${safeText(major.major_candidate_count??'—')}</b></div><div><span>Setup</span><b>${safeText(setup.status||'—')}</b></div><div><span>Paper decision</span><b>${safeText(signal.status||'NO_TRADE')}</b></div>${details}`;
+      this.mount.querySelector('.nf-context-current').innerHTML=`<div><span>5M auction</span><b>${safeText(amt.auction_state||'—')}</b></div><div><span>Major regions</span><b>${safeText(major.major_candidate_count??'—')}</b></div><div><span>Setup</span><b>${safeText(setup.status||'—')}</b></div><div><span>Paper decision</span><b>${safeText(signal.status||'NO_TRADE')}</b></div>${details}`;
+      this.presentPaperObservations(this.mount.querySelector('.nf-context-paper'));
     }
     requestDraw(){this.dirty=true;if(this.raf)return;
       const cb=()=>{this.raf=null;if(!this.dirty)return;const now=typeof performance!=='undefined'?performance.now():Date.now();if(now-this.lastDraw<140){this.raf=setTimeout(cb,140);return;}this.lastDraw=now;this.dirty=false;this.draw();};
@@ -1503,5 +1577,6 @@
   }
   return {AnalystChart,normalizeEvent,normalizeBar,visibleBars,mergeCandle,normalizeLevels,qualityLabel,formatPrice,TYPES,sideColor,eventScore,strengthFraction,strengthBand,bubbleRadius,clusterEvents,timeframeClusters,dominantMarkerLayout,normalizeAmtSample,amtSamplesToSegments,priceResponse,candleBodyWidth,stabilizeDomain,coalesceLiquidityHistory,
     liquidityVisualTier,liquidityOpacity,eventLiquidityContext,setupObservation,priceToRangeDistance,bandIsPriceVisible,bookObservationEnd,
-    sanitizeChartPreferences,liquidityGapStatus,liquidityGapBridges,EVENT_FAMILY_HELP,PREF_KEY};
+    sanitizeChartPreferences,liquidityGapStatus,liquidityGapBridges,EVENT_FAMILY_HELP,PREF_KEY,
+    PaperObservationHistory,paperObservationHtml};
 });
