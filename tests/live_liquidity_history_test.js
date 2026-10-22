@@ -36,6 +36,9 @@ assert.equal(c.visibleRestingSpans(T,T+10000)[0].endReason,'LIFECYCLE_ENDED');
 assert.equal(c.visibleRestingSpans(T,T+10000)[0].end,T+2500);
 for(let i=0;i<17;i++)c.onBook({ts:T+i*1000,levels:[{price:22660,bid:100,ask:0}]});
 c.clock=T+17000;
+c.marketState={timestamp_ms:T+17000,futures:22670};
+c.currentBars[60000]={close:22670,closed:false};
+c.events.set('stale',{ts:T});c.selected='stale';c.setupHistory.set('stale',{});
 const before=JSON.stringify({books:c.bookHistory,resting:c.restingHistory});
 reset(c);
 assert.equal(JSON.stringify({books:c.bookHistory,resting:c.restingHistory}),before,
@@ -44,6 +47,10 @@ assert.equal(c.bookHistory.length,17);
 assert.equal(c.follow,false,'A transport reset must not unpause the viewport');
 assert.equal(c.manualEnd,T+90000);
 assert.equal(c.marketState,null);
+assert.equal(c.currentBars[60000],null);
+assert.equal(c.events.size,0);
+assert.equal(c.setupHistory.size,0);
+assert.equal(c.selected,null);
 console.log('Live historical observations survive IPC reset without current-state reuse: PASS');
 
 // A short reset must split even an identical ID at the identical price. Backend
