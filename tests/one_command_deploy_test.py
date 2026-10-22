@@ -249,8 +249,8 @@ def test_application_validation_failure_fails_closed(monkeypatch,failure):
     monkeypatch.setattr(remote,'check_process_owners',Mock())
     monkeypatch.setattr(remote,'get_json',Mock(side_effect=OSError('API unavailable')))
     assert not services._health_loop()
-    assert clock[0]==120 and ipc.call_count==240
-    if failure=='api': assert remote.get_json.call_count==240
+    assert clock[0]==remote.HEALTH_STARTUP_SECONDS and ipc.call_count==remote.HEALTH_STARTUP_SECONDS*2
+    if failure=='api': assert remote.get_json.call_count==remote.HEALTH_STARTUP_SECONDS*2
 
 
 @pytest.mark.parametrize('emergency',[False,True,'inactive','ordinary'])

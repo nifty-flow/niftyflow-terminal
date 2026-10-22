@@ -80,7 +80,13 @@ def prepare(config,root,cutoff,previous):
  e.seed_previous_session(dict(session_date='2026-10-15',coverage_status='PARTIAL'))
  return e,dict(cutoff_ms=cutoff,synthetic_preparation=True)
 app.recover_local_amt=prepare
-app.prepare_local_amt()
+import asyncio
+class PreparedAdapter:
+ def start(self): pass
+ def stop(self): pass
+app.create_adapter=lambda **kw:PreparedAdapter()
+asyncio.run(app.start_live_adapter())
+app.adapter=None  # This unit test drives callbacks directly, without IPC.
 app.reset_local_state('handshake')
 assert app.local_amt_previous_engine.health()['previous_session_available']
 app.recover_local_amt=r.recover_local_amt
@@ -98,9 +104,9 @@ assert app.amt_context_engine.context(ts)['previous_session']['session_date']=='
     result=subprocess.run([sys.executable,'-c',code],env=env,capture_output=True,text=True)
     assert result.returncode==0,result.stderr
     tree=ast.parse(Path('backend/app.py').read_text(encoding='utf-8'))
-    lifespan=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='lifespan')
-    text=ast.unparse(lifespan)
-    assert text.index('prepare_local_amt()')<text.index('adapter.start()')
+    initializer=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='start_live_adapter')
+    text=ast.unparse(initializer)
+    assert text.index('await asyncio.to_thread(prepare_local_amt)')<text.index('adapter.start()')
 
 
 def worker(tmp_path):

@@ -419,7 +419,7 @@ def combined_health_snapshot() -> dict[str, Any]:
     base["feed_source"] = FEED_SOURCE
     if FEED_SOURCE == "local" and adapter is not None:
         sub = adapter.subscriber
-        base["local_feed"] = dict(sub.counters, ready=sub.ready, session_date=sub.session,
+        base["local_feed"] = dict(sub.counters, ready=sub.ready and base.get('terminal_initialization',{}).get('status','READY') == 'READY', session_date=sub.session,
                                   upstream_state=sub.upstream_state, upstream_ts_ms=sub.upstream_ts,
                                   source_timestamps_ms=dict(sub.freshness), collector=adapter.collector_health)
         observed=getattr(adapter,'collector_health_ts_ms',None)
@@ -651,44 +651,39 @@ def on_spot(response: dict[str, Any]) -> None:
     schedule_broadcast(combined_health_snapshot())
 
 
-def prepare_local_amt() -> None:
-    """Cold archive work finishes before subscribing; never hold up IPC reads."""
-    global amt_context_engine, local_amt_previous_engine
+def prepare_local_amt():
+    """Build isolated AMT state; the async owner installs it before subscribing."""
     cutoff_ms=int(time.time()*1000)
     started=time.monotonic()
     root=Path(os.getenv('AMT_HISTORICAL_FUTURES_ROOT',str(Path(os.getenv(
         'NIFTY_DATA_ROOT',str(BASE_DIR.parent/'data'/'nifty')))/'futures_full')))
     try:
-        amt_context_engine,recovery=recover_local_amt(amt_context_engine.config,root,cutoff_ms,
+        prepared,recovery=recover_local_amt(amt_context_engine.config,root,cutoff_ms,
                                                       local_amt_previous_engine)
-        local_amt_previous_engine=amt_context_engine
     except Exception as exc:
+        prepared=None
         recovery={'status':'FAILED','reason':type(exc).__name__,'cutoff_ms':cutoff_ms}
-        logger.exception('Local AMT preparation failed; context remains partial')
+        logger.exception('Local AMT preparation failed; terminal initialization cannot complete')
     recovery['elapsed_ms']=int((time.monotonic()-started)*1000)
-    with state.lock:
-        state.health['local_amt_recovery']=recovery
-        state.health['local_amt_preparation']=recovery
-    logger.info('Local AMT preparation before IPC subscription: %s',recovery)
+    return prepared,recovery
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global main_loop, adapter, broadcaster
-
-    main_loop = asyncio.get_running_loop()
-    broadcaster = BoundedBroadcaster(main_loop, broadcast, resync_ui_clients)
-    is_open = market_is_open()
-
-    with state.lock:
-        state.health["market_open"] = is_open
-        state.health["session"] = "open" if is_open else "closed"
-        state.health["market_open_time"] = MARKET_OPEN.strftime("%H:%M")
-        state.health["market_close_time"] = MARKET_CLOSE.strftime("%H:%M")
-
-    if FEED_SOURCE == 'local':
-        prepare_local_amt()
+async def start_live_adapter():
+    global adapter, amt_context_engine, local_amt_previous_engine
     try:
+        if FEED_SOURCE == 'local':
+            prepared,recovery = await asyncio.to_thread(prepare_local_amt)
+            # Publish only on this task after completion. Cancellation during
+            # shutdown cannot install a late worker result or open IPC.
+            if prepared is None:
+                with state.lock:
+                    state.health['local_amt_preparation'] = recovery
+                raise RuntimeError('Local AMT preparation failed: '+recovery['reason'])
+            amt_context_engine = local_amt_previous_engine = prepared
+            with state.lock:
+                state.health['local_amt_recovery'] = recovery
+                state.health['local_amt_preparation'] = recovery
+            logger.info('Local AMT preparation before IPC subscription: %s', recovery)
         adapter = create_adapter(
             source=FEED_SOURCE,
             on_depth=on_depth,
@@ -698,6 +693,8 @@ async def lifespan(app: FastAPI):
             on_reset=reset_local_state,
         )
         adapter.start()
+        with state.lock:
+            state.health['terminal_initialization'] = {'status':'READY'}
         logger.info("NIFTYFlow live adapter started")
         logger.info(
             "NIFTYFlow Event Engine V1 enabled: direct_window=%.0fms max_book_age=%.0fms",
@@ -727,19 +724,48 @@ async def lifespan(app: FastAPI):
         logger.exception("Live adapter did not start: %s", exc)
         with state.lock:
             state.health["last_error"] = str(exc)
+            state.health['terminal_initialization'] = {'status':'FAILED','reason':type(exc).__name__}
 
-    yield
 
-    if adapter:
-        adapter.stop()
-    await broadcaster.stop()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global main_loop, adapter, broadcaster
 
-    # Cleanly finalize any still-pending events for shutdown diagnostics. These
-    # events are not broadcast because the market session is ending.
-    with event_engine_lock:
-        event_engine.finalize_all()
+    main_loop = asyncio.get_running_loop()
+    broadcaster = BoundedBroadcaster(main_loop, broadcast, resync_ui_clients)
+    is_open = market_is_open()
 
-    logger.info("NIFTYFlow stopped")
+    with state.lock:
+        state.health["market_open"] = is_open
+        state.health["session"] = "open" if is_open else "closed"
+        state.health["market_open_time"] = MARKET_OPEN.strftime("%H:%M")
+        state.health["market_close_time"] = MARKET_CLOSE.strftime("%H:%M")
+
+    with state.lock:
+        state.health['terminal_initialization'] = {'status':'PREPARING','started_ts_ms':int(time.time()*1000)}
+    # Serve diagnostic HTTP while historical preparation runs. No market
+    # subscription/engine callbacks exist until the prepared state is installed.
+    startup = asyncio.create_task(start_live_adapter())
+    if FEED_SOURCE != 'local':
+        await startup  # Preserve legacy/direct adapter startup behavior.
+
+    try:
+        yield
+    finally:
+        if not startup.done():
+            startup.cancel()
+        await asyncio.gather(startup, return_exceptions=True)
+
+        if adapter:
+            adapter.stop()
+        await broadcaster.stop()
+
+        # Cleanly finalize any still-pending events for shutdown diagnostics. These
+        # events are not broadcast because the market session is ending.
+        with event_engine_lock:
+            event_engine.finalize_all()
+
+        logger.info("NIFTYFlow stopped")
 
 
 app = FastAPI(

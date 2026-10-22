@@ -146,12 +146,12 @@ def test_cold_application_ready_after_45_seconds_passes(healthy_probe):
 
 
 @pytest.mark.parametrize('failure',['never_ready','wrong_mode','stale'])
-def test_120_second_grace_does_not_weaken_acceptance(healthy_probe,failure):
+def test_bounded_startup_does_not_weaken_acceptance(healthy_probe,failure):
     services,clock,state=healthy_probe
-    if failure=='never_ready': state['ready_at']=121
+    if failure=='never_ready': state['ready_at']=remote.HEALTH_STARTUP_SECONDS+1
     elif failure=='wrong_mode': state['mode']='dhan'
     else: state['stale']=True
-    assert not services._health_loop() and clock[0]==120
+    assert not services._health_loop() and clock[0]==remote.HEALTH_STARTUP_SECONDS
     assert remote.HEALTH_DEADLINE.get() is None
 
 
@@ -191,7 +191,7 @@ def test_controller_worker_is_bounded_and_propagates_result(monkeypatch,result):
     monkeypatch.setattr(remote.subprocess,'run',runner)
     services=remote.ManagedServices(plan(),{},'/unused')
     assert services.local_health()==result['accepted']
-    assert 0<runner.call_args.kwargs['timeout']<=120
+    assert 0<runner.call_args.kwargs['timeout']<=remote.HEALTH_STARTUP_SECONDS+remote.HEALTH_WORKER_REPORT_SECONDS
     request=json.loads(runner.call_args.kwargs['input'])
     assert request['source']==plan()['collector_release'] and request['deadline']>0
 
@@ -202,8 +202,11 @@ def test_blocked_probe_process_is_actually_killed_by_parent_deadline(monkeypatch
         return run([sys.executable,'-B','-c','import time; time.sleep(10)'],**kwargs)
     monkeypatch.setattr(remote.subprocess,'run',blocked)
     monkeypatch.setattr(remote,'HEALTH_STARTUP_SECONDS',.1)
+    monkeypatch.setattr(remote,'HEALTH_WORKER_REPORT_SECONDS',.1)
     before=time.monotonic()
-    assert not remote.ManagedServices(plan(),{},'/unused').local_health()
+    service=remote.ManagedServices(plan(),{},'/unused')
+    assert not service.local_health()
+    assert 'startup validation worker exceeded' in service.last_health_failure
     assert time.monotonic()-before<5
 
 
@@ -229,3 +232,43 @@ def test_absent_unit_with_nonzero_pid_is_not_silently_ignored(monkeypatch):
     monkeypatch.setattr(remote,'command',lambda args:{'LoadState':'not-found','ActiveState':'inactive','MainPID':'1'}[args[4]])
     with pytest.raises(RuntimeError,match='ambiguous'):
         remote.ManagedServices(plan(),{},'/unused').action('stop','niftyflow-local.service')
+
+
+def test_measured_125_second_preparation_still_requires_complete_startup(healthy_probe,monkeypatch):
+    services,clock,state=healthy_probe
+    state['ready_at']=131  # Includes candidate import before the measured prep.
+    allowance=remote.HEALTH_STARTUP_SECONDS
+    monkeypatch.setattr(remote,'HEALTH_STARTUP_SECONDS',120)
+    assert not services._health_loop() and clock[0]==120
+    clock[0]=0
+    monkeypatch.setattr(remote,'HEALTH_STARTUP_SECONDS',allowance)
+    assert services._health_loop() and clock[0]==131
+
+
+@pytest.mark.parametrize('status',['PREPARING','FAILED'])
+def test_initialization_cannot_pass_even_with_fresh_ipc(status,monkeypatch):
+    monkeypatch.setattr(remote.time,'time',lambda:1000)
+    health=dict(feed_source='local',market_open=False,session='closed',
+        terminal_initialization={'status':status},local_feed={'upstream_ts_ms':1000000})
+    with pytest.raises(ValueError,match='initialization incomplete'):
+        remote.validate_health(health)
+    health['terminal_initialization']['status']='READY'
+    assert remote.validate_health(health)=='MARKET_CLOSED'
+
+
+def test_worker_report_preserves_specific_initialization_failure(monkeypatch):
+    failure='Terminal initialization incomplete: {"status":"PREPARING"}'
+    monkeypatch.setattr(remote.subprocess,'run',Mock(return_value=SimpleNamespace(
+        stdout=json.dumps(dict(accepted=False,feed=None,failure=failure)))))
+    service=remote.ManagedServices(plan(),{},'/unused')
+    assert not service.local_health() and service.last_health_failure==failure
+
+
+def test_worker_report_allowance_cannot_accept_late_success(monkeypatch):
+    clock=[0.0]
+    monkeypatch.setattr(remote.time,'monotonic',lambda:clock[0])
+    def report(*args,**kwargs):
+        clock[0]=remote.HEALTH_STARTUP_SECONDS+1
+        return SimpleNamespace(stdout=json.dumps(dict(accepted=True,feed='MARKET_CLOSED')))
+    monkeypatch.setattr(remote.subprocess,'run',report)
+    assert not remote.ManagedServices(plan(),{},'/unused').local_health()
