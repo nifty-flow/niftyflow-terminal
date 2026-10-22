@@ -34,7 +34,10 @@ SERVICES = ('dhan-collector.service','niftyflow.service','nifty-constituents-col
 STAGING = '/home/ubuntu/trading-bot/unified-staging'
 CONFIG_ROOT = Path('/etc/niftyflow-deploy')
 UNIT_ROOT = Path('/etc/systemd/system')
-HEALTH_STARTUP_SECONDS = 120
+# Cold futures-only AMT preparation measured 125s on Oracle. This bounds
+# initialization, not event freshness or analytical coverage requirements.
+HEALTH_STARTUP_SECONDS = 300
+HEALTH_WORKER_REPORT_SECONDS = 5
 HEALTH_DEADLINE = ContextVar('health_deadline', default=None)
 EMERGENCY_FAILURE_SECONDS = 60
 EMERGENCY_ACCEPTANCE_SECONDS = 420
@@ -220,6 +223,9 @@ def get_json(path):
 
 def validate_health(health):
     if health.get('feed_source') != 'local': raise ValueError('Terminal feed must be local')
+    initialization=health.get('terminal_initialization')
+    if initialization is not None and initialization.get('status') != 'READY':
+        raise ValueError('Terminal initialization incomplete: '+redact_logs(json.dumps(initialization)))
     local=health.get('local_feed',{})
     if not local: raise ValueError('Missing local IPC health')
     if not 0 <= time.time()*1000-(local.get('upstream_ts_ms') or 0) <= 2500:
@@ -427,13 +433,18 @@ print(json.dumps(dict(accepted=accepted,feed=getattr(service,'feed_state',None),
                      installation_check=hasattr(self,'installation_evidence'))
         try:
             result=subprocess.run([sys.executable,'-B','-c',worker],input=json.dumps(request),capture_output=True,text=True,
-                                  check=True,timeout=max(.001,deadline-time.monotonic()))
+                                  check=True,timeout=max(.001,deadline-time.monotonic())+HEALTH_WORKER_REPORT_SECONDS)
             payload=json.loads(result.stdout)
             self.last_health_failure=payload.get('failure')
             if payload.get('accepted') is not True or time.monotonic()>=deadline: return False
             if payload.get('feed') not in ('MARKET_CLOSED','RECEIVING'): return False
             self.feed_state=payload['feed']
             return True
+        except subprocess.TimeoutExpired:
+            self.last_health_failure=('Terminal startup validation worker exceeded '+str(HEALTH_STARTUP_SECONDS)+
+                's initialization deadline plus '+str(HEALTH_WORKER_REPORT_SECONDS)+'s report allowance; '
+                'inspect terminal_initialization and local_amt_preparation in /health and the terminal journal')
+            return False
         except (OSError,ValueError,subprocess.SubprocessError) as exc:
             self.last_health_failure=public_error(exc); return False
 
@@ -1541,6 +1552,9 @@ def live_predicates(sample,health,market):
     def fresh(name,stamp):
         age=now-stamp if type(stamp) in (int,float) else None
         check(name,age,'0..2500 ms',age is not None and math.isfinite(age) and 0<=age<=2500)
+    if 'terminal_initialization' in health:
+        status=health['terminal_initialization'].get('status')
+        check('terminal_initialization',status,'READY',status=='READY')
     for name,value,required in [('feed_source',health.get('feed_source'),'local'),
         ('market_open',health.get('market_open'),True),('terminal_ready',local.get('ready'),True),
         ('terminal_upstream',local.get('upstream_state'),'RECEIVING'),('collector_control',control.get('state'),'RECEIVING')]:
