@@ -55,6 +55,7 @@
   // from a truncated, ranked UI snapshot. An end is never proof of execution.
   function liquidityGapStatus(previous,next){
     if(!previous||!next || previous.id!==next.id||previous.side!==next.side||previous.kind!==next.kind)return null;
+    if((previous.generation||0)!==(next.generation||0))return 'TRANSPORT_GAP';
     if(previous.endReason==='LIFECYCLE_ENDED')return 'EXPLICIT_LIFECYCLE_END';
     return previous.endReason==='SAMPLING_GAP'?'UNSAMPLED':'NOT_IN_SAMPLED_VIEW';
   }
@@ -73,7 +74,7 @@
         const centerA=(a.low+a.high)/2,centerB=(b.low+b.high)/2;
         const priceClose=Math.abs(centerA-centerB)<=Math.max(.65,Math.abs(a.high-a.low),Math.abs(b.high-b.low));
         out.push({a,b,start:a.end,end:b.start,gapMs:gap,reason,
-          canSmooth:reason!=='EXPLICIT_LIFECYCLE_END' && gap<=maxGapMs && priceClose});
+          canSmooth:!['EXPLICIT_LIFECYCLE_END','TRANSPORT_GAP'].includes(reason) && gap<=maxGapMs && priceClose});
       }
     }
     return out;
@@ -269,10 +270,11 @@
       .sort((a,b)=>a.ts-b.ts);
     const spans=[],open=new Map();
     for(const row of samples){
+      const generation=row.generation||0;
       const seen=new Set();
       for(const r of row.regions||[]){
         if(!r||!Number.isFinite(r.low)||!Number.isFinite(r.high)||!r.id)continue;
-        const key=`${kind}|${r.side}|${r.id}`;
+        const key=`${kind}|${generation}|${r.side}|${r.id}`;
         if(seen.has(key))continue;seen.add(key);
         const existing=open.get(key);
         const center=(r.low+r.high)/2,oldcenter=existing?(existing.low+existing.high)/2:center;
@@ -288,7 +290,7 @@
           existing.state=r.state||existing.state;
         }else{
           if(existing){existing.endReason='SAMPLING_GAP';spans.push(existing);}
-          open.set(key,{...r,kind,firstTs:row.ts,lastTs:row.ts,endReason:'OPEN_OR_LAST_OBSERVED'});
+          open.set(key,{...r,kind,generation,firstTs:row.ts,lastTs:row.ts,endReason:'OPEN_OR_LAST_OBSERVED'});
         }
       }
       // A ranked sample omitting an ID is UNKNOWN, never a confirmed removal.
@@ -296,10 +298,10 @@
       // the *zone engine's tracking lifecycle* (not exchange execution).
       const terminal=new Map((row.terminal||[]).filter(t=>
         t && ['REMOVED','CROSSED'].includes(String(t.state||'')))
-        .map(t=>[`${kind}|${t.side}|${t.id}`,String(t.state)]));
+        .map(t=>[`${kind}|${generation}|${t.side}|${t.id}`,String(t.state)]));
       for(const [key,sp] of open){
         if(!seen.has(key)){
-          sp.endReason=terminal.has(key)?'LIFECYCLE_ENDED':
+          sp.endReason=sp.generation!==generation?'TRANSPORT_GAP':terminal.has(key)?'LIFECYCLE_ENDED':
             (row.sample_limited?'RANKED_OMISSION':'NOT_OBSERVED');
           sp.terminalState=terminal.get(key)||null;
           spans.push(sp);open.delete(key);
@@ -314,6 +316,12 @@
   // Price geometry is independent of the latest trade. Current-price based
   // pruning would make valid historical zones appear to follow LTP.
   function bandIsPriceVisible(r,min,max){return !!r && r.high>=min && r.low<=max;}
+  function bookObservationEnd(row,next,end,sampleWindow,generation=null){
+    // A display cell may never extend through a known transport reset.
+    if((!next && generation!==null && (row.generation||0)!==generation) ||
+       (next && (row.generation||0)!==(next.generation||0)))return row.ts;
+    return Math.min(next?.ts??row.ts+sampleWindow,row.ts+sampleWindow,end);
+  }
   function liquidityVisualTier(r){
     if(r?.kind==='major')return 'MAJOR';
     return String(r?.state||'').toUpperCase()==='STRONG'?'STRONG':'DEVELOPING';
@@ -423,6 +431,7 @@
       this.health=null;
       this.bookHistory=[];
       this.lastBookTs=0;
+      this.liveGeneration=0;
       // Replay history is independent of the 160-frame playback transport.
       // Map is keyed by source observation timestamp; seeks never erase it.
       this.replaySamples=new Map();
@@ -688,6 +697,20 @@
       this.day=d;
     }
     onHealth(h){this.health=h;this.requestDraw();}
+    resetLiveFeed(){
+      if(this.mode!=='live')return;
+      // These arrays contain observed history, not current engine state. Keep
+      // them through transport loss; IDs can restart in the recovered engine.
+      this.liveGeneration=(this.liveGeneration||0)+1;
+      this.marketState=null;this.currentBars={60000:null,300000:null};
+      this.closedBars[60000].clear();this.closedBars[300000].clear();
+      this.amtTrail.clear();this.lastAmtCapture=0;
+      this.events.clear();this.selected=null;this.setupHistory.clear();
+      this.selectedLiquidity=null;this.lastDrawnMarkers=[];this.lastDrawnZones=[];this.lastDrawnGaps=[];
+      this.lastMajorCapture=0;this.lastRestingCapture=0;this.lastRankedCapture=0;
+      this.heatCache.key=null;
+      this.renderJournal();this.renderSelection();this.requestDraw();
+    }
     onTrade(t){
       const ts=finite(t.ts ?? t.timestamp_ms);
       const price=finite(t.ltp);
@@ -721,7 +744,7 @@
       if(!row?.ts||row.ts<=this.lastBookTs||!row.levels?.length)return;
       // Approx. 1 heatmap column per 1 second; chart drawing remains throttled.
       if(this.bookHistory.length && row.ts-this.lastBookTs<1000)return;
-      this.bookHistory.push(row);this.lastBookTs=row.ts;
+      this.bookHistory.push({...row,generation:this.liveGeneration||0});this.lastBookTs=row.ts;
       if(this.bookHistory.length>5000)this.bookHistory.splice(0,this.bookHistory.length-5000);
     }
     seedLiveBars(payload){
@@ -945,7 +968,7 @@
           score:finite(r.weighted_zone_score)||0,displayed_qty:finite(r.displayed_qty)||0,
           replenishment_cycles:finite(r.replenishment_cycles_sum)||0,state:'MAJOR_CANDIDATE'})).slice(0,24);
       if(this.majorHistory.at(-1)?.ts===ts)return;
-      this.majorHistory.push({ts,regions});this.lastMajorCapture=ts;
+      this.majorHistory.push({ts,regions,generation:this.liveGeneration||0});this.lastMajorCapture=ts;
       if(this.majorHistory.length>3600)this.majorHistory.splice(0,this.majorHistory.length-3600);
     }
     captureResting(m,ts,replay=false){
@@ -960,7 +983,7 @@
           low:Number(z.price)-.10,high:Number(z.price)+.10,score:finite(z.score)||0,
           displayed_qty:finite(z.current_qty)||0,replenishment_cycles:finite(z.replenishment_cycles)||0,
           state:z.state}));
-      this.restingHistory.push({ts,regions:zones});this.lastRestingCapture=ts;
+      this.restingHistory.push({ts,regions:zones,generation:this.liveGeneration||0});this.lastRestingCapture=ts;
       if(this.restingHistory.length>3600)this.restingHistory.splice(0,this.restingHistory.length-3600);
     }
     // Ranked/resting liquidity source (display capped by existing endpoint).
@@ -989,7 +1012,7 @@
       const terminal=payload.zones.filter(z=>['REMOVED','CROSSED'].includes(String(z.state||'')) &&
         (z.zone_id!=null) && ['BID','ASK'].includes(String(z.side||'')))
         .map(z=>({id:String(z.zone_id),side:z.side,state:z.state}));
-      this.restingHistory.push({ts,regions:rows,terminal,sample_limited:true});
+      this.restingHistory.push({ts,regions:rows,terminal,sample_limited:true,generation:this.liveGeneration||0});
       this.lastRestingCapture=ts;this.lastRankedCapture=ts;
       if(this.restingHistory.length>3600)this.restingHistory.splice(0,this.restingHistory.length-3600);
       this.requestDraw();return true;
@@ -1011,7 +1034,8 @@
     }
     selectedEventLiquidity(){
       const e=this.selected?this.events.get(this.selected):null;
-      return e?eventLiquidityContext(e,this.majorHistory,this.restingHistory):null;
+      const current=rows=>this.mode==='live'?rows.filter(r=>(r.generation||0)===(this.liveGeneration||0)):rows;
+      return e?eventLiquidityContext(e,current(this.majorHistory),current(this.restingHistory)):null;
     }
     visibleBubbleClusters(start,end){
       const events=this.visibleEvents().filter(e=>e.ts>=start&&e.ts<=end&&
@@ -1158,7 +1182,7 @@
             for(let i=0;i<rows.length;i++){
               const row=rows[i],x=xAt(row.ts),next=rows[i+1];
               const sampleWindow=Math.max(2000,Math.min(5500,stride*1000));
-              const until=Math.min(next?.ts??row.ts+sampleWindow,row.ts+sampleWindow,end);
+              const until=bookObservationEnd(row,next,end,sampleWindow,this.mode==='live'?(this.liveGeneration||0):null);
               const width=Math.max(1,xAt(until)-x);
               for(const l of row.levels){if(l.p<min||l.p>max)continue;
                 const qty=Math.max(l.a,l.b),frac=Math.log1p(qty)/Math.log1p(maxQty);
@@ -1258,14 +1282,14 @@
         // when an identity never reappears inside the visible window. A ranked
         // omission is NOT confirmed removal or execution.
         for(const r of ranked){
-          if(!['RANKED_OMISSION','NOT_OBSERVED','SAMPLING_GAP'].includes(r.endReason))continue;
+          if(!['RANKED_OMISSION','NOT_OBSERVED','SAMPLING_GAP','TRANSPORT_GAP'].includes(r.endReason))continue;
           if(!(tier==='major'||liquidityVisualTier(r)==='STRONG'))continue;
           if(r.observed_ms<2500)continue;
           const xx=xAt(r.end),yy=yAt((r.low+r.high)/2);
           if(xx<left||xx>left+pw||yy<top||yy>top+ph)continue;
           ctx.fillStyle='#8e9ca9';ctx.beginPath();ctx.arc(xx,yy,2.8,0,Math.PI*2);ctx.fill();
           this.lastDrawnGaps.push({x1:xx-5,x2:xx+5,y1:yy-5,y2:yy+5,
-            gap:{reason:r.endReason==='SAMPLING_GAP'?'UNSAMPLED':'NOT_IN_SAMPLED_VIEW',a:r,b:null,gapMs:0}});
+            gap:{reason:r.endReason==='TRANSPORT_GAP'?'TRANSPORT_GAP':r.endReason==='SAMPLING_GAP'?'UNSAMPLED':'NOT_IN_SAMPLED_VIEW',a:r,b:null,gapMs:0}});
         }
         // Label only the latest few currently observed spans with sufficient
         // pixel width; other samples remain inspectable by hover.
@@ -1437,6 +1461,8 @@
           const g=gap.gap;
           tip.textContent=g.reason==='EXPLICIT_LIFECYCLE_END'
             ?`Explicit tracked-zone lifecycle end (${g.a?.terminalState||'REMOVED/CROSSED'}). This does NOT establish a market-order execution.`
+            :g.reason==='TRANSPORT_GAP'
+              ?'Feed continuity reset. Observations on either side are separate; zone IDs may restart. No persistence is inferred across the gap.'
             :g.reason==='UNSAMPLED'
               ?`Unobserved interval (${(g.gapMs/1000).toFixed(1)}s) between sightings of the same liquidity identity. Feed sampling gap; continuity UNKNOWN.`
               :g.b
@@ -1476,6 +1502,6 @@
     }
   }
   return {AnalystChart,normalizeEvent,normalizeBar,visibleBars,mergeCandle,normalizeLevels,qualityLabel,formatPrice,TYPES,sideColor,eventScore,strengthFraction,strengthBand,bubbleRadius,clusterEvents,timeframeClusters,dominantMarkerLayout,normalizeAmtSample,amtSamplesToSegments,priceResponse,candleBodyWidth,stabilizeDomain,coalesceLiquidityHistory,
-    liquidityVisualTier,liquidityOpacity,eventLiquidityContext,setupObservation,priceToRangeDistance,bandIsPriceVisible,
+    liquidityVisualTier,liquidityOpacity,eventLiquidityContext,setupObservation,priceToRangeDistance,bandIsPriceVisible,bookObservationEnd,
     sanitizeChartPreferences,liquidityGapStatus,liquidityGapBridges,EVENT_FAMILY_HELP,PREF_KEY};
 });
