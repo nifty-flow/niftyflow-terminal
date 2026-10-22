@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from .replay_engine import ReplayConfig, list_parquet_files, select_time_partition_files
 from .replay_timeline import CACHE_VERSION, ReplayCache, ReplayTimelineBuilderV1
+from .paper_plan_integration import PaperPlanIntegration
 
 CAPTURE_INTERVAL_MS = 250  # One reproducible data capture interval, independent of UI playback speed.
 CACHE_SUFFIX = '_phase10_4_capture250.sqlite'
@@ -39,14 +40,16 @@ def _clock_ms(day: str, clock: str) -> int:
     return int(datetime.combine(datetime.strptime(day, '%Y-%m-%d').date(), _time(clock)).replace(tzinfo=ist).timestamp() * 1000)
 
 
-def _stable_id(date: str, start: str, end: str, warmup: int) -> str:
-    value = json.dumps([CACHE_VERSION, CAPTURE_INTERVAL_MS, date, start, end, warmup])
+def _stable_id(date: str, start: str, end: str, warmup: int, compatibility=None) -> str:
+    value = json.dumps([CACHE_VERSION, CAPTURE_INTERVAL_MS, date, start, end, warmup,
+                        compatibility if compatibility is not None else PaperPlanIntegration().compatibility()], sort_keys=True)
     return hashlib.sha256(value.encode()).hexdigest()[:16]
 
 
 class ReplayPreparationManager:
-    def __init__(self, base_dir: Path) -> None:
+    def __init__(self, base_dir: Path, *, paper_evidence_path=None) -> None:
         self.base_dir = Path(base_dir)
+        self.paper_inputs = PaperPlanIntegration(paper_evidence_path)
         self.data_root = Path(os.getenv('NIFTY_DATA_ROOT', '~/trading-bot/dhan-pipeline/data/nifty')).expanduser()
         self.cache_root = self.base_dir / 'replay_cache'
         self.cache_root.mkdir(parents=True, exist_ok=True)
@@ -71,7 +74,8 @@ class ReplayPreparationManager:
 
     def _cache_path(self, date: str, start: str, end: str, warmup: int, frame_ms: int = 100) -> Path:
         self._validate(date, start, end, warmup)
-        return self.cache_root / f'replay_{date.replace("-", "")}_{start.replace(":", "")}_{end.replace(":", "")}_w{warmup}{CACHE_SUFFIX}'
+        identity = _stable_id(date, start, end, warmup, self.paper_inputs.compatibility())
+        return self.cache_root / f'replay_{date.replace("-", "")}_{start.replace(":", "")}_{end.replace(":", "")}_w{warmup}_{identity}{CACHE_SUFFIX}'
 
     def _config(self, date: str, start: str, end: str, warmup: int) -> ReplayConfig:
         self._validate(date, start, end, warmup)
@@ -143,6 +147,8 @@ class ReplayPreparationManager:
                 meta=cache.meta()
                 if meta.get('cache_version')!=CACHE_VERSION or int(meta.get('frame_count') or 0)<=0:
                     return None
+                if meta.get('paper_plan_compatibility') != self.paper_inputs.compatibility():
+                    return None
                 if cache.frame_count()!=int(meta['frame_count']):
                     return None
                 return meta
@@ -181,7 +187,7 @@ class ReplayPreparationManager:
         ready=self.find_ready(date,start,end,warmup,frame_ms)
         if ready:
             return ready
-        jid=_stable_id(date,start,end,warmup)
+        jid=_stable_id(date,start,end,warmup,self.paper_inputs.compatibility())
         with self._lock:
             job=self.jobs.get(jid)
             if job:
@@ -197,7 +203,7 @@ class ReplayPreparationManager:
         ready=self.find_ready(date_text,start,end,warmup,frame_ms)
         if ready:
             return ready
-        jid=_stable_id(date_text,start,end,warmup)
+        jid=_stable_id(date_text,start,end,warmup,self.paper_inputs.compatibility())
         path=self._cache_path(date_text,start,end,warmup,frame_ms)
         with self._lock:
             existing=self.jobs.get(jid)
@@ -239,7 +245,8 @@ class ReplayPreparationManager:
             cfg=self._config(**params)
             def progress(message:dict[str,Any])->None:
                 self._progress(jid,message)
-            builder=ReplayTimelineBuilderV1(path,frame_interval_ms=CAPTURE_INTERVAL_MS)
+            builder=ReplayTimelineBuilderV1(path,frame_interval_ms=CAPTURE_INTERVAL_MS,
+                                            paper_plans=self.paper_inputs.fork())
             meta=builder.build(cfg,progress_callback=progress)
             if self._source_signature(**params)!=signature:
                 path.unlink(missing_ok=True)

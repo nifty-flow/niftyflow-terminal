@@ -613,7 +613,8 @@ def on_futures(response: dict[str, Any]) -> None:
     else:
         decision_state = feature_engine.snapshot(payload["ts"], record=False)
         observed = response.get('__local_futures_identity') if FEED_SOURCE == 'local' else None
-        signal_context = evaluate_signal(signal_engine, decision_state, observed, paper_plans)
+        signal_context = evaluate_signal(signal_engine, decision_state, observed, paper_plans,
+                                         on_observation=schedule_broadcast)
     if signal_context.get("status") == "PAPER_SIGNAL":
         try:
             paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])
@@ -778,7 +779,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-replay_manager = register_replay_routes(app, BASE_DIR)
+replay_manager = register_replay_routes(app, BASE_DIR,
+    paper_evidence_path=os.getenv('NIFTYFLOW_PAPER_EVIDENCE_PATH') or None)
 
 
 @app.get("/")
@@ -829,6 +831,12 @@ async def api_event_engine() -> dict[str, Any]:
             "type": "event_engine",
             **event_engine.health(),
         }
+
+
+@app.get('/api/paper-observations')
+async def api_paper_observations() -> dict[str, Any]:
+    return dict(type='paper_observation_snapshot',
+                observations=paper_plans.signal_observations(int(time.time() * 1000)))
 
 
 @app.get("/api/market-state")
@@ -994,6 +1002,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.send_text(
         json.dumps(feature_engine.snapshot(record=False), separators=(",", ":"), default=str)
     )
+    await websocket.send_json(await api_paper_observations())
 
     await websocket.send_text(
         json.dumps(

@@ -583,6 +583,7 @@ class ReplayEngineV1:
         profile_stages: bool = False,
         fast_zone_archive: bool = False,
         paper_evidence_path: Optional[Path] = None,
+        paper_plans: Optional[PaperPlanIntegration] = None,
     ) -> None:
         self.event_engine = event_engine or NIFTYFlowEventEngineV1()
         self.zone_engine = liquidity_zone_engine or LiquidityZoneEngineV1()
@@ -596,7 +597,8 @@ class ReplayEngineV1:
         self.major_liquidity_engine = MajorLiquidityZoneEngineV1()
         self.setup_engine = SetupEngineV1()
         self.signal_engine = SignalEngineV1()
-        self.paper_plans = PaperPlanIntegration(paper_evidence_path)
+        self.paper_plans = paper_plans if paper_plans is not None else PaperPlanIntegration(paper_evidence_path)
+        self.latest_paper_observation = None
         self.latest_trade_payload: Optional[Dict[str, Any]] = None
         self.stats: Counter = Counter()
         self.latest_book: Optional[Dict[str, Any]] = None
@@ -856,7 +858,9 @@ class ReplayEngineV1:
         self.feature_engine.update_context(setup_v1=setup_context)
         decision_state = self.feature_engine.snapshot(timestamp_ms, record=False)
         observed = {key: packet.get(key) for key in ('security_id', 'exchange_segment')}
-        signal_context = evaluate_signal(self.signal_engine, decision_state, observed, self.paper_plans)
+        self.latest_paper_observation = None
+        signal_context = evaluate_signal(self.signal_engine, decision_state, observed, self.paper_plans,
+            on_observation=lambda observation: setattr(self, 'latest_paper_observation', observation))
         self.feature_engine.update_context(signal_v1=signal_context)
 
     def _process_spot(self, packet: Mapping[str, Any], timestamp_ms: int) -> None:

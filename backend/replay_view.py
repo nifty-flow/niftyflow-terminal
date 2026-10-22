@@ -53,12 +53,20 @@ class ReplayCacheView:
         f=self.base.get_frame(self._seq(seq))
         if f:
             f['seq']=int(seq)
+            f['paper_observations'] = [o for o in f.get('paper_observations', [])
+                                       if self.start_ms <= o['timestamp_ms'] <= self.end_ms]
         return f
 
     def frames_window(self,end_seq:int,count:int=160)->list[dict[str,Any]]:
         end=max(1,min(self.count,int(end_seq)))
         frames=self.base.frames_window(self._seq(end),min(max(1,count),end))
-        return [{**f,'seq':f['seq']-self.first+1} for f in frames if self.first<=f['seq']<=self.last]
+        return [{**f,'seq':f['seq']-self.first+1,
+                 'paper_observations': [o for o in f.get('paper_observations', [])
+                                       if self.start_ms <= o['timestamp_ms'] <= self.end_ms]}
+                for f in frames if self.first<=f['seq']<=self.last]
+
+    def paper_observations(self, as_of_ms:int)->list[dict[str,Any]]:
+        return self.base.paper_observations(min(int(as_of_ms),self.end_ms), from_ts=self.start_ms)
 
     def nearest_seq_at_or_after_ts(self,ts:int)->Optional[int]:
         seq=self.base.nearest_seq_at_or_after_ts(max(self.start_ms,ts))

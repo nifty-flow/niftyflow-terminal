@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 import zlib
+from copy import deepcopy
 from collections import OrderedDict, Counter
 from collections import deque
 from dataclasses import dataclass, replace
@@ -16,13 +17,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from .engine import TradeEngine
 from .amt_context_engine import AMTContextEngineV1
 from .analyst_level_trail import sample_from_context
+from .paper_plan_integration import PaperPlanIntegration
 from .replay_engine import (
     ReplayConfig, ReplayEngineV1, build_config_from_args, merge_records,
     dataframe_records, list_parquet_files, normalize_futures_packet,
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1"
+CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1"
 
 
 def _json_pack(payload: Mapping[str, Any]) -> bytes:
@@ -248,7 +250,7 @@ class ReplayTimelineBuilderV1:
     decimated to ``frame_interval_ms`` so the UI stays responsive.
     """
 
-    def __init__(self, cache_path: Path, frame_interval_ms: int = 100) -> None:
+    def __init__(self, cache_path: Path, frame_interval_ms: int = 100, *, paper_plans=None) -> None:
         self.cache_path = cache_path
         self.frame_interval_ms = max(25, int(frame_interval_ms))
         self._last_frame_ts = -1
@@ -256,6 +258,7 @@ class ReplayTimelineBuilderV1:
         self._last_zone_update_count = 0
         self._last_flow: Optional[Dict[str, Any]] = None
         self._last_ltq: int = 0
+        self.paper_plans = paper_plans if paper_plans is not None else PaperPlanIntegration()
 
     def _init_db(self) -> sqlite3.Connection:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +276,8 @@ class ReplayTimelineBuilderV1:
         conn.execute("CREATE INDEX idx_frames_ts ON frames(ts)")
         conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload BLOB NOT NULL)")
         conn.execute("CREATE INDEX idx_events_ts ON events(ts)")
+        conn.execute("CREATE TABLE paper_observations (signal_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, record_seq INTEGER NOT NULL, payload BLOB NOT NULL)")
+        conn.execute("CREATE INDEX idx_paper_observations_ts ON paper_observations(ts,record_seq)")
         conn.execute("CREATE TABLE chart_bars (interval_ms INTEGER NOT NULL, start_ts INTEGER NOT NULL, available_ts INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(interval_ms,start_ts))")
         conn.execute("CREATE INDEX idx_chart_bars_available ON chart_bars(available_ts)")
         conn.execute("CREATE TABLE amt_level_trail (ts INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
@@ -288,6 +293,15 @@ class ReplayTimelineBuilderV1:
         progress_callback: Optional[Any] = None,
     ) -> Dict[str, Any]:
         clock_start = time.monotonic()
+        if self.cache_path.exists():
+            existing = ReplayCache.open(self.cache_path)
+            try:
+                meta = existing.meta()
+                if (meta.get('cache_version') != CACHE_VERSION or
+                    meta.get('paper_plan_compatibility') != self.paper_plans.compatibility()):
+                    raise ValueError('Incompatible cache preserved; select a new cache path for explicit preparation')
+            finally:
+                existing.close()
         if progress_callback:
             progress_callback({"stage": "SELECTING_SOURCE_FILES", "progress_pct": 1})
         source_stats = Counter()
@@ -306,7 +320,8 @@ class ReplayTimelineBuilderV1:
         # Do not retain hundreds of thousands of separate lifecycle updates in
         # RAM or duplicate them in the UI cache (research replay still retains
         # updates by default). Engine state and update counters are unchanged.
-        replay = ReplayEngineV1(retain_zone_update_records=False, profile_stages=True, fast_zone_archive=True)
+        replay = ReplayEngineV1(retain_zone_update_records=False, profile_stages=True, fast_zone_archive=True,
+                                paper_plans=self.paper_plans)
         # Previous-session value/IB references are built from futures only,
         # using dates strictly before the replay date. The replay engine itself
         # remains isolated and processes today's streams causally as usual.
@@ -332,6 +347,13 @@ class ReplayTimelineBuilderV1:
             nonlocal frame_seq, last_amt_sample_ts, last_history_sample_ts, processed, last_progress_at
             processed += 1
             ts = int(record.timestamp_ms)
+            # Persist every decision before visual depth-frame decimation,
+            # including signals with no later depth frame. Source ordinal keeps
+            # later same-millisecond futures invisible to earlier depth frames.
+            observation = eng.latest_paper_observation if record.kind == 'futures' else None
+            if observation is not None and evaluation_start_ms <= ts <= evaluation_end_ms:
+                conn.execute('INSERT OR IGNORE INTO paper_observations VALUES(?,?,?,?)',
+                    (observation['signal_id'], observation['timestamp_ms'], processed, _json_pack(observation)))
             if progress_callback and (processed % 1000 == 0) and time.monotonic()-last_progress_at >= 2.0:
                 pct=5+min(89,max(0,int(89*(ts-evaluation_start_ms)/max(1,evaluation_end_ms-evaluation_start_ms))))
                 progress_callback({"stage":"REPLAYING_ENGINES", "progress_pct":pct,
@@ -387,6 +409,7 @@ class ReplayTimelineBuilderV1:
             zone_snapshot = eng.latest_zone_snapshot or eng.zone_engine.zones_snapshot(limit=100)
             frame = {
                 "ts": ts,
+                "paper_observation_cursor": processed,
                 "book": book_ui,
                 "trade": _trade_state(eng, self._last_flow, self._last_ltq),
                 "spot": eng.latest_spot,
@@ -463,6 +486,7 @@ class ReplayTimelineBuilderV1:
         }
         meta = {
             "cache_version": CACHE_VERSION,
+            "paper_plan_compatibility": self.paper_plans.compatibility(),
             "build_profile": {"prior_seed_seconds": seed_seconds,
                 "engine_and_frames_seconds": replay_seconds,
                 "records_processed": processed,
@@ -537,16 +561,30 @@ class ReplayCache:
             decoded = self._decoded_frames = OrderedDict()
         if key in decoded:
             decoded.move_to_end(key)
-            return dict(decoded[key])
+            return {**decoded[key], 'paper_observations': deepcopy(decoded[key]['paper_observations'])}
         row = self.conn.execute("SELECT seq,ts,payload FROM frames WHERE seq=?", (key,)).fetchone()
         if not row:
             return None
         frame = _json_unpack(row[2])
         frame["seq"] = key
+        frame['paper_observations'] = self.paper_observations(frame['ts'],
+            record_seq=frame.get('paper_observation_cursor', 0))
         decoded[key] = frame
         if len(decoded) > 96:
             decoded.popitem(last=False)
-        return dict(frame)
+        return {**frame, 'paper_observations': deepcopy(frame['paper_observations'])}
+
+    def paper_observations(self, as_of_ms: int, *, from_ts: int = 0, record_seq=None):
+        # Old files remain readable without inventing historical plans.
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_observations'").fetchone():
+            return []
+        sql = 'SELECT payload FROM paper_observations WHERE ts>=? AND ts<=?'
+        args = [int(from_ts), int(as_of_ms)]
+        if record_seq is not None:
+            sql += ' AND record_seq<=?'
+            args.append(int(record_seq))
+        rows = self.conn.execute(sql+' ORDER BY ts,record_seq,signal_id', args).fetchall()
+        return [_json_unpack(row[0]) for row in rows]
 
     def nearest_seq_at_or_after_ts(self, ts: int) -> Optional[int]:
         row = self.conn.execute("SELECT seq FROM frames WHERE ts>=? ORDER BY ts LIMIT 1", (int(ts),)).fetchone()
@@ -566,6 +604,8 @@ class ReplayCache:
         for seq, ts, blob in rows:
             frame = _json_unpack(blob)
             frame["seq"] = int(seq)
+            frame['paper_observations'] = self.paper_observations(int(ts),
+                record_seq=frame.get('paper_observation_cursor', 0))
             out.append(frame)
         return out
 
