@@ -43,6 +43,7 @@ from .execution_context_engine import ExecutionContextEngineV1
 from .major_liquidity_engine import MajorLiquidityZoneEngineV1
 from .setup_engine import SetupEngineV1
 from .signal_engine import SignalEngineV1
+from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
 from .event_engine import NormalizedBook, NIFTYFlowEventEngineV1
 from .feature_engine import UnifiedFeatureEngineV1
 from .liquidity_zone_engine import LiquidityZoneEngineV1
@@ -581,6 +582,7 @@ class ReplayEngineV1:
         retain_zone_update_records: bool = True,
         profile_stages: bool = False,
         fast_zone_archive: bool = False,
+        paper_evidence_path: Optional[Path] = None,
     ) -> None:
         self.event_engine = event_engine or NIFTYFlowEventEngineV1()
         self.zone_engine = liquidity_zone_engine or LiquidityZoneEngineV1()
@@ -594,6 +596,7 @@ class ReplayEngineV1:
         self.major_liquidity_engine = MajorLiquidityZoneEngineV1()
         self.setup_engine = SetupEngineV1()
         self.signal_engine = SignalEngineV1()
+        self.paper_plans = PaperPlanIntegration(paper_evidence_path)
         self.latest_trade_payload: Optional[Dict[str, Any]] = None
         self.stats: Counter = Counter()
         self.latest_book: Optional[Dict[str, Any]] = None
@@ -851,7 +854,9 @@ class ReplayEngineV1:
         self.feature_engine.update_context(execution_1m=execution_context)
         setup_context = self.setup_engine.on_market_state(self.feature_engine.snapshot(timestamp_ms, record=False))
         self.feature_engine.update_context(setup_v1=setup_context)
-        signal_context = self.signal_engine.on_market_state(self.feature_engine.snapshot(timestamp_ms, record=False))
+        decision_state = self.feature_engine.snapshot(timestamp_ms, record=False)
+        observed = {key: packet.get(key) for key in ('security_id', 'exchange_segment')}
+        signal_context = evaluate_signal(self.signal_engine, decision_state, observed, self.paper_plans)
         self.feature_engine.update_context(signal_v1=signal_context)
 
     def _process_spot(self, packet: Mapping[str, Any], timestamp_ms: int) -> None:

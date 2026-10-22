@@ -36,6 +36,7 @@ from .major_liquidity_engine import MajorLiquidityConfig, MajorLiquidityZoneEngi
 from .setup_engine import SetupEngineV1, SetupConfig
 from .signal_engine import SignalEngineV1, SignalConfig
 from .paper_signal_journal import PaperSignalJournal
+from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
 from .analyst_level_trail import AnalystLevelTrail
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -270,6 +271,7 @@ signal_engine = SignalEngineV1(SignalConfig(
 ))
 
 
+paper_plans = PaperPlanIntegration(os.getenv('NIFTYFLOW_PAPER_EVIDENCE_PATH') or None)
 paper_signal_journal = PaperSignalJournal(
     Path(os.getenv("PAPER_SIGNAL_JOURNAL_ROOT", str(Path(os.getenv(
         "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals")))
@@ -609,7 +611,9 @@ def on_futures(response: dict[str, Any]) -> None:
         signal_context = SignalEngineV1._no_trade(int(payload["ts"]), datetime.now(IST).date().isoformat(),
                                                  ["LOCAL_JOURNAL_RECOVERY_FAILED"])
     else:
-        signal_context = signal_engine.on_market_state(feature_engine.snapshot(payload["ts"], record=False))
+        decision_state = feature_engine.snapshot(payload["ts"], record=False)
+        observed = response.get('__local_futures_identity') if FEED_SOURCE == 'local' else None
+        signal_context = evaluate_signal(signal_engine, decision_state, observed, paper_plans)
     if signal_context.get("status") == "PAPER_SIGNAL":
         try:
             paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])
