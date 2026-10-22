@@ -1034,7 +1034,7 @@ function handle(msg) {
     for (const key of ['orderbook','trade','marketState','spot','liquidityZones','majorLiquidity',
                        'latestLtp','prevLtp','selectedEventId']) state[key] = null;
     state.events = [];
-    analyst.setReplayLoaded({}); // Existing clear-only API; this is the live chart instance.
+    analyst.resetLiveFeed();
     const spotEl = document.getElementById('spotLtp');
     if (spotEl) spotEl.textContent = price(null);
     renderTrade(); renderFeatureState(); renderMajorLiquidity(); renderSetupV1();
@@ -1110,6 +1110,7 @@ function connect() {
   ws.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (err) { console.error(err); } };
   ws.onclose = () => {
     setDot('engineDot','warn');
+    handle({type:'feed_reset',reason:'websocket_disconnect'});
     setTimeout(connect, 1500);
   };
   ws.onerror = () => ws.close();

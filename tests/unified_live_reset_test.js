@@ -10,7 +10,7 @@ const state = Object.fromEntries(['orderbook','trade','marketState','spot','liqu
 state.events = [stale]; state.filter = 'ALL';
 let cleared = 0, rendered = 0;
 const spot = {textContent: 'old'};
-const context = {state, analyst: {setReplayLoaded: values => {assert.deepEqual(Object.keys(values), []); cleared++;}},
+const context = {state, analyst: {resetLiveFeed: () => {cleared++;}},
   document: {getElementById: () => spot}, price: value => value === null ? '-' : String(value)};
 for (const name of ['renderTrade','renderFeatureState','renderMajorLiquidity','renderSetupV1',
                    'renderPaperSignalV1','renderEvents','renderDetail','renderZones','drawHeatmap']) {
