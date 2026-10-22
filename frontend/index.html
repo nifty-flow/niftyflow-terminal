@@ -244,7 +244,7 @@
   
     .zone-audit{display:flex;gap:10px;flex-wrap:wrap;padding:6px 9px;border-top:1px solid var(--soft);background:#090e14;color:#67737f;font-size:8px}.zone-audit span{white-space:nowrap}.zone-audit b{color:#8e9aa5;font-weight:700;margin-right:3px}.zone-audit em{color:#cbd4dc;font-style:normal;font-variant-numeric:tabular-nums}
 </style>
-<link rel="stylesheet" href="/analyst-ui.css?v=10.4.3" />
+<link rel="stylesheet" href="/analyst-ui.css?v=paperplan-v1" />
 </head>
 <body>
   <header class="topbar">
@@ -408,7 +408,7 @@
     </section>
   </main>
 
-<script src="/analyst-ui.js?v=10.4.3"></script>
+<script src="/analyst-ui.js?v=paperplan-v1"></script>
 <script>
 const analyst = new NIFTYAnalyst.AnalystChart("liveAnalystMount", "live");
 const state = {
@@ -848,6 +848,10 @@ function renderPaperSignalV1() {
   if (!meta || !grid || !note) return;
   const status = String(d.status || 'NO_TRADE'), p = d.paper_signal || {};
   meta.textContent = status;
+  if(analyst.presentPaperObservations(grid)){
+    note.textContent=`Current eligibility: ${status}. Recorded observations remain historical; no active position or executed fill.`;
+    return;
+  }
   if (status === 'PAPER_SIGNAL' && p.signal_id) {
     grid.innerHTML = [
       ['Paper direction', p.hypothetical_side || '—'],
@@ -857,7 +861,7 @@ function renderPaperSignalV1() {
       ['Hypothetical risk (ticks)', p.invalidation_distance_ticks == null ? '—' : fmt(p.invalidation_distance_ticks)],
       ['Event / region', `${escapeHtml(p.event_classification || '—')} · #${fmt(p.major_region_id)}`],
     ].map(([label, value]) => `<div class="feature-item"><span>${escapeHtml(label)}</span><b>${value}</b></div>`).join('');
-    note.textContent = 'PAPER ONLY · timestamped eligibility, NOT a fill or trade recommendation. Fees/slippage and P&L unmodeled.';
+    note.textContent = 'PAPER ONLY · PaperPlan observation unavailable; no entry or target plan supplied. References are not fills or orders; no active position.';
   } else {
     const previous = d.last_paper_signal || null;
     grid.innerHTML = `<div class="zone-empty">NO_TRADE · ${escapeHtml((d.blocking_reasons || []).slice(0,5).join(', ') || 'No new eligible candidate')}</div>`;
@@ -1030,6 +1034,11 @@ function addEvent(e) {
 }
 
 function handle(msg) {
+  if(msg.type==='paper_observation' || msg.type==='paper_observation_snapshot'){
+    analyst.onPaperObservations(msg);
+    renderPaperSignalV1();
+    return;
+  }
   if (msg.type === 'feed_reset') {
     for (const key of ['orderbook','trade','marketState','spot','liquidityZones','majorLiquidity',
                        'latestLtp','prevLtp','selectedEventId']) state[key] = null;
