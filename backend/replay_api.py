@@ -59,6 +59,7 @@ class ReplayConnection:
             "date": self.date,
             "meta": meta,
             "frame": frame,
+            "paper_observations": frame.get('paper_observations', []) if frame else [],
             "window": self.cache.frames_window(self.cursor, 160) if frame else [],
             "events": self.cache.all_events(),
             "candles_1m": self.cache.chart_bars(60000),
@@ -66,25 +67,33 @@ class ReplayConnection:
             "amt_levels": self.cache.amt_level_trail(),
         })
 
-    async def send_cursor_window(self) -> None:
+    async def send_cursor_window(self, *, as_of_ms=None) -> None:
         if not self.cache:
             return
         count = self.cache.frame_count()
         self.cursor = max(1, min(self.cursor, count))
         frame = self.cache.get_frame(self.cursor)
+        clock = int(frame['ts']) if as_of_ms is None else int(as_of_ms)
+        window = self.cache.frames_window(self.cursor, 160)
+        for item in ([frame] if frame else []) + window:
+            item['paper_observations'] = [o for o in item.get('paper_observations', [])
+                                          if o['timestamp_ms'] <= clock]
         await self.send({
             "type": "replay_frame", "frame": frame,
-            "window": self.cache.frames_window(self.cursor, 160),
+            "window": window,
+            "paper_observations": (self.cache.paper_observations(clock) if as_of_ms is not None
+                                   else frame.get('paper_observations', [])),
+            "paper_observations_as_of_ms": clock,
         })
 
     async def set_ts(self, ts: int) -> None:
         if not self.cache:
             return
-        seq = self.cache.nearest_seq_at_or_after_ts(int(ts))
+        seq = self.cache.nearest_seq_at_or_before_ts(int(ts))
         if seq is None:
-            seq = self.cache.frame_count()
+            seq = 1
         self.cursor = seq
-        await self.send_cursor_window()
+        await self.send_cursor_window(as_of_ms=int(ts))
 
     async def playback(self) -> None:
         try:
@@ -97,7 +106,8 @@ class ReplayConnection:
                 if self.range_end_ts is not None and ts > self.range_end_ts:
                     self.playing = False
                     break
-                await self.send({"type": "replay_frame", "frame": frame})
+                await self.send({"type": "replay_frame", "frame": frame,
+                                 "paper_observations": frame.get('paper_observations', [])})
 
                 next_seq = self.cursor + 1
                 next_frame = self.cache.get_frame(next_seq)
@@ -138,8 +148,21 @@ class ReplayConnection:
 
 
 
-def register_replay_routes(app: FastAPI, base_dir: Path) -> ReplayPreparationManager:
-    manager = ReplayPreparationManager(base_dir)
+def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=None) -> ReplayPreparationManager:
+    manager = ReplayPreparationManager(base_dir, paper_evidence_path=paper_evidence_path)
+
+    @app.get('/api/replay/paper-observations')
+    async def replay_paper_observations(date: str, as_of_ms: int, start: str='09:15',
+                                        end: str='15:40', warmup: int=5) -> Dict[str, Any]:
+        ready = manager.find_ready(date, start, end, warmup)
+        if not ready:
+            return dict(status='missing', observations=[])
+        view = ReplayCacheView(Path(ready['cache_path']), date, start, end)
+        try:
+            return dict(status='ready', as_of_ms=as_of_ms,
+                        observations=view.paper_observations(as_of_ms))
+        finally:
+            view.close()
 
     @app.get("/replay")
     async def replay_page() -> FileResponse:

@@ -1,5 +1,10 @@
 # PaperPlan V1: reviewed inputs and decision-time calculation (Task 1)
 
+Task 1 describes the calculation boundary. The subsequent
+[Task 2 observation-delivery contract](PAPERPLAN_OBSERVATION_DELIVERY_ISSUE9.md)
+adds live/API/replay delivery and compatibility checks; the delivery limitations
+below describe Task 1 in isolation.
+
 Base: main `1fbc9ca37545543e444f259b08e913aa5dbc6570`. Both PR #22 and
 PR #23 implementation commits are ancestors of this main revision. PR #23 was
 initially merged into its prerequisite branch; the subsequent main merge is

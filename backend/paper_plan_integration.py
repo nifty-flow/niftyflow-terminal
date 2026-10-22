@@ -5,12 +5,16 @@ from copy import deepcopy
 from datetime import date
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 from .paper_contract import BINDING_SCHEMA, validate_paper_contract
 from .paper_plan import calculate_paper_plan
+from .paper_plan import SCHEMA as PLAN_SCHEMA, COST_SCHEMA
 
 BUNDLE_SCHEMA = 'NIFTYFlow-ReviewedPaperEvidence-V1'
+OBSERVATION_SCHEMA = 'NIFTYFlow-PaperObservation-V1'
+PLANNING_POLICY = 'PaperPlan-V1-StructuralTargets-Costs-V1-TwoTranches-1-1'
 
 
 class PaperPlanIntegration:
@@ -24,6 +28,8 @@ class PaperPlanIntegration:
         self.bundle_sha256 = None
         self.input_error = 'REVIEWED_EVIDENCE_UNAVAILABLE'
         self._results = OrderedDict()
+        self._observations = OrderedDict()
+        self._lock = threading.RLock()
         if evidence_path is not None:
             try:
                 raw = Path(evidence_path).read_bytes()
@@ -42,9 +48,34 @@ class PaperPlanIntegration:
 
     def observations(self):
         """In-memory observations only; not a replay delivery/as-of API."""
-        return deepcopy(list(self._results.values()))
+        with self._lock:
+            return deepcopy(list(self._results.values()))
+
+    def compatibility(self):
+        cost = (self._bundle or {}).get('reviewed_cost_policy')
+        return dict(observation_schema=OBSERVATION_SCHEMA, plan_schema=PLAN_SCHEMA,
+            planning_policy=PLANNING_POLICY, cost_schema=COST_SCHEMA,
+            reviewed_cost_policy_id=cost.get('policy_id') if isinstance(cost, Mapping) else None,
+            reviewed_evidence_sha256=self.bundle_sha256, input_error=self.input_error)
+
+    def fork(self):
+        """Pin loaded evidence for a new replay without sharing observations."""
+        other = PaperPlanIntegration()
+        other._bundle = deepcopy(self._bundle)
+        other.bundle_sha256, other.input_error = self.bundle_sha256, self.input_error
+        return other
+
+    def signal_observations(self, as_of_ms):
+        """Detached retained observations available by the caller's clock."""
+        with self._lock:
+            return deepcopy([o for o in self._observations.values()
+                             if o['timestamp_ms'] <= int(as_of_ms)])
 
     def on_signal(self, signal, snapshot, observed):
+        with self._lock:
+            return self._on_signal(signal, snapshot, observed)
+
+    def _on_signal(self, signal, snapshot, observed):
         if signal.get('status') != 'PAPER_SIGNAL':
             return
         sid = signal.get('signal_id')
@@ -93,12 +124,20 @@ class PaperPlanIntegration:
             result['reasons'] = ['PAPER_PLAN_INTEGRATION_ERROR']
         result['reviewed_evidence_sha256'] = self.bundle_sha256
         self._results[sid] = deepcopy(result)
+        observation = dict(type='paper_observation', schema_version=OBSERVATION_SCHEMA,
+            signal_id=sid, timestamp_ms=signal['timestamp_ms'],
+            signal_context=deepcopy(signal), paper_plan=deepcopy(result))
+        self._observations[sid] = observation
         if len(self._results) > 256:
             self._results.popitem(last=False)
+            self._observations.popitem(last=False)
+        return deepcopy(observation)
 
 
-def evaluate_signal(signal_engine, snapshot, observed, plans):
+def evaluate_signal(signal_engine, snapshot, observed, plans, *, on_observation=None):
     """One Signal call, then optional calculation on the identical snapshot."""
     signal = signal_engine.on_market_state(snapshot)
-    plans.on_signal(signal, snapshot, observed)
+    observation = plans.on_signal(signal, snapshot, observed)
+    if observation is not None and on_observation is not None:
+        on_observation(observation)
     return signal
