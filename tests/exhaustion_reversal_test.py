@@ -290,3 +290,20 @@ def test_funnel_is_conserved_and_stages_not_assessed_are_not_passes():
     f=r['funnels']['exhaustion']
     assert list(f.values())==[1,1,0,0,0,0,0,0,0]
     assert sum(ep['status']=='REJECTED' for ep in r['episodes'])+f['final']==f['total']
+
+
+@pytest.mark.parametrize('sign,targets',[(1,['22999.90','23013.90']),(-1,['23000.10','22986.10'])])
+def test_nearest_objectives_and_provenance_are_frozen(sign,targets):
+    o,b=armed(sign);s=snapshot(BASE+3*MINUTE,sign=sign)
+    plan,reason=price_plan(o.episodes[0],s,quote(sign),Decimal('.10'))
+    assert reason is None
+    assert [Decimal(t['price']) for t in plan['targets']]==list(map(Decimal,targets))
+    assert Decimal(plan['risk_points'])==Decimal('7.1')
+    saved=deepcopy(plan)
+    s['amt_5m']['vpoc']=99999;s['major_liquidity']['setup_candidate_regions'][-1]['lower_price']=99999
+    assert plan==saved
+
+
+def test_too_close_objective_is_not_skipped_for_farther_target():
+    o,b=armed();s=snapshot(BASE+3*MINUTE);s['amt_5m']['val']=22992.05
+    assert price_plan(o.episodes[0],s,quote(),Decimal('.1'))[1]=='OBJECTIVE_TOO_CLOSE_AFTER_ROUNDING'
