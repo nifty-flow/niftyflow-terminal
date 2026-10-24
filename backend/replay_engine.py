@@ -43,6 +43,7 @@ from .execution_context_engine import ExecutionContextEngineV1
 from .major_liquidity_engine import MajorLiquidityZoneEngineV1
 from .setup_engine import SetupEngineV1
 from .signal_engine import SignalEngineV1
+from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
 from .event_engine import NormalizedBook, NIFTYFlowEventEngineV1
 from .feature_engine import UnifiedFeatureEngineV1
@@ -584,6 +585,7 @@ class ReplayEngineV1:
         fast_zone_archive: bool = False,
         paper_evidence_path: Optional[Path] = None,
         paper_plans: Optional[PaperPlanIntegration] = None,
+        capture_event_research: bool = False,
     ) -> None:
         self.event_engine = event_engine or NIFTYFlowEventEngineV1()
         self.zone_engine = liquidity_zone_engine or LiquidityZoneEngineV1()
@@ -599,6 +601,7 @@ class ReplayEngineV1:
         self.signal_engine = SignalEngineV1()
         self.paper_plans = paper_plans if paper_plans is not None else PaperPlanIntegration(paper_evidence_path)
         self.latest_paper_observation = None
+        self.event_research_capture = EventResearchCapture(enabled=capture_event_research)
         self.latest_trade_payload: Optional[Dict[str, Any]] = None
         self.stats: Counter = Counter()
         self.latest_book: Optional[Dict[str, Any]] = None
@@ -657,6 +660,12 @@ class ReplayEngineV1:
         *,
         evaluation_start_ms: Optional[int] = None,
     ) -> None:
+        batch_budget = [16]
+        snapshots = {}
+        def snapshot_at(ts):
+            if ts not in snapshots:
+                snapshots[ts] = self.feature_engine.snapshot(ts, record=False)
+            return snapshots[ts]
         for event in outputs:
             if evaluation_start_ms is not None:
                 try:
@@ -677,6 +686,11 @@ class ReplayEngineV1:
             record = dict(event)
             self._event_records.append(record)
             self.feature_engine.on_event(record)
+            evidence = self.event_research_capture.capture(
+                record, snapshot_at, replay_order=getattr(self, '_active_replay_order', None),
+                batch_budget=batch_budget)
+            if evidence is not None:
+                record['research_evidence'] = evidence
             classification = str(record.get("classification", "UNKNOWN"))
             self.event_counts[classification] += 1
             self.stats["events_emitted"] += 1
@@ -911,6 +925,7 @@ class ReplayEngineV1:
                     self.stats["global_out_of_order_records"] += 1
                     continue
                 previous_ts = record.timestamp_ms
+                self._active_replay_order = record.sort_key()
                 processed += 1
 
                 in_evaluation = (
@@ -998,6 +1013,7 @@ class ReplayEngineV1:
             "latest_spot": self.latest_spot,
             "stats": dict(self.stats),
             "event_engine": self.event_engine.health(),
+            "event_research_capture": self.event_research_capture.health(),
             "liquidity_zone_engine": self.zone_engine.health(),
             "major_liquidity_engine": self.major_liquidity_engine.health(),
             "events": {
