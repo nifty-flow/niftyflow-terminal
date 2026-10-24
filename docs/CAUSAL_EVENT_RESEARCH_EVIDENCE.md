@@ -153,3 +153,17 @@ node tests/<each existing *_test.js>
 The existing WSL Python environment lacks pytest (`No module named pytest`), so
 focused Linux pytest was not executed locally. No packages were installed to
 change that environment. Linux CI results must be checked on the Draft PR.
+
+Additional credential-free Linux acceptance:
+
+```text
+wsl -d Ubuntu -- /mnt/d/Projects/Trading/niftyflow-terminal/.venv-unified-linux/bin/python tools/ops/unified_linux_verify.py
+PASS (Linux 6.6.87.2 / Python 3.12.3)
+```
+
+The existing sustained 200-level / 50-equity traffic test reported zero terminal
+drops, zero transport gaps, one intentional disconnect and one slow-observer drop;
+broker imports/connections were both zero. This exercises the default disabled
+capture path. Enabled capture has synthetic callback/burst coverage above, not
+production or enabled-capture live IPC certification. Skipped focused Linux pytest
+remains distinct from this successful stdlib-only Linux acceptance.
