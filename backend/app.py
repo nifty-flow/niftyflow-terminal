@@ -36,6 +36,7 @@ from .major_liquidity_engine import MajorLiquidityConfig, MajorLiquidityZoneEngi
 from .setup_engine import SetupEngineV1, SetupConfig
 from .signal_engine import SignalEngineV1, SignalConfig
 from .paper_signal_journal import PaperSignalJournal
+from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
 from .analyst_level_trail import AnalystLevelTrail
 
@@ -136,6 +137,8 @@ event_history: deque[dict[str, Any]] = deque(
     maxlen=env_int("EVENT_HISTORY_SIZE", 100)
 )
 event_history_lock = threading.RLock()
+event_research_capture = EventResearchCapture(
+    enabled=os.getenv('NIFTYFLOW_EVENT_RESEARCH_CAPTURE', '0') == '1')
 
 # Phase 4: live 5-minute AMT context. State is checkpointed at closed 5m bars
 # so a service restart can retain the previous-session reference without touching
@@ -444,12 +447,22 @@ def publish_market_state(*, force: bool = False) -> None:
 
 def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
     published_event = False
+    batch_budget = [16]
+    snapshots = {}
+    def snapshot_at(ts):
+        if ts not in snapshots:
+            snapshots[ts] = feature_engine.snapshot(ts, record=False)
+        return snapshots[ts]
     for result in outputs:
         if isinstance(result, dict):
             feature_engine.on_event(result)
         ui_payload = result.get("ui_payload")
         if not isinstance(ui_payload, dict):
             continue
+
+        evidence = event_research_capture.capture(result, snapshot_at, batch_budget=batch_budget)
+        if evidence is not None:
+            result = {**result, 'research_evidence': evidence}
 
         with event_history_lock:
             event_history.append(result)
@@ -799,10 +812,17 @@ async def health() -> dict[str, Any]:
 
 
 @app.get("/api/events")
-async def api_events(limit: int = 50) -> dict[str, Any]:
+async def api_events(limit: int = 50, research: bool = False) -> dict[str, Any]:
     limit = max(1, min(int(limit), 200))
     with event_history_lock:
         rows = list(event_history)[-limit:]
+
+    if research:
+        return dict(type='event_research_history',
+                    capture=event_research_capture.health(),
+                    retention=dict(kind='IN_MEMORY_EVENT_HISTORY', capacity=event_history.maxlen,
+                                   retained_events=len(rows), restart_durable=False),
+                    events=[row['research_evidence'] for row in rows if 'research_evidence' in row])
 
     compact = [
         row.get("ui_payload", row)

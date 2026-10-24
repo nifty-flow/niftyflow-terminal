@@ -36,6 +36,8 @@ def callback_harness(source=None):
     def broadcast(payload):
         counts[payload['type']] += 1
         if payload['type'] == 'event': events.append(payload)
+    from backend.event_research import EventResearchCapture
+    ns['event_research_capture'] = EventResearchCapture()
     ns['schedule_broadcast'] = broadcast
     names = {'on_depth', 'refresh_major_liquidity', 'handle_engine_outputs',
              'publish_market_state', 'combined_health_snapshot'}
