@@ -1,0 +1,108 @@
+# Current verified checkpoint
+
+Evidence reviewed **24 October 2026 (IST)**. This is a dated handoff, not a live
+health report. Architecture is the design reference; this file is the current
+checkpoint; GitHub Issues remain the task tracker. No production access or new
+research replay was performed for this update.
+
+## Source, merges and production are separate
+
+| Checkpoint | Verified fact / evidence boundary |
+|---|---|
+| Initial handoff checkout | `feature/causal-event-research-evidence`, HEAD `d29f1746e38613b667f4e0b4cc4e3057fae93f2d`. Working tree was clean before documentation edits. Publication branch `docs/session-handoff-20261024` is based on verified main below; its final documentation SHA is recorded by Git/PR metadata. Private ignored research artifacts remain local. |
+| GitHub / fetched `origin/main` | `bbf4aa83900128b57091f2e86e7c078207bf5a17`, verified by GitHub API and successful fetch on 24 October. The initial feature HEAD lacked PR #28/#29 additions. The documentation publication branch starts from this main revision and includes both; no application logic is changed. |
+| Version label | [VERSION](../VERSION): `0.15.4.3-phase10-4-3-historical-liquidity`; this is not an installed SHA or completeness claim. |
+| Production evidence | [Issue #4](https://github.com/hashimm10/niftyflow-terminal/issues/4) still names installed `50638d642accf764390f00c38a7036aa8ff8279e` (20 October). [22 October read-only frontend inspection](LIVE_LIQUIDITY_HISTORY_2026-10-22.md) confirmed that revision. The later [failed-installation investigation](AFTER_HOURS_STARTUP_TIMEOUT_2026-10-22.md) found inactive acquisition and the restored terminal after degraded rollback. These are dated facts, NOT current 24 October runtime observations. |
+| Deployment / live certification | No evidence that PRs #27-#30 were installed or live-certified. Current installed SHA, unit states, lock ownership and collection health require fresh authorized read-only evidence. Issue #4 is OPEN; no complete live integrity PASS is established here. |
+
+GitHub verified **no open PRs** at this review. Relevant merges:
+
+| PR | Actual status | Merge evidence (UTC) |
+|---|---|---|
+| [#27: PaperPlan UI](https://github.com/hashimm10/niftyflow-terminal/pull/27) | MERGED | 22 Oct 18:09:37; `8ca3e9f2aa5fb12358bebf4eef60e82248379826` |
+| [#28: V1 units/event contract](https://github.com/hashimm10/niftyflow-terminal/pull/28) | MERGED | 24 Oct 08:44:11; `4f56d8401fd01dcbef1c55c28e0b3d43c49a3cfb` |
+| [#29: offline exhaustion observer](https://github.com/hashimm10/niftyflow-terminal/pull/29) | MERGED, not Draft | 24 Oct 08:44:29; `ab512ad923e6f1ad83f7084978a87cc433bd5ca8` |
+| [#30: causal evidence capture](https://github.com/hashimm10/niftyflow-terminal/pull/30) | MERGED, not Draft | 24 Oct 08:44:50; `bbf4aa83900128b57091f2e86e7c078207bf5a17` |
+
+Old Draft labels in retained reports describe their creation-time state; they do
+not override this merge check. This handoff's edits remain local and uncommitted.
+
+## Implemented functionality and tested boundaries
+
+| Component | Existing implementation; qualification |
+|---|---|
+| Event V1 | Absorption/exhaustion/continuation evidence; actual finalized availability separated from logical completion. Not exchange-native aggressor truth or predictive certainty. See [availability correction](EVENT_AVAILABILITY_ISSUE8.md). |
+| Liquidity / major liquidity | Observed zone lifecycles, grouped major regions and historical chart retention. A disappearing DOM level does not establish cancellation/execution. Live IPC reset invalidates current state without erasing already observed history or bridging real gaps. |
+| AMT / Execution | Developing/prior-session 5-minute AMT and causal 1-minute bars/structure/flow context. Opening coverage, actual bar availability, historical continuity and prior-contract attribution remain prerequisites. |
+| Feature | Unified causal MarketState, rolling price/flow, freshness/quality. Existing same-ms price-history replacement and distinct-millisecond evidence counts remain; no microsecond-complete analytical claim. |
+| Setup V1 / Signal V1 | Existing four price-pattern families compose evidence into NO_SETUP/WATCH/SETUP_CANDIDATE, then NO_TRADE or one-time PAPER_SIGNAL with existing cooldowns/limits/journal. No broker execution; no gate relaxation or candidate-retry change in this work. |
+| Replay / research | Shared engines, original receive-time cross-stream ordering, retained distinct quote observations, integer-ms outward timestamps, causal event/observation retrieval and incompatible-cache checks. [Precision limits](REPLAY_TIMESTAMP_ORDER_FIDELITY_ISSUE5.md) still apply; no automatic cache rebuild. Phase 9 inventory/readers and descriptive replay tools already exist. |
+| UI | Existing live/replay analyst and heatmap, causal historical liquidity, Phase 8 signal cards and retained PaperPlan observations. UI is not an independent evidence source. |
+| PaperPlan V1 | Verified-contract interface, pure deterministic calculation, exact signal-time snapshot binding, retained live/replay delivery, and conditional Entry-reference/SL/TP1/TP2/R:R UI. Reviewed costs required for net R:R. Missing/mismatched evidence returns explainable NO_PLAN without suppressing PAPER_SIGNAL. No fills/position lifecycle. [Integration](PAPERPLAN_DECISION_INTEGRATION_ISSUE9.md), [delivery](PAPERPLAN_OBSERVATION_DELIVERY_ISSUE9.md), [UI](PAPERPLAN_TERMINAL_UI_ISSUE9.md). |
+| Exhaustion observer (#29) | Standalone offline lifecycle/funnel/control observer; merged on main, not integrated into Setup/Signal/live processing. Its fixed hypothesis is research, not a validated setup. |
+| Event research capture (#30) | Default **disabled**. Opt-in context at actual event availability for all three significant families, using existing event outputs. Live default ring 100 events; **bounded, non-durable**, export before eviction/restart. Limits: 32 KiB/record, 1,000/day, 16/callback; skips/truncation/missingness explicit. Replay opt-in writes existing events.jsonl. No backfill, new database/queue/service or acquisition owner. [Contract and limitations](CAUSAL_EVENT_RESEARCH_EVIDENCE.md). |
+
+**Conditional PaperPlan Entry/SL/TP UI exists, but no reliably generating,
+validated evidence-driven trade setup currently exists.** Synthetic plans and
+successful presentation tests do not establish real-session plan eligibility,
+a generating opportunity model, executable fills or profitability.
+
+V1 analytical units remain **0.05 points**, separate from verified exchange tick.
+Feature event visibility is 10s; Setup's independent upper bound is 20s; effective
+integrated visibility is their minimum (10s). [PR #28's interpretation](https://github.com/hashimm10/niftyflow-terminal/blob/4f56d8401fd01dcbef1c55c28e0b3d43c49a3cfb/docs/V1_ANALYTICAL_UNITS_EVENT_CONTRACT.md)
+describes behavior, not proof of original intent, calibration or strategy-owner approval.
+
+Prior implementation checks (not rerun for this documentation task): PR #30 head
+`d29f174` passed **817 Python tests, 6 skips** on Windows, nine JavaScript suites,
+smoke and backend compilation. Both [Linux CI runs](https://github.com/hashimm10/niftyflow-terminal/actions/runs/40077171388)
+succeeded, including repeated IPC regressions. Local Linux acceptance recorded
+zero terminal drops/gaps with capture disabled. Enabled synthetic callback median
+was 1.301ms versus 0.249ms disabled; scheduling outliers exist. This is not enabled
+production latency certification, nor a test of the final merged main as a unit.
+
+## Research milestones and unresolved limits
+
+The fixed comparison dates are **Sep 25, Sep 29, Oct 5, Oct 7, Oct 14, 2026**.
+September 28 is discovery-only, never independent validation. Detailed reports
+below are private ignored local artifacts, not available from a fresh Git clone;
+preserve their manifests/scripts. If missing, stop and locate them, do not invent
+results or silently rerun expensive jobs.
+
+| Milestone | Verified retained result / limitation |
+|---|---|
+| [Sep 28 full-session Setup audit](../reports/generated/issue8-20260928/full-session-20261023/REPORT.md) | 239 unique WATCH patterns, zero candidates/signals. Actual unchanged-engine behavior; PARTIAL exploratory / BLOCKED_BY_DATA for certified stateful edge conclusions. |
+| [Five-session exhaustion census](../reports/generated/issue8-exhaustion-census-20261023/REPORT.md) | 639 callback events; **564 in 09:20-15:15**, four location-qualified, zero C1/C2/final candidates. Three arms breached invalidation, one hit book integrity; all four had local quality exclusions. Later stages with no input are unassessed, not proof of intrinsic infeasibility. |
+| [Unified event comparison](../reports/generated/issue8-event-comparison-20261023/REPORT.md) | Absorption leads descriptive short-horizon association; exhaustion mixed and continuation scarce. Original matched paths overlapped; do not claim independent incremental edge from them. |
+| [Independent absorption study](../reports/generated/issue8-absorption-independent-20261023/REPORT.md) | 2,021 events; **645 qualified 30s, 253 qualified 120s** responses. SELL-flow absorption tested LONG: 60 cases/109 disjoint controls, median paired 30s difference +2.13 points, positive daily medians 5/5 (two dates only 3/4 cases). BUY-flow tested SHORT: 85/157, +2.40 points, positive 3/5 days. Suggestive, not validated incremental edge or executable setup. Zero qualified 120s matched comparisons; only one matched boundary case, one matched at-event structure case, no matched later-confirmation cases. |
+
+- [Issue #5](https://github.com/hashimm10/niftyflow-terminal/issues/5): [Oct 6 bounded stateful window](../reports/generated/issue5-20261006/bounded-stateful-20261023-retry1/REPORT.md) remains PARTIAL. Receive-order correction lifts tie-only exclusions, not crossed/locked/duplicate-price, pairing, gap, freshness or cumulative-state exclusions. Padding means limited observed depth, not complete 200-level coverage or automatic loss. A clean isolated window does not certify accumulated AMT/zone/Feature/Signal state.
+- [Issue #8](https://github.com/hashimm10/niftyflow-terminal/issues/8): no validated combined-evidence opportunity yet. Absorption controls are future-quiet-conditioned, cases overlap, day/direction/regime confounding remains. Only two major-context witnesses and 213/2,021 original execution-quality snapshots were retained; UNKNOWN is not a clean negative control. Capture #30 cannot retroactively reconstruct them.
+- [Issue #9](https://github.com/hashimm10/niftyflow-terminal/issues/9): [Oct 6 contract evidence](../reports/generated/issue9-contract-20261006/REPORT.md) establishes recorded ID consistency (48704; futures segment 2, depth segment absent), not a causally VERIFIED historical contract bundle. Master/source-availability provenance remains incomplete. No fabricated metadata, authoritative source dates, tick/lot defaults or costs. Prior-session AMT cross-contract attribution also needs independent evidence.
+- Phase 2.1.3 strong-zone exit audit remains closed on its previously reported evidence (653 exits, 646 responses); not a proven standalone edge. [Issue #6](https://github.com/hashimm10/niftyflow-terminal/issues/6) incremental study remains separate and quality-dependent. No fills, costs-adjusted performance or out-of-sample profitability claim follows from these LTP responses.
+
+## Next Session - Start Here
+
+1. Read `AGENTS.md`, this checkpoint, the assigned Issue/brief, and only its relevant documents/tests. Verify local branch/SHA/dirty work, current main and PR states. Review/preserve any pending work before changing branches; never reset/clean/stash it automatically. The documentation publication branch includes main's #28/#29 additions; the former feature HEAD did not.
+2. **Immediate next task: read-only Issue #8 research design review** of the independent absorption report/protocol, census and source-quality reports. Propose one simple, causal combined-evidence LONG/SHORT opportunity using existing AMT, price action, absorption/exhaustion/continuation, liquidity and flow. Predeclare location, confirmation time, invalidation, quality exclusions, independent references and fixed sessions before comparisons. Do not add a generic engine, arbitrary confidence score, relax gates or start another replay. Request approval for a focused specification/implementation only when the measured evidence justifies it.
+3. Decide what causal context coverage and independent controls are sufficient, how missing/stale/cumulative-state evidence excludes an episode, and how reviewed contract/prior-AMT evidence will be supplied. Whether/when to enable capture and durably retain live exports remains an operator decision; #30 alone is not a full-session journal. Entry/SL/TP research requires stronger opportunity evidence first.
+
+Relevant files: `backend/{event_engine,feature_engine,amt_context_engine,execution_context_engine,major_liquidity_engine,setup_engine,signal_engine,replay_engine,event_research,paper_contract,paper_plan,paper_plan_integration}.py`, `frontend/analyst-ui.js`, the linked reports/contracts, [Phase 9 guide](phases/phase9/PHASE9_GUIDE.md) and its [manifest](phases/phase9/PHASE9_MANIFEST.md). Inspect only the subset needed. Relevant regressions include `tests/event_research_test.py`, `event_availability_test.py`, `replay_receive_order_test.py`, engine tests and `paper_plan_ui_test.js`; focused checks precede broader suites.
+
+Before any separately approved deployment: verify exact clean committed target,
+actual installed units/SHA/transaction state, one acquisition owner and original
+lock, preserved credentials/data/journals, existing tests and Linux acceptance.
+The unified roles are `dhan-unified-collector.service` (sole upstream owner/Parquet)
+and `niftyflow-local.service` (credential-free IPC terminal). Legacy
+`dhan-collector`, `niftyflow`, `nifty-constituents-collector` names are historical,
+not simultaneous owners. Normal command remains **`bash deploy.sh`**; use current
+[unified verification](UNIFIED_MARKET_DATA_VERIFICATION.md) and controller source,
+not legacy single-service instructions in `docs/DEPLOYMENT.md`. Preserve approval,
+writer drain, lock release, rollback protections and history. Installation success
+is separate from genuine fresh-market/IPC/continuity/readable-Parquet validation.
+No deployment, service restart, capture activation or next implementation is
+authorized by this handoff. Issues #4/#5/#8/#9 remain OPEN as checked 24 October.
+
+Provenance: original checkpoint recovered at the same `docs/CURRENT_STATUS.md`
+path from documentation commit `abdf203` (absent from main before this documentation PR), preserving
+its design/operations/evidence separation and updating stale priorities. No second
+status document was introduced; older operational/research reports stay intact.
