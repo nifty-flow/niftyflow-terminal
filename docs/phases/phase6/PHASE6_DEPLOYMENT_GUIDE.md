@@ -21,6 +21,14 @@
 
 ## Evidence rules (V1 defaults)
 
+**Units clarification (proposed V1 interpretation; strategy-owner approval pending):**
+the default analytical tick is 0.05 NIFTY points, independently of a verified
+exchange tick. Existing 10/30-tick aggregation bounds mean 0.50/1.50 points;
+they are not automatically rescaled from contract metadata. See the
+[analytical units and availability contract](../../V1_ANALYTICAL_UNITS_EVENT_CONTRACT.md)
+for current behavior, approval status and regression coverage; this is not proof
+of original design intent or a threshold change.
+
 1. Candidates come only from `current_qty > 0` active level lifecycles in `DEVELOPING` or `STRONG`, grouped **separately** by BID and ASK.
 2. Neighboring **distinct** price levels may merge when the next gap is <= 10 ticks (0.50 points at 0.05 tick size); a region's total width may not exceed 30 ticks (1.50 points). Prevents huge chain-merges.
 3. A `MAJOR_CANDIDATE` must have at least two separate contributing price levels, two *material* members each representing at least 10% of the region's observed displayed quantity, at least one STRONG level, and quantity-weighted level score >= 70.

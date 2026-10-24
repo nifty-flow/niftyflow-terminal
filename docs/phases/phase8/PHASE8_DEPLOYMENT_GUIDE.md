@@ -14,6 +14,16 @@ V1 independently checks: eligible complete Phase 7 checks; causal, fresh 1-minut
 
 There is **no standalone reward-to-risk gate** because Phase 7 does not output a validated target. Signal V1 is PAPER-ELIGIBILITY ONLY; it does not establish trading feasibility. Cost, slippage, strike selection, fills, stop fills, trade lifecycle and win/loss evaluation belong to later research and a separate explicit paper-fill model.
 
+**V1 interpretation proposed for strategy-owner approval:** current analytical
+units are 0.05 NIFTY points per tick, so 80-tick reference drift means 4.00 points
+and 2–300-tick invalidation separation means 0.10–15.00 points. Verified exchange
+ticks used by PaperPlan are separate. Signal does not bypass Setup's checks or
+restore events hidden by Feature: the default integrated Feature/Setup event-age
+upper bound is 10 seconds, despite Setup's independent 20-second bound. See the
+[V1 analytical units and event contract](../../V1_ANALYTICAL_UNITS_EVENT_CONTRACT.md).
+This records current behavior, not original design intent, calibrated limits or
+a strategy/configuration change.
+
 ## 2. Install on Oracle VPS
 
 Upload `NIFTYFlow_Phase8_PaperSignal_Overlay.zip` into `/home/ubuntu/` and back up the running Phase 7 application. Do NOT overwrite `.env` or your Parquet collection.

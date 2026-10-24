@@ -32,6 +32,17 @@ These are **V1 research hypotheses**, not validated strategies. They are deliber
 
 The invalidation is **a diagnostic structural reference**, not an order stop. `objective`, `reward_to_risk`, `trade_signal`, and `order` remain `null`. Phase 8 will have to define its own signal and risk criteria after replay validation.
 
+**V1 interpretation proposed for strategy-owner approval:** at the current 0.05
+analytical tick, region/event distances above are 4.00/5.00 NIFTY points; the
+invalidation buffer is 0.10 points and risk-distance bounds are 0.10–15.00 points.
+These analytical units are independent of verified exchange price increments.
+Setup's 20-second event-age check is a standalone upper bound measured from
+actual emission. Feature's default visibility ends after 10 seconds, so the
+normal integrated upper bound is the minimum: 10 seconds, inclusive. All other
+eligibility checks remain required. This clarifies existing behavior, not original
+design intent or approval to widen freshness. See the
+[V1 contract and boundary tests](../../V1_ANALYTICAL_UNITS_EVENT_CONTRACT.md).
+
 **Phase 6 UI truncation safeguard:** the existing 30-region display cap is unchanged. The Phase 6 source now also emits a complete, bounded `setup_candidate_regions` array (max 64 candidates) and a `setup_candidates_complete` flag. If this separate list becomes incomplete, Phase 7 refuses promotion instead of quietly ignoring hidden regions.
 
 **Causality:** Engine evaluates inputs in source-timestamp order. A price pattern is only eligible after its 1-minute candle closes. Candidate ID uses session date, pattern, and confirmation timestamp. Repeated packets for the same closed bar never increment the candidate counter twice. Next session resets IDs. Future or stale context cannot appear in earlier replay frames.
