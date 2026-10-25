@@ -1,5 +1,46 @@
 # Current verified checkpoint
 
+## 25 October 2026: active provenance implementation, not live capture
+
+Issue [#34](https://github.com/hashimm10/niftyflow-terminal/issues/34) is active.
+The approved source-only change adds default-disabled, bounded provenance hooks
+to the existing acquisition owner and an offline application-message / SDK /
+normalizer / Parquet comparator. See [implementation and verification](DEPTH_PROVENANCE_ISSUE34.md).
+No environment activation, deployment, restart, production access or live capture
+is authorized or performed. The normalizer, primary Parquet schema/writer, IPC,
+singleton lock and trading engines retain their existing contracts. Diagnostic
+errors/caps disarm only the observer; no historical exclusion is lifted.
+
+The earlier overhead review at `b917692` measured Windows added p99 0.501827 ms
+and cold peak RSS increases 14.184 / 13.125 MiB (Windows/Linux). A subsequently
+approved single startup-memory correction now extracts only the six normalizer
+definitions, retaining independent full-AST verification. Final frozen cold RSS
+passes: worst **4.211 MiB Windows / 4.500 MiB Linux**, with preparation included.
+The final decision remains **BLOCKED**: Windows added p99/p99.9 **2.065/2.467 ms**
+and watchdog disarm (494 retained sides); Linux added p99 **0.866 ms**. Targets
+remain 0.5/2 ms, 8 MiB and the 2 ms watchdog. Full regression and Linux offline
+acceptance pass. No further optimization, benchmark retry or code changes are
+authorized under this completed scope; preserve PR #38 disabled and unmerged.
+
+The source baseline is fetched `origin/main` `c88666d`; this task uses
+`feature/issue34-bounded-depth-provenance`. Final code SHA and Draft PR are tracked
+by Git/PR metadata. PRs #32 and #33 remain exploratory Drafts. Current VPS
+installed collector/SDK hashes, unit state and lock owner remain unverified.
+
+Dependent future milestones are **#35 -> #36 -> #37**, not missing engines:
+
+- [#35](https://github.com/hashimm10/niftyflow-terminal/issues/35): independent,
+  source-qualified 1m/5m research, gated on #34/#5 readiness. Preserve the unread
+  October 19-23 validation reserve and existing exclusions.
+- [#36](https://github.com/hashimm10/niftyflow-terminal/issues/36): first qualifying
+  paper setup using existing Setup/Signal/PaperPlan/UI, requiring #35 GO and #9
+  contract/cost provenance.
+- [#37](https://github.com/hashimm10/niftyflow-terminal/issues/37): prospective
+  paper validation after #36 and separate environmental approval.
+
+The checkpoint below preserves its original **24 October** evidence boundaries;
+its historical PR/production observations are not a fresh live health report.
+
 Evidence reviewed **24 October 2026 (IST)**. This is a dated handoff, not a live
 health report. Architecture is the design reference; this file is the current
 checkpoint; GitHub Issues remain the task tracker. No production access or new
@@ -83,7 +124,7 @@ results or silently rerun expensive jobs.
 ## Next Session - Start Here
 
 1. Read `AGENTS.md`, this checkpoint, the assigned Issue/brief, and only its relevant documents/tests. Verify local branch/SHA/dirty work, current main and PR states. Review/preserve any pending work before changing branches; never reset/clean/stash it automatically. The documentation publication branch includes main's #28/#29 additions; the former feature HEAD did not.
-2. **Immediate next task: read-only Issue #8 research design review** of the independent absorption report/protocol, census and source-quality reports. Propose one simple, causal combined-evidence LONG/SHORT opportunity using existing AMT, price action, absorption/exhaustion/continuation, liquidity and flow. Predeclare location, confirmation time, invalidation, quality exclusions, independent references and fixed sessions before comparisons. Do not add a generic engine, arbitrary confidence score, relax gates or start another replay. Request approval for a focused specification/implementation only when the measured evidence justifies it.
+2. **Immediate active task: Issue #34 provenance review and local verification.** Review the default-off diagnostic implementation and its measured overhead limitations before any separately authorized prospective capture. Do not activate it, deploy, restart services or inspect production under this source-only approval. Resolve source provenance and #5 readiness before #35; #36/#37 remain dependent future milestones. No new strategy audit or threshold change is implied.
 3. Decide what causal context coverage and independent controls are sufficient, how missing/stale/cumulative-state evidence excludes an episode, and how reviewed contract/prior-AMT evidence will be supplied. Whether/when to enable capture and durably retain live exports remains an operator decision; #30 alone is not a full-session journal. Entry/SL/TP research requires stronger opportunity evidence first.
 
 Relevant files: `backend/{event_engine,feature_engine,amt_context_engine,execution_context_engine,major_liquidity_engine,setup_engine,signal_engine,replay_engine,event_research,paper_contract,paper_plan,paper_plan_integration}.py`, `frontend/analyst-ui.js`, the linked reports/contracts, [Phase 9 guide](phases/phase9/PHASE9_GUIDE.md) and its [manifest](phases/phase9/PHASE9_MANIFEST.md). Inspect only the subset needed. Relevant regressions include `tests/event_research_test.py`, `event_availability_test.py`, `replay_receive_order_test.py`, engine tests and `paper_plan_ui_test.js`; focused checks precede broader suites.
