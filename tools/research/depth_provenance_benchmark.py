@@ -10,21 +10,16 @@ from datetime import timedelta
 from functools import lru_cache
 import gc
 import hashlib
-import importlib.metadata
 import json
 import os
 from pathlib import Path
 import platform
 import random
 import statistics
+import struct
 import sys
 import threading
 import time
-
-from collectors.depth_provenance import DepthProvenance
-from tests.depth_provenance_test import harness, packet, AT
-from tools.research.depth_provenance_compare import compare
-
 
 def distribution(values):
     values = sorted(values)
@@ -113,6 +108,10 @@ def instrument(observer, namespace):
 
 
 def run(output, samples=2000, pause_s=.01, *, profile=False):
+    import importlib.metadata
+    from collectors.depth_provenance import DepthProvenance
+    from tests.depth_provenance_test import harness, AT
+    from tools.research.depth_provenance_compare import compare
     if not 2 <= samples <= 6000 or samples%2 or not 0 <= pause_s <= .05:
         raise ValueError('Even sample count 2..6000 and bounded pause required')
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
@@ -218,12 +217,43 @@ def run(output, samples=2000, pause_s=.01, *, profile=False):
     return results
 
 
-def memory_pressure(output):
-    """Separate cold-start/full-queue RSS fixture; explicitly incomplete capture."""
+def _memory_packet(side='Bid', nonfinite=False):
+    values=[(100.+i*.1,2**32-1,2**32-2) for i in range(200)]
+    if nonfinite:values[-1]=(float('nan'),values[-1][1],values[-1][2])
+    raw=struct.pack('<hBBiI',3212,41 if side=='Bid'else 51,2,99,200)
+    raw+=b''.join(struct.pack('<dII',*row)for row in values)
+    return raw,dict(type=side,security_id=99,exchange_segment=2,
+                    depth=[dict(zip(('price','quantity','orders'),struct.unpack_from('<dII',raw,12+16*i)))
+                           for i in range(200)])
+
+
+def memory_pressure(output, payload='messages'):
+    """Fresh-process RSS including first diagnostic source import/preparation.
+
+    Ordinary collector dependencies load before baseline, without collector
+    configuration, authenticated instances or the AST-extracted test harness.
+    Source-compiling the diagnostic module also includes a cold bytecode-cache
+    miss. No RSS high-water reset, trimming or post-preparation baseline is used.
+    """
+    if payload not in ('messages','sides','nonfinite'):
+        raise ValueError('Unsupported memory fixture')
+    if 'collectors.depth_provenance' in sys.modules:
+        raise ValueError('Cold memory fixture requires a fresh process')
+    # These are existing primary collector dependencies, not diagnostic work.
+    import dhanhq, pandas, pyarrow
+    import importlib.util
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     gc.collect();before=process_memory()
+    path=Path('collectors/depth_provenance.py').resolve()
+    spec=importlib.util.spec_from_file_location('collectors.depth_provenance',path)
+    module=importlib.util.module_from_spec(spec)
+    sys.modules[spec.name]=module
+    code=compile(path.read_bytes(),str(path),'exec')
+    exec(code,module.__dict__)
+    del code
+    after_import=process_memory()
     entered,release=threading.Event(),threading.Event();observed=[]
-    observer=DepthProvenance(output/'diagnostic',99,enabled=True)
+    observer=module.DepthProvenance(output/'diagnostic',99,enabled=True)
     original=observer._write
     def write(stream,record,**kwargs):
         if record['kind']=='header':entered.set();release.wait(2)
@@ -234,17 +264,44 @@ def memory_pressure(output):
     try:
         observer.start()
         if not entered.wait(1):raise AssertionError('Memory fixture writer did not start')
-        started=process_memory();owner=object();raw=(packet()+packet('Ask'))*10
-        for i in range(33):observer.received(bytes(bytearray(raw)),owner)
+        started=process_memory();owner=object()
+        from datetime import datetime,timezone
+        at=datetime(2026,10,25,4,0,tzinfo=timezone.utc)
+        for i in range(33):
+            if payload=='messages':
+                raw=(_memory_packet()[0]+_memory_packet('Ask')[0])*10
+                observer.received(bytes(bytearray(raw)),owner)
+            else:
+                raw,update=_memory_packet('Bid'if i%2==0 else'Ask',payload=='nonfinite')
+                context=observer.received(raw,owner)
+                if not observer.active:break
+                began=observer.decode_start(context,len(raw))
+                token=observer.decoded(context,len(raw),update,0,began)
+                observer.normalizing(token,at,'NIFTY',99)
+                rows=[dict(market='NIFTY',snapshot_id=i+1,received_at=at,security_id=99,
+                           side=update['type'],level=j+1,**row)for j,row in enumerate(update['depth'])]
+                observer.normalized(token,rows)
+                observer.queue_start('depth_nifty',rows)
+                observer.queue_outcome('depth_nifty',rows,'ACCEPTED')
+            if not observer.active:break
         queued=process_memory();release.set()
         if not observer.close():raise AssertionError('Memory fixture worker did not close')
         ended=process_memory()
-        result=dict(schema=2,fixture='memory only: gated header, 32 unique 64240-byte messages, zero decoded sides',
-                    before=before,started=started,queued=queued,ended=ended,
+        result=dict(schema=3,fixture=payload,cold_diagnostic_source_import=True,
+                    baseline_before_all_diagnostic_preparation=True,
+                    before=before,after_import=after_import,started=started,queued=queued,ended=ended,
                     worker_max_rss=max(v['rss'] for v in observed),
                     extra_peak_rss=ended['peak_rss']-before['peak_rss'],
-                    extra_rss=max(started['rss'],queued['rss'],max(v['rss'] for v in observed))-before['rss'],
-                    slots=observer.high_water,held=observer.held,reason=observer.reason,output_bytes=observer.bytes_written)
+                    # Conservative bound also exposes earlier primary-import
+                    # peaks. It never subtracts or hides preparation allocations.
+                    extra_peak_rss_upper_bound=ended['peak_rss']-before['rss'],
+                    baseline_prior_peak_margin=before['peak_rss']-before['rss'],
+                    extra_rss=max(after_import['rss'],started['rss'],queued['rss'],max(v['rss'] for v in observed))-before['rss'],
+                    slots=observer.high_water,held=observer.held,sides=observer.sides,
+                    reason=observer.reason,error=observer.error,output_bytes=observer.bytes_written,
+                    runtime=sys.version,platform=platform.platform(),sdk=importlib.metadata.version('dhanhq'),
+                    diagnostic_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    benchmark_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
         (output/'memory.json').write_text(json.dumps(result,indent=2),encoding='utf-8');print(json.dumps(result))
         return result
     finally:release.set();observer.close()
@@ -257,8 +314,9 @@ if __name__=='__main__':
     parser.add_argument('--pause-s',type=float,default=.01)
     parser.add_argument('--profile',action='store_true',help='Intrusive costs, not acceptance')
     parser.add_argument('--memory-pressure',action='store_true',help='Separate cold/full-queue memory fixture')
+    parser.add_argument('--memory-payload',choices=('messages','sides','nonfinite'),default='messages')
     args=parser.parse_args()
     if args.memory_pressure:
-        memory_pressure(args.output_dir)
+        memory_pressure(args.output_dir,args.memory_payload)
     else:
         run(args.output_dir,args.samples,args.pause_s,profile=args.profile)

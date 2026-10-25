@@ -475,3 +475,139 @@ def test_paired_benchmark_has_equal_samples_and_bounded_primary_audit(tmp_path,m
     assert result['requested_not_retained']==4-result['retained_side_records']
     assert not result['capture_complete']  # manual end is not a session certificate
     assert result['memory']['before']['rss']>0
+
+
+NORMALIZER_ORDER=('safe_float','safe_int','json_safe','extract_dict','get_first','normalize_depth_response')
+
+
+def normalizer_fixture(order=NORMALIZER_ORDER,style='block'):
+    if style=='inline':return '\n'.join(f'def {name}(value=None): return value' for name in order)+'\n'
+    if style=='multiline':return '\n'.join(f'def {name}(\n    value=None,\n):\n    return value\n'for name in order)
+    indent='\t' if style=='tabs'else'    '
+    return '\n'.join(f'def {name}(value=None):\n{indent}return value\n'for name in order)
+
+
+@pytest.mark.parametrize('style',['block','inline','multiline','tabs','crlf','noise','nested'])
+def test_runtime_digest_matches_independent_reference(style):
+    from collectors.depth_provenance import runtime_normalizer_digest,normalizer_digest
+    source=normalizer_fixture(style=style)
+    if style=='crlf':source=source.replace('\n','\r\n')
+    if style=='noise':source='"""def safe_float(fake): pass\n"""\n# def safe_int(fake): pass\n'+source
+    if style=='nested':source=source.replace('    return value','    @wrapper\n    def inner():\n        return "def safe_int(fake): pass"\n    return value',1)
+    assert runtime_normalizer_digest(source)==normalizer_digest(source)
+
+
+def test_runtime_digest_current_source_order_and_body_changes():
+    from collectors.depth_provenance import runtime_normalizer_digest,normalizer_digest
+    source=Path('collectors/dhan_depth_collector.py').read_text(encoding='utf-8')
+    original=normalizer_digest(source)
+    assert runtime_normalizer_digest(source)==original
+    modified=source.replace('return float(value)','return float(value) + 1',1)
+    assert modified!=source
+    assert runtime_normalizer_digest(modified)==normalizer_digest(modified)!=original
+    ordered=normalizer_fixture();reversed_source=normalizer_fixture(tuple(reversed(NORMALIZER_ORDER)))
+    assert runtime_normalizer_digest(reversed_source)==normalizer_digest(reversed_source)
+    assert runtime_normalizer_digest(ordered)!=runtime_normalizer_digest(reversed_source)
+
+
+@pytest.mark.parametrize('change',[
+    lambda s:s.replace('def safe_float','@decorator\ndef safe_float',1),
+    lambda s:s.replace('def safe_float','async def safe_float',1),
+    lambda s:s+'\ndef safe_float(value): return value\n',
+    lambda s:s.replace('def safe_float','def safe_int',1),
+    lambda s:s.replace('def safe_float','@wrapper(\n    flag=True,\n)\ndef safe_float',1),
+    lambda s:s.replace('def safe_float','def renamed',1),
+    lambda s:s.replace('def safe_float(value=None):\n    return value',
+        'if enabled:\n    def safe_float(value=None):\n        return value',1),
+    lambda s:s+'\nclass Holder:\n    def safe_float(self): pass\n',
+    lambda s:s+'\nclass safe_float: pass\n',
+    lambda s:s+'\nsafe_float = replacement\n',
+    lambda s:s.replace('def safe_float(value=None):','def safe_float(:',1),
+    lambda s:s+'\n"""unterminated',
+])
+def test_runtime_digest_rejects_unsupported_or_ambiguous_definitions(change):
+    from collectors.depth_provenance import runtime_normalizer_digest
+    with pytest.raises(ValueError):runtime_normalizer_digest(change(normalizer_fixture()))
+
+
+def test_runtime_extraction_bounds_and_no_whole_module_ast(monkeypatch):
+    import collectors.depth_provenance as module
+    source=Path('collectors/dhan_depth_collector.py').read_text(encoding='utf-8')
+    expected=module.normalizer_digest(source)
+    original=module.ast.parse;lengths=[]
+    def small_only(fragment,*args,**kwargs):
+        lengths.append(len(fragment));assert len(fragment)<=module.FINGERPRINT_TEXT_CHARS
+        return original(fragment,*args,**kwargs)
+    def forbidden(*args):raise AssertionError('Runtime used full-module reference')
+    with monkeypatch.context() as patch:
+        patch.setattr(module.ast,'parse',small_only)
+        patch.setattr(module,'normalizer_tree',forbidden)
+        patch.setattr(module,'normalizer_digest',forbidden)
+        assert module.runtime_normalizer_digest(source)==expected
+    assert len(lengths)==6
+    assert module.normalizer_digest(source)==expected  # reference remains independent
+    with pytest.raises(ValueError):module.runtime_normalizer_digest('x'*(module.FINGERPRINT_SOURCE_BYTES+1))
+    huge=normalizer_fixture().replace('return value','return '+repr('x'*module.FINGERPRINT_TEXT_CHARS),1)
+    with pytest.raises(ValueError):module.runtime_normalizer_digest(huge)
+    tokens=normalizer_fixture().replace('return value','return '+('value+'*3000)+'value',1)
+    with pytest.raises(ValueError):module.runtime_normalizer_digest(tokens)
+
+
+def test_start_records_reference_digest_and_original_file_hashes(tmp_path):
+    import hashlib,inspect,importlib.metadata
+    import collectors.depth_provenance as module
+    observer=capture(tmp_path)
+    records=bundle(observer);header=records[0]
+    collector=Path('collectors/dhan_depth_collector.py').read_bytes()
+    assert header['normalizer_sha256']==module.normalizer_digest(collector.decode('utf-8'))
+    assert header['collector_sha256']==hashlib.sha256(collector).hexdigest()
+    assert header['diagnostic_sha256']==hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+    assert header['fulldepth_sha256']==hashlib.sha256(Path(inspect.getfile(FullDepth)).read_bytes()).hexdigest()
+    assert header['sdk_version']==importlib.metadata.version('dhanhq')
+
+
+def test_fingerprint_failure_never_arms_or_changes_primary(tmp_path,monkeypatch):
+    import collectors.depth_provenance as module
+    def fail(*args):raise ValueError('Invalid fingerprint')
+    monkeypatch.setattr(module,'runtime_normalizer_digest',fail)
+    observer=DepthProvenance(tmp_path/'failed',99,enabled=True)
+    with pytest.raises(ValueError):observer.start()
+    assert not observer.active and observer.thread is None and observer.used
+    assert not (observer.output_dir/'capture.jsonl').exists()
+    h=harness(observer)
+    try:
+        _,rows=step(h)
+        assert len(rows)==200 and len(h[4])==1
+    finally:h[1].loop.close()
+
+
+def test_start_bounds_source_read_before_parsing(tmp_path,monkeypatch):
+    import collectors.depth_provenance as module
+    (tmp_path/'dhan_depth_collector.py').write_bytes(b'x'*(module.FINGERPRINT_SOURCE_BYTES+1))
+    monkeypatch.setattr(module,'__file__',str(tmp_path/'depth_provenance.py'))
+    observer=DepthProvenance(tmp_path/'oversized',99,enabled=True)
+    with pytest.raises(ValueError):observer.start()
+    assert not observer.active and observer.thread is None
+
+
+def test_cold_memory_fixture_refuses_a_warm_diagnostic_module(tmp_path):
+    from tools.research.depth_provenance_benchmark import memory_pressure
+    with pytest.raises(ValueError,match='fresh process'):memory_pressure(tmp_path/'warm')
+    assert not (tmp_path/'warm').exists()
+
+
+@pytest.mark.parametrize('nonfinite',[False,True])
+def test_memory_fixture_vectors_match_real_sdk(nonfinite):
+    from tools.research.depth_provenance_benchmark import _memory_packet
+    raw,expected=_memory_packet(nonfinite=nonfinite)
+    h=harness()
+    try:
+        h[1].ws.recv=AsyncMock(return_value=raw)
+        actual=h[1].get_data()
+        assert actual['security_id']==expected['security_id']
+        assert actual['exchange_segment']==expected['exchange_segment']
+        assert actual['type']==expected['type']
+        assert all(equal([r['price'],r['quantity'],r['orders']],
+                         [e['price'],e['quantity'],e['orders']])for r,e in zip(actual['depth'],expected['depth']))
+        assert len(actual['depth'])==len(expected['depth'])==200
+    finally:h[1].loop.close()

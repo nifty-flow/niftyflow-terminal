@@ -81,7 +81,8 @@ Even a complete bundle does not certify a session or relax a source-quality mask
 
 The 4 MiB bound covers reserved payloads, not total process RSS. At initial PR
 publication the proposed 8 MiB extra-RSS acceptance target was unverified; the
-focused review below measures and exceeds it. This includes allocator/thread
+first focused review below exceeded it. The final approved memory correction
+below passes the memory gate but fails latency. Measurement includes allocator/thread
 and JSON workspace overhead. Diagnostic failure tests establish bounded held
 payload/output and primary-path continuity, not a real-time scheduling guarantee.
 
@@ -448,6 +449,137 @@ foreach tests/*test.js: node <file>
 9 suites passed
 ```
 
+## Final approved startup-memory correction and decision
+
+**BLOCKED.** The single approved memory optimization passes the local cold-RSS
+tests, but the frozen callback runs fail the unchanged latency requirements.
+Stop this implementation scope; no further optimization or retry is authorized.
+
+Only runtime fingerprint preparation changes. `runtime_normalizer_digest` streams
+tokens and AST-parses the six required, unconditional, undecorated top-level
+definitions in source order. It never executes source. The original
+`normalizer_tree` / `normalizer_digest` still parse the complete module and remain
+the independent offline reference used by the comparator. Current source yields
+the identical digest in both implementations:
+`68835c94ec3c714f70e29faab07e2e6f83de857a6bfe6730a27d8627b0ef9349`.
+Full collector/helper/SDK file hashes, instrument identity, decoder order, primary
+normalization, callback work and capture schema are preserved.
+
+Preparation fails closed on missing/duplicate/nested/conditional/async/decorated
+required definitions, unsupported module-level normalizer references/bindings,
+malformed selected definitions and tokenization errors. Resource guards limit
+collector source reads to 512 KiB (+one overflow byte), captured token text to
+16,384 characters and selected tokens to 4,096. These are startup-verification
+bounds, not strategy/source-quality changes. Preparation completes before arming;
+ordinary startup still never calls the arm API. No expensive check is deferred
+into a market-data callback or hidden ahead of the measurement baseline.
+
+### Frozen verification
+
+`reports/generated/issue34-final-memory-20261025/protocol.json` was frozen before
+acceptance measurements. On the same i7-14650HX host, Python 3.14.8 / SDK 2.2.0:
+one fresh-process memory run per case/platform, then one 2,000-pair callback run
+per platform, sequentially after all regression processes completed. Callback
+warmup (32 sides/arm), balanced DE/ED seed 340038 and 10 ms requested pause are
+unchanged. No acceptance run was repeated, profiled, selected away or retuned.
+Source hashes matched the frozen protocol before and after measurements.
+
+Cold RSS baseline follows only ordinary SDK/pandas/Arrow dependency loading and
+precedes **first diagnostic source import/compilation**, extraction, metadata,
+thread, queue and encoder work. No AST-derived test harness runs before this
+baseline. Diagnostic source is explicitly compiled to include a bytecode-cache
+miss. Process high-water counters are never reset or trimmed. Acceptance uses
+the conservative final peak minus initial **current RSS**; all six runs had zero
+prior high-water margin, so no earlier peak was subtracted or hidden.
+
+| Cold memory fixture | Windows extra peak MiB | Linux extra peak MiB | <=8 MiB |
+|---|---:|---:|---|
+| 32 distinct 64,240-byte application messages | 4.035156 | 3.750000 | PASS |
+| Messages + 16 SDK/normalized 200-level side vectors | 4.210938 | 4.312500 | PASS |
+| Same side vectors with nonfinite encoder fallback | 3.210938 | 4.500000 | PASS |
+
+Side inputs use independently unpacked SDK-width quantities/orders at uint32
+maxima; they do not share one integer object across every row. Fixtures are
+verified against the pinned SDK. The diagnostic header writer is gated for at
+most two seconds to fill capacity, then released. Every case reaches **32 held
+slots**, stops `DIAGNOSTIC_QUEUE_FULL`, drains to **zero held**, reports no worker
+error and stays within output/record bounds. These intentional cap-stop bundles
+are incomplete evidence. Actual RSS includes allocator/encoder work, rather than
+equating the four-MiB reservation with total process memory. Old/new peak deltas
+are not subtracted to manufacture a precise component saving; the new baseline
+is stricter and includes first diagnostic import/source compilation.
+
+### Callback failures
+
+Both modes process all 2,000 inputs, producing identical **400,000 primary rows
+per arm**, matching decoded updates, 1,000 WebSocket receives/arm and identical
+400-row Parquet audits. All retained WebSocket-to-SDK-to-normalizer records match.
+
+| Runtime | Matched active pairs / retained sides | Disabled median / p99 ms | Enabled median / p99 ms | Added p99 / p99.9 ms |
+|---|---|---|---|---|
+| Windows | 495 / 494 | 1.371700 / 3.151558 | 2.384900 / 3.799072 | **2.065246 / 2.467208** |
+| Linux | 2,000 / 2,000 | 0.666903 / 1.152276 | 1.090487 / 1.691890 | **0.865866 / 1.235675** |
+
+Limits remain added **p99 <=0.5 ms, p99.9 <=2 ms**, and the **2 ms per-hook
+watchdog**. Windows exceeds both percentile targets and stops
+`INFLIGHT_HOOK_BUDGET` on the 495th active pair: one active side is lost in-flight
+and 1,505 subsequent pairs run with diagnostics disarmed. Total requested sides
+not retained: **1,506**. Unreconciled message offsets and `capture_complete=false`
+are explicit. Both arms' full primary processing continues unchanged. The
+495-pair distribution includes the triggering pair and is censored by disarm;
+it does not certify a full 2,000-side enabled run.
+
+Linux retains all 2,000 sides with all offsets reconciled and no watchdog stop,
+but exceeds the p99 target. Manual closure still means `capture_complete=false`;
+it is not session/source certification. Added maxima: Windows 2.517300 ms, Linux
+1.461669 ms. Windows added median is 0.882000 ms; Linux 0.383460 ms.
+
+These measurements are worse than the earlier paced runs in both primary and
+enabled arms. Host/scheduling/allocator contributions were not isolated in this
+frozen run, and Windows thread-CPU readings remain coarse. No causal performance
+claim, noise exemption or revised target is justified. Both measured failures
+stand; no additional profile, benchmark retry or code adjustment follows.
+
+### Correctness and regression evidence
+
+Focused suite: **73 passed in 6.84s**, including independent full-AST conformance,
+CRLF/tabs/multiline/inline/nested formatting, body mutations, source order,
+decorators, duplicates including balanced duplicate/missing names, unsupported
+bindings, malformed/oversized source, bounded reads, no whole-module AST call in
+runtime, hash preservation and inert startup failure. The existing full-AST
+reference was not replaced with the extractor under test.
+
+```text
+.venv-unified/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=tmp/issue34-final-memory-win-tests
+948 passed, 6 skipped in 115.21s
+python -m pytest -q -p no:cacheprovider --basetemp=/tmp/nf34-final-memory-tests
+954 passed in 54.32s
+python tools/ops/unified_linux_verify.py
+PASS; broker_connections=0, terminal_drops=0, transport_gaps=0
+python -m tests.smoke_test
+PASS on Windows and Linux
+python -m compileall -q backend collectors tools
+exit 0 on Windows and Linux
+foreach tests/*test.js: node <file>
+9 suites passed
+```
+
+Acceptance commands (once for each of Windows and native-filesystem WSL Linux):
+
+```text
+python -m tools.research.depth_provenance_benchmark --output-dir <new-case-directory> --memory-pressure --memory-payload <messages|sides|nonfinite>
+python -m tools.research.depth_provenance_benchmark --output-dir <new-callback-directory> --samples 2000 --pause-s .01
+```
+
+Machine-readable results and `decision.json` are preserved under the ignored
+`reports/generated/issue34-final-memory-20261025/` root; Linux originals remain in
+the private native source copy. Diagnostic source SHA-256:
+`604e3fe1b1fb5fcf3c4d9a5ef09138740d503503c11252926b55a8fa91c02a14`;
+benchmark SHA-256:
+`c96d59ae3e93df94e4b9ef8cc53ae75106d628ae6f6fa419bc1f9f1de1966ea7`.
+No historical session or October 15 audit was rerun. Existing source exclusions,
+reserved data, collector ownership, SDK and production configuration are unchanged.
+
 ## Retention, rollback and decision
 
 No automatic deletion, rotation or background rearm is added. A prospective bundle
@@ -460,10 +592,10 @@ reconnect, primary flush, service action or history rewrite. Leave the partial
 bundle intact. Code rollback would revert this focused patch through the normal
 separately approved release workflow; no primary migration is required.
 
-**BLOCKED for prospective activation. Stop this bounded optimization scope.**
-The single encoder improvement is supported, but the unchanged Windows p99 and
-fresh-process RSS gates are not met. Resolving the startup fingerprint memory
-cost would be another correction; none is added under this one-change scope.
-Review this focused Draft update and measurements before assigning further work.
-Installed collector/SDK hashes and fresh sole-owner state remain unverified.
-There is no merge, deployment, restart, activation or historical qualification.
+**Final decision: BLOCKED. No further code changes under this scope.** The approved
+startup-memory correction passes the measured RSS gate; latency and full Windows
+capture requirements fail. Preserve this Draft with diagnostics disabled. Source
+rollback would revert only this approved startup path to `b917692`; no data/schema
+migration is needed. Installed collector/SDK hashes and sole-owner state remain
+unverified. No merge, deployment, restart, live activation or historical
+qualification is authorized or performed.

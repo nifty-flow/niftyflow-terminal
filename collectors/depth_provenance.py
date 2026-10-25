@@ -13,6 +13,7 @@ import base64
 import hashlib
 import importlib.metadata
 import inspect
+import io
 import json
 import math
 import os
@@ -20,11 +21,15 @@ from pathlib import Path
 import struct
 import threading
 import time
+import tokenize
 import uuid
 
 MIB = 1024 * 1024
 RESERVATION = 128 * 1024
 NORMALIZER_NAMES = {'safe_float', 'safe_int', 'json_safe', 'extract_dict', 'get_first', 'normalize_depth_response'}
+FINGERPRINT_SOURCE_BYTES = 512 * 1024
+FINGERPRINT_TEXT_CHARS = 16 * 1024
+FINGERPRINT_TOKENS = 4096
 STOP_REASONS = frozenset(('MANUAL_STOP', 'WINDOW_COMPLETE', 'CONTENTION', 'DIAGNOSTIC_QUEUE_FULL',
     'RECORD_CAP', 'RECONNECT', 'MESSAGE_SIZE_OR_TYPE', 'MESSAGE_BOUNDARY', 'MESSAGE_BOUNDARY_OR_IDENTITY',
     'MESSAGE_PACKET_CAP', 'BUFFER_ORIGIN_MISSING', 'UNRECONCILED_SIDE', 'SIDE_CAP', 'SDK_VECTOR_BOUNDARY',
@@ -65,6 +70,96 @@ def normalizer_tree(source):
 
 def normalizer_digest(source):
     return hashlib.sha256(ast.dump(normalizer_tree(source), include_attributes=False).encode()).hexdigest()
+
+
+def runtime_normalizer_digest(source):
+    """Bounded startup extraction; full-module AST reference above stays independent.
+
+    Only unconditional, undecorated top-level definitions are supported. Nested
+    definitions with required names and module-level references/rebindings are
+    ambiguous for this contract and fail closed. No source text is executed.
+    """
+    if type(source) is not str or len(source) > FINGERPRINT_SOURCE_BYTES:
+        raise ValueError('Normalizer source exceeds fingerprint bound')
+    nodes, seen = [], set()
+    capture = None
+    waiting = False
+    depth = chars = token_count = 0
+    statement_start, decorated, asynchronous = True, False, False
+    declaration = None
+
+    def finish():
+        nonlocal capture, waiting
+        fragment = tokenize.untokenize(capture)
+        parsed = ast.parse(fragment)
+        if (len(parsed.body) != 1 or not isinstance(parsed.body[0], ast.FunctionDef)
+                or parsed.body[0].name not in seen or parsed.body[0].decorator_list):
+            raise ValueError('Unsupported normalizer definition')
+        nodes.append(parsed.body[0])
+        capture, waiting = None, False
+
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            kind, text = tok.type, tok.string
+            if kind == tokenize.ERRORTOKEN:
+                raise ValueError('Unsupported source token')
+            if capture is not None and waiting:
+                if kind not in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT):
+                    finish()  # one-line suite, or invalid missing suite
+                elif kind == tokenize.INDENT:
+                    waiting = False
+            if kind == tokenize.DEDENT:
+                depth -= 1
+            if capture is not None:
+                chars += len(text)
+                token_count += 1
+                if chars > FINGERPRINT_TEXT_CHARS or token_count > FINGERPRINT_TOKENS:
+                    raise ValueError('Normalizer extraction exceeds fingerprint bound')
+                capture.append((kind, text))
+                if kind == tokenize.DEDENT and depth == 0:
+                    finish()
+                elif kind == tokenize.NEWLINE and depth == 0:
+                    waiting = True
+            if declaration is not None:
+                decl, level, has_decorator, is_async = declaration
+                declaration = None
+                if kind != tokenize.NAME:
+                    raise ValueError('Unsupported definition header')
+                if text in NORMALIZER_NAMES:
+                    if decl != 'def' or level or has_decorator or is_async or text in seen:
+                        raise ValueError('Ambiguous or unsupported normalizer definition')
+                    seen.add(text)
+                    capture = [(tokenize.NAME, 'def'), (kind, text)]
+                    chars += 3 + len(text)
+                    token_count += 2
+                if level == 0:
+                    decorated = False
+                continue
+            if kind == tokenize.INDENT:
+                depth += 1
+                statement_start = True
+            elif kind == tokenize.NEWLINE:
+                statement_start, asynchronous = True, False
+            elif kind not in (tokenize.NL, tokenize.COMMENT, tokenize.DEDENT, tokenize.ENDMARKER):
+                if kind == tokenize.NAME and text in ('def', 'class') and (statement_start or asynchronous):
+                    declaration = (text, depth, decorated if depth == 0 else False, asynchronous)
+                elif kind == tokenize.NAME and text == 'async' and statement_start:
+                    asynchronous = True
+                elif depth == 0 and statement_start and text == '@':
+                    decorated = True
+                elif depth == 0 and statement_start:
+                    decorated = False
+                if depth == 0 and capture is None and kind == tokenize.NAME and text in NORMALIZER_NAMES:
+                    raise ValueError('Unsupported module-level normalizer binding/reference')
+                statement_start = False
+        if capture is not None:
+            finish()
+        if declaration is not None or seen != NORMALIZER_NAMES or len(nodes) != len(NORMALIZER_NAMES):
+            raise ValueError('Normalizer source contract missing')
+    except (SyntaxError, tokenize.TokenError, ValueError):
+        raise ValueError('Missing, ambiguous, unsupported or oversized normalizer source') from None
+    tree = ast.Module(body=nodes, type_ignores=[])
+    return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
 
 
 def restore(value):
@@ -159,14 +254,17 @@ class DepthProvenance:
             raise ValueError('Diagnostics must stay outside primary data/log roots')
         target.mkdir(mode=0o700, parents=True, exist_ok=False)
         os.chmod(target, 0o700)
-        source_bytes = Path(__file__).with_name('dhan_depth_collector.py').read_bytes()
+        with Path(__file__).with_name('dhan_depth_collector.py').open('rb') as stream:
+            source_bytes = stream.read(FINGERPRINT_SOURCE_BYTES + 1)
+        if len(source_bytes) > FINGERPRINT_SOURCE_BYTES:
+            raise ValueError('Collector source exceeds fingerprint bound')
         source = source_bytes.decode('utf-8')
         from dhanhq import FullDepth
         sdk = Path(inspect.getfile(FullDepth))
         self.header = dict(kind='header', schema=1, run_id=self.run_id, instrument=self.security_id,
                            market='NIFTY', segment=2, visibility='APPLICATION_WEBSOCKET_NOT_EXCHANGE_WIRE',
                            limits=vars(self.limits), started_wall_ns=self.wall_clock(),
-                           normalizer_sha256=normalizer_digest(source),
+                           normalizer_sha256=runtime_normalizer_digest(source),
                            diagnostic_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                            collector_sha256=hashlib.sha256(source_bytes).hexdigest(), socket_epoch=1,
                            sdk_version=importlib.metadata.version('dhanhq'),

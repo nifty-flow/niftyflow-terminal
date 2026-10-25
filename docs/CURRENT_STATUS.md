@@ -11,11 +11,16 @@ is authorized or performed. The normalizer, primary Parquet schema/writer, IPC,
 singleton lock and trading engines retain their existing contracts. Diagnostic
 errors/caps disarm only the observer; no historical exclusion is lifted.
 
-The focused overhead review adds one redundant-encoder-scan correction and
-balanced offline measurements. Prospective activation remains **BLOCKED**:
-Windows added p99 is 0.501827 ms against 0.5 ms; fresh-process peak RSS increases
-14.184 MiB / 13.125 MiB (Windows/Linux) against 8 MiB. Stop this one-change scope;
-no second memory/fingerprinting correction or operational action is authorized.
+The earlier overhead review at `b917692` measured Windows added p99 0.501827 ms
+and cold peak RSS increases 14.184 / 13.125 MiB (Windows/Linux). A subsequently
+approved single startup-memory correction now extracts only the six normalizer
+definitions, retaining independent full-AST verification. Final frozen cold RSS
+passes: worst **4.211 MiB Windows / 4.500 MiB Linux**, with preparation included.
+The final decision remains **BLOCKED**: Windows added p99/p99.9 **2.065/2.467 ms**
+and watchdog disarm (494 retained sides); Linux added p99 **0.866 ms**. Targets
+remain 0.5/2 ms, 8 MiB and the 2 ms watchdog. Full regression and Linux offline
+acceptance pass. No further optimization, benchmark retry or code changes are
+authorized under this completed scope; preserve PR #38 disabled and unmerged.
 
 The source baseline is fetched `origin/main` `c88666d`; this task uses
 `feature/issue34-bounded-depth-provenance`. Final code SHA and Draft PR are tracked
