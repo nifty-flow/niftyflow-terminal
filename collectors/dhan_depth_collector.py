@@ -437,6 +437,51 @@ ERROR_LOCK = threading.Lock()
 
 SNAPSHOT_COUNTER = count(1)
 
+# Explicitly configured only after separate approval; no environment activation.
+DEPTH_PROVENANCE = None
+DEPTH_PROVENANCE_USED = False
+
+
+def arm_depth_provenance(output_dir=None, security_id=None, *, enabled=False, limits=None):
+    """One-shot passive observer; never called by normal collector startup."""
+    global DEPTH_PROVENANCE, DEPTH_PROVENANCE_USED
+    if not enabled:
+        return None
+    if DEPTH_PROVENANCE_USED:
+        raise ValueError('Depth provenance cannot be rearmed in this process')
+    DEPTH_PROVENANCE_USED = True
+    if __package__:
+        from .depth_provenance import DepthProvenance
+    else:
+        from depth_provenance import DepthProvenance
+    observer = DepthProvenance(output_dir, security_id, enabled=True, limits=limits,
+                               forbidden_roots=(DATA_ROOT, BASE_DIR / 'logs'))
+    observer.start()
+    DEPTH_PROVENANCE = observer
+    return observer
+
+
+def depth_provenance_call(method, *args):
+    """Diagnostic failures and timing overruns never alter primary processing."""
+    observer = globals().get('DEPTH_PROVENANCE')
+    if observer is None or not observer.active:
+        return None
+    began = time.monotonic_ns()
+    try:
+        return getattr(observer, method)(*args)
+    except Exception:
+        try:
+            observer.stop('HOOK_ERROR')
+        except Exception:
+            pass
+        return None
+    finally:
+        try:
+            if time.monotonic_ns() - began > observer.limits.hook_budget_ns:
+                observer.hook_over_budget()
+        except Exception:
+            pass
+
 
 # Session supervisor / feed lifecycle.
 SESSION_ACTIVE = threading.Event()
@@ -1762,25 +1807,48 @@ class SilentFullDepth(FullDepth):
         if not hasattr(self, "_remaining_data"):
             self._remaining_data = None
 
+        provenance = globals().get('DEPTH_PROVENANCE')
+        context = getattr(self, '_depth_provenance_frame', None) if provenance is not None else None
         if self._remaining_data:
             data = self._remaining_data
         else:
-            data = self.loop.run_until_complete(
-                asyncio.wait_for(
-                    self.ws.recv(),
-                    timeout=FEED_RECEIVE_TIMEOUT_SECONDS,
+            try:
+                data = self.loop.run_until_complete(
+                    asyncio.wait_for(
+                        self.ws.recv(),
+                        timeout=FEED_RECEIVE_TIMEOUT_SECONDS,
+                    )
                 )
-            )
+            except Exception:
+                if provenance is not None:
+                    depth_provenance_call('stop', 'FEED_ERROR')
+                raise
+            if provenance is not None:
+                if not hasattr(self, '_depth_provenance_owner'):
+                    self._depth_provenance_owner = object()
+                context = depth_provenance_call('received', data, self._depth_provenance_owner)
+                self._depth_provenance_frame = context
 
-        if UNIFIED_ACTIVE:
-            validate_depth_frame(data)
-        update = self.process_data(data)
+        began = depth_provenance_call('decode_start', context, len(data)) if provenance is not None else None
+        try:
+            if UNIFIED_ACTIVE:
+                validate_depth_frame(data)
+            update = self.process_data(data)
+        except Exception:
+            if provenance is not None:
+                depth_provenance_call('stop', 'DECODE_ERROR')
+            raise
 
         if not update:
             self._remaining_data = None
+            if provenance is not None:
+                depth_provenance_call('stop', 'DECODE_ERROR')
             return None
 
         self._remaining_data = update.pop("remaining_data", None)
+        if provenance is not None:
+            self._depth_provenance_packet = depth_provenance_call(
+                'decoded', context, len(data), update, len(self._remaining_data or b''), began)
 
         return update
 
@@ -3194,19 +3262,29 @@ def safe_queue_put(
     queue_name,
 ):
     try:
+        if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
+            depth_provenance_call('queue_start', queue_name, item)
         queue.put(
             item,
             timeout=2,
         )
+        if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
+            depth_provenance_call('queue_outcome', queue_name, item, 'ACCEPTED')
         if globals().get('OPERATIONS') is not None:
             with STATE_LOCK:
                 RECEIVED_ROWS[queue_name] = RECEIVED_ROWS.get(queue_name,0) + (len(item) if isinstance(item,list) else 1)
 
     except Full:
+        if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
+            depth_provenance_call('queue_outcome', queue_name, item, 'FULL')
         send_throttled_error(
             f"{queue_name}_queue_full",
             f"{queue_name} queue is full. Data may be dropped.",
         )
+    except Exception:
+        if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
+            depth_provenance_call('queue_outcome', queue_name, item, 'ERROR')
+        raise
 
 
 # ============================================================
@@ -3375,11 +3453,16 @@ def depth_collector(market):
                 if not is_trading_session(received_at):
                     continue
 
+                if market == 'NIFTY' and globals().get('DEPTH_PROVENANCE') is not None:
+                    depth_provenance_call('normalizing', getattr(depth_feed, '_depth_provenance_packet', None),
+                                          received_at, market, MARKETS[market]['futures_security_id'])
                 rows = normalize_depth_response(
                     response,
                     received_at,
                     market,
                 )
+                if market == 'NIFTY' and globals().get('DEPTH_PROVENANCE') is not None:
+                    depth_provenance_call('normalized', getattr(depth_feed, '_depth_provenance_packet', None), rows)
 
                 if rows:
                     note_feed_success(feed_key)
