@@ -429,3 +429,49 @@ def test_configure_default_off_and_no_process_rearm(tmp_path):
     observer.close()
     with pytest.raises(ValueError):ns['arm_depth_provenance'](tmp_path/'again',99,enabled=True)
     assert not (tmp_path/'again').exists()
+
+
+def test_finite_encoder_does_not_prescan_vectors(monkeypatch):
+    import io
+    import collectors.depth_provenance as module
+    def forbidden(*args):raise AssertionError('Unnecessary finite-vector scan')
+    monkeypatch.setattr(module.math,'isfinite',forbidden)
+    record=dict(kind='side',received_at=AT,normalized_header=None,
+                sdk_vector=((100.0,10,1),(100.0,0,0)),normalized_vector=((1,100.0,10,1),))
+    stream=io.BytesIO();observer=DepthProvenance()
+    assert observer._write(stream,record)
+    expected=dict(record,received_at=AT.isoformat())
+    assert stream.getvalue()==(json.dumps(expected,allow_nan=False,separators=(',',':'))+'\n').encode()
+    assert record['received_at'] is AT  # worker formatting does not mutate the snapshot
+
+
+@pytest.mark.parametrize('bits',['010000000000f87f','000000000000f07f','000000000000f0ff'])
+def test_encoder_fallback_preserves_exact_nonfinite_bits(bits):
+    import io
+    from collectors.depth_provenance import _json_value
+    number=struct.unpack('<d',bytes.fromhex(bits))[0]
+    record=dict(kind='side',received_at=AT,normalized_header=('NIFTY',1,AT,99,'Bid'),
+                sdk_vector=((number,0,1),),normalized_vector=((1,number,0,1),))
+    stream=io.BytesIO();observer=DepthProvenance()
+    assert observer._write(stream,record)
+    assert stream.getvalue()==(json.dumps(_json_value(record),allow_nan=False,separators=(',',':'))+'\n').encode()
+    restored=restore(json.loads(stream.getvalue()))
+    assert struct.pack('<d',restored['sdk_vector'][0][0]).hex()==bits
+
+
+def test_paired_benchmark_has_equal_samples_and_bounded_primary_audit(tmp_path,monkeypatch):
+    from tools.research import depth_provenance_benchmark as benchmark
+    # Correctness fixture only: OS preemption must not make the expected pair
+    # count random. Real benchmark commands keep the unchanged wall watchdog.
+    monkeypatch.setattr(benchmark,'time',SimpleNamespace(monotonic_ns=lambda:0,
+        perf_counter_ns=time.perf_counter_ns,thread_time_ns=time.thread_time_ns,sleep=time.sleep))
+    result=benchmark.run(tmp_path/'paired',samples=4,pause_s=0)
+    samples=json.loads((tmp_path/'paired/samples.json').read_text())['pairs']
+    assert sorted(p['order'] for p in samples)==['DE','DE','ED','ED']
+    assert result['disabled']['wall']['n']==result['enabled']['wall']['n']==4
+    assert result['rows_equal'] and result['updates_equal'] and result['audit_parquet_identical']
+    assert result['ws_receives_per_arm']=={'False':2,'True':2}
+    assert result['primary_rows_per_arm']==800 and result['audit_rows_per_arm']==400
+    assert result['requested_not_retained']==4-result['retained_side_records']
+    assert not result['capture_complete']  # manual end is not a session certificate
+    assert result['memory']['before']['rss']>0

@@ -393,20 +393,19 @@ class DepthProvenance:
                           payload_sha256=hashlib.sha256(record['payload']).hexdigest())
             del record['payload']
         elif record['kind'] == 'side':
-            # Avoid a Python recursive walk over every ordinary numeric cell.
-            # All other cells were type/size allowlisted on snapshot. Unusual
-            # nonfinite doubles take the explicit bit-preserving slow path.
-            vectors = (record['sdk_vector'], record.get('normalized_vector', ()))
-            if any(type(v) is float and not math.isfinite(v) for rows in vectors for row in rows if row is not None for v in row):
-                record = _json_value(record)
-            else:
-                record = dict(record)
-                record['received_at'] = record['received_at'].isoformat()
-                if record.get('normalized_header'):
-                    h = list(record['normalized_header'])
-                    h[2] = h[2].isoformat()
-                    record['normalized_header'] = h
-        encoded = (json.dumps(record, allow_nan=False, separators=(',', ':'))+'\n').encode()
+            record = dict(record)
+            record['received_at'] = record['received_at'].isoformat()
+            if record.get('normalized_header'):
+                h = list(record['normalized_header'])
+                h[2] = h[2].isoformat()
+                record['normalized_header'] = h
+        try:
+            # The JSON encoder already checks finite doubles. Avoid scanning
+            # both full vectors in Python while holding the writer thread's GIL.
+            encoded = (json.dumps(record, allow_nan=False, separators=(',', ':'))+'\n').encode()
+        except ValueError:
+            # Rare nonfinite values retain their exact bits, including NaNs.
+            encoded = (json.dumps(_json_value(record), allow_nan=False, separators=(',', ':'))+'\n').encode()
         reserve = 0 if terminal else 2048
         if len(encoded) > self.limits.record_bytes or self.bytes_written+len(encoded)+reserve > self.limits.output_bytes:
             self.stop('OUTPUT_CAP')

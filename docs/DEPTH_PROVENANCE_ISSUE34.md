@@ -79,8 +79,9 @@ missing footer, in-flight side loss or incomplete offsets cannot claim complete
 evidence. The comparator reconciles declared packet offsets and record counts.
 Even a complete bundle does not certify a session or relax a source-quality mask.
 
-The 4 MiB bound covers reserved payloads, not total process RSS. The proposed
-8 MiB extra-RSS acceptance target is **unverified**, including allocator/thread
+The 4 MiB bound covers reserved payloads, not total process RSS. At initial PR
+publication the proposed 8 MiB extra-RSS acceptance target was unverified; the
+focused review below measures and exceeds it. This includes allocator/thread
 and JSON workspace overhead. Diagnostic failure tests establish bounded held
 payload/output and primary-path continuity, not a real-time scheduling guarantee.
 
@@ -181,7 +182,7 @@ the native Linux source copy required Git metadata for an existing offline
 orchestration fixture. These were test-environment corrections, not relaxed
 assertions or production changes.
 
-### Final-source benchmark
+### Initial PR #38 benchmark (47d8e91)
 
 Intel Core i7-14650HX, 16 cores / 24 logical processors; Windows 11 build 26200
 and native-filesystem WSL2 Ubuntu / Linux 6.6.87.2 / glibc 2.39 on the same host.
@@ -240,7 +241,212 @@ Earlier development runs (1,000 sides at 1/10 ms and 200 at 50 ms) also stopped
 on the watchdog; their partial results are retained locally and are not passing
 evidence. No watchdog, strategy or quality-policy threshold was increased to
 obtain a complete capture. The final measurements supersede those source
-checkpoints, rather than retrying an unchanged benchmark until green.
+checkpoints, rather than retrying an unchanged benchmark until green. The focused
+review below supplies a better comparison design without erasing these failures.
+
+## Focused overhead review, 25 October 2026
+
+**One runtime correction only:** remove the redundant Python finite-value scan
+from the diagnostic writer's `_write`. JSON's existing `allow_nan=False` detects
+nonfinite doubles; on that exception the same bit-preserving conversion and
+encoding runs. Finite and nonfinite serialized bytes, caps and error isolation
+remain identical. No callback snapshot, metadata check, timestamp, lock, receive,
+queue or watchdog behavior is removed or relaxed. The benchmark/tests/report
+support this one correction, not another collector design.
+
+An alternating 2,000-iteration encoder microbenchmark using the complete old/new
+write functions and the same 200-level vectors found:
+
+| Runtime | Old median / p99 (us) | New median / p99 (us) | Redundant scan median (us) |
+|---|---|---|---:|
+| Linux | 194.286 / 291.717 | 142.094 / 188.076 | 55.657 |
+| Windows | 268.100 / 375.837 | 185.300 / 262.965 | 84.900 |
+
+These isolate encoding into a memory stream, not filesystem/acquisition latency.
+All finite and three nonfinite fixtures were byte-identical. Linux thread CPU
+medians were 197.205 -> 143.672 us. Windows thread CPU increments were quantized
+at 15.625 ms, so per-hook CPU readings there are not interpretable. The supported
+benefit is less writer CPU/GIL work, not a demonstrated elimination of all tails.
+
+### Measured costs and interpretation
+
+The unmodified observer's separate intrusive Linux profile captured 2,000 sides
+without watchdog disarm. Times below include profiling wrappers; nested costs
+must not be added as independent latency contributions.
+
+| Operation | Median / p99 wall time (us) |
+|---|---|
+| SDK vector copy | 38.185 / 78.011 |
+| Normalized vector copy | 45.239 / 88.213 |
+| Full decoded hook, including SDK copy/reservation | 57.091 / 112.674 |
+| Full normalized hook, including metadata validation/copy | 85.350 / 152.519 |
+| Receive hook, once per two-side message | 23.103 / 58.976 |
+| Decode-start bookkeeping | 5.400 / 16.387 |
+| Normalizing bookkeeping | 5.815 / 11.824 |
+| Queue-start bookkeeping | 3.232 / 7.060 |
+| Queue outcome/insertion | 10.263 / 33.235 |
+| Lock acquisition, 10,001 measured acquisitions | 1.229 / 5.135 |
+| Writer message | 72.918 / 289.789 |
+| Writer side, before correction | 255.266 / 446.352 |
+
+A separate direct scan of normalized identity fields took 22.226 us median on
+Linux. Those validations and immutable vector copies preserve provenance; no
+evidence justifies deleting them. The lock measurements do not show dominant
+contention in this paced fixture and do not certify a congested live process.
+The final intrusive profile recorded writer-side median/p99 199.415/372.000 us
+(thread CPU median 198.525 us), consistent with the isolated encoder improvement.
+Linux wall/CPU profiles were close; they do not demonstrate a large off-CPU/GIL
+wait in these runs. OS preemption versus GIL waiting cannot be distinguished
+from wall-minus-thread-CPU alone. The initial disarms have no contemporaneous
+per-hook CPU/GC trace, so their exact individual cause cannot be recovered.
+
+The old benchmark's retained primary dictionaries are a demonstrated artifact.
+An otherwise matched 2,000-pair old-observer profile retaining both primary
+streams grew RSS by 293,306,368 bytes (~280 MiB). The three longest disabled
+calls were 50.071 / 71.367 / 94.768 ms, with thread CPU 48.807 / 70.915 / 94.375 ms
+and generation-2 GC overlap 49.712 / 71.055 / 94.392 ms. These pauses were
+synchronous allocation/GC work, not simply scheduling delay. Their alignment
+with one arm also shows why fixed or strictly alternating order alone cannot
+isolate the observer. This experiment does not prove GC caused each original
+watchdog shutdown; no such retrospective attribution is made.
+
+### Revised comparison protocol
+
+Benchmark JSON is now schema 2 (offline tool only). Before/after runs use the
+same benchmark, SDK 2.2.0, Python 3.14.8 and i7-14650HX host, sequentially after
+regression checks. Parameters were fixed before final comparisons: 2,000 pairs,
+200 rows/side, 10 ms requested pause/pair, 32-side warmup in both arms outside
+capture, balanced DE/ED four-pair blocks with seed 340038. Receipt times are
+identical within a pair and generated outside timing. Both arms retain only
+the current rows, a 400-row writer audit and bounded timing/mock history.
+
+Every primary row/update is compared before release. Both arms' SDK receives
+are counted, and the existing writer verifies byte-identical 400-row Parquet
+audits after timing. This replaces retaining hundreds of thousands of rows;
+it does not claim full-stream Parquet comparison in this benchmark. Existing
+full writer/golden regressions and the initial full-stream benchmark remain
+separate evidence.
+
+Only matched pairs with an active observer at entry enter both latency
+distributions, including a triggering pair. After disarm, both arms continue
+primary processing but neither suffix enters that comparison. Requested/active/
+retained counts and unreconciled offsets expose loss; no rearm or retry is used.
+Profile mode is explicitly intrusive and excluded from acceptance measurements.
+Wall and thread CPU clocks bracket the same callback. RSS samples occur outside
+callback timing; cached Windows ctypes bindings avoid repeated sampler setup.
+Manual stop means `capture_complete=false` even if all requested sides match:
+this is a bounded synthetic experiment, not source/session certification.
+
+```text
+python -m tools.research.depth_provenance_benchmark --output-dir <new-directory> --samples 2000 --pause-s .01
+python -m tools.research.depth_provenance_benchmark --output-dir <new-profile-directory> --samples 2000 --pause-s .01 --profile
+python -m tools.research.depth_provenance_benchmark --output-dir <new-memory-directory> --memory-pressure
+```
+
+The memory command is a separate fresh-process fixture. It admits 32 distinct
+64,240-byte application messages while a diagnostic header write is gated for
+at most two seconds, then drains/stops explicitly. Zero SDK sides are decoded;
+this is intentionally incomplete memory evidence, not a latency/capture pass.
+Current and process high-water RSS include the writer/encoder. Warmed paired RSS
+alone cannot certify startup/full-queue memory. RSS is process-wide and includes
+allocator and benchmark state; it is not an exact live collector delta.
+
+### Final balanced results
+
+All four runs retained all 2,000 sides with every message offset reconciled,
+matching SDK/normalization, 400,000 identical primary rows/arm, 1,000 WebSocket
+receives/arm, matching updates and byte-identical 400-row Parquet audits. No
+worker error or watchdog disarm occurred. Manual stop leaves the bundle explicitly
+non-certifying. Old/new means the encoder at `47d8e91` versus the single correction;
+both use the same schema-2 benchmark (`a8e87b4684bd5be3c67a7eed6a3bd6750b5b8d8961f0991976d927571d8cfb19`).
+
+| Runtime / encoder / arm | Median / p99 / p99.9 / max (ms), n=2,000 |
+|---|---|
+| Linux old disabled | 0.261 / 0.549 / 0.702 / 0.760 |
+| Linux old enabled | 0.412 / 0.808 / 1.027 / 1.360 |
+| Linux new disabled | 0.256 / 0.455 / 0.599 / 1.232 |
+| Linux new enabled | 0.413 / 0.686 / 0.930 / 1.453 |
+| Windows old disabled | 0.381 / 0.715 / 0.874 / 1.092 |
+| Windows old enabled | 0.590 / 1.118 / 1.351 / 1.581 |
+| Windows new disabled | 0.381 / 0.761 / 1.012 / 1.501 |
+| Windows new enabled | 0.588 / 1.100 / 1.325 / 1.679 |
+
+| Paired enabled minus disabled | Median / p99 / p99.9 / max (ms) | Existing latency gate |
+|---|---|---|
+| Linux old | 0.155445 / 0.351472 / 0.503189 / 1.012060 | PASS in this fixture |
+| Linux new | 0.152281 / 0.317121 / 0.575995 / 1.069639 | PASS in this fixture |
+| Windows old | 0.218750 / 0.552145 / 0.805211 / 1.100000 | FAIL p99 |
+| Windows new | 0.220600 / **0.501827** / 0.992217 / 1.141900 | **FAIL p99**, even though close |
+
+Targets remain added p99 <=0.5 ms, p99.9 <=2 ms and per-hook watchdog 2 ms.
+No unchanged run was repeated to obtain passing tails. Version comparisons are
+sequential single runs; CPU frequency, scheduler/GIL effects and allocator state
+are not experimentally isolated across versions. Only the encoding microbenchmark
+demonstrates the localized speedup; the pipeline tail difference is not conclusive.
+Two thousand observations also provide weak p99.9 estimation and no burst/live
+IPC/freshness certification. These better measurements do not invalidate original
+failures or lift any source exclusions.
+
+Warmed final paired RSS increased by 692,224 sampled bytes / 73,728 process-peak
+bytes on Windows and 208,896 / 229,376 on Linux. The separate fresh-process
+pressure fixture is the relevant warning against treating those small deltas
+as a total memory bound:
+
+| Final memory-pressure fixture | Windows | Linux |
+|---|---:|---:|
+| Baseline process RSS (bytes) | 109,707,264 | 132,984,832 |
+| Maximum observed worker RSS (bytes) | 117,805,056 | 142,053,376 |
+| Process peak RSS after capture (bytes) | 124,579,840 | 146,747,392 |
+| Peak increase over fresh baseline | **14.184 MiB** | **13.125 MiB** |
+| Largest sampled current-RSS increase | 7.723 MiB | 8.648 MiB |
+| Held-record high water / final held | 32 / 0 | 32 / 0 |
+| Stop reason | DIAGNOSTIC_QUEUE_FULL | DIAGNOSTIC_QUEUE_FULL |
+| Diagnostic file bytes | 2,748,811 | 2,748,683 |
+
+No payload/output cap was exceeded. Actual RSS fails the proposed <=8 MiB
+additional-memory target; four-MiB reserved payload capacity is not a total-RSS
+claim. The isolated `normalizer_digest` probe (fresh process, SDK already imported,
+source text loaded before baseline, no writer thread) raised peak RSS by
+12,976,128 bytes on Windows and 11,599,872 on Linux, taking 26.756 / 29.777 ms.
+It constructs the whole collector AST to fingerprint selected functions. This is
+startup work, not synchronous callback work, and independently explains a large
+memory contribution. No second change to fingerprint construction is made.
+
+Reproducibility: final JSON/raw pairs/GC records are in ignored
+`reports/generated/issue34-overhead-review-20261025/windows-balanced-after/`,
+the private Windows `47d8e91` worktree's `reports/generated/issue34-balanced-before/`,
+and native Linux source copies' `reports/generated/issue34-overhead/{balanced-before,balanced-after}/`.
+Pressure results are in `windows-memory-after/` and `linux-memory-after/` alongside
+those roots. Original artifacts remain intact. These are synthetic data only.
+Windows checkout line endings change the old helper's raw file digest relative
+to Linux; the commit and normalizer contract are the same. Each JSON records its
+actual helper and benchmark digests; neither certifies an installed VPS artifact.
+
+Regression after the encoder correction: Windows **921 passed, 6 skipped**;
+Linux **927 passed**, Linux offline acceptance PASS, smoke/compileall PASS,
+and nine JavaScript suites PASS. New cases verify no finite prescan, exact
+nonfinite-bit/byte equivalence, immutable records and balanced benchmark/primary
+audit semantics. Existing cap/failure/default-off/SDK/writer/IPC tests remain.
+The final PR checks verify the publication revision; benchmark commands use real
+clocks, while the benchmark's small correctness fixture uses a fake watchdog
+clock to avoid scheduler-dependent assertions.
+
+Final full-suite commands (pinned environments, Python 3.14.8 / SDK 2.2.0):
+
+```text
+.venv-unified/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=tmp/issue34-overhead-final-win
+921 passed, 6 skipped in 53.12s
+python -m pytest -q -p no:cacheprovider --basetemp=/tmp/nf34-overhead-final-all
+927 passed in 48.87s
+python tools/ops/unified_linux_verify.py
+PASS; broker_connections=0, terminal_drops=0, transport_gaps=0
+python -m tests.smoke_test
+PASS on Windows and Linux
+python -m compileall -q backend collectors tools
+exit 0 on Windows and Linux
+foreach tests/*test.js: node <file>
+9 suites passed
+```
 
 ## Retention, rollback and decision
 
@@ -254,8 +460,10 @@ reconnect, primary flush, service action or history rewrite. Leave the partial
 bundle intact. Code rollback would revert this focused patch through the normal
 separately approved release workflow; no primary migration is required.
 
-**GO for Draft source review; BLOCKED for prospective activation.** Approval here
-covers implementation/local tests only. Performance acceptance, RSS, installed
-collector/SDK hashes and fresh sole-owner verification remain activation gates.
-The single next action is review this default-off Draft and its measured limits;
-no collection or strategy qualification follows automatically.
+**BLOCKED for prospective activation. Stop this bounded optimization scope.**
+The single encoder improvement is supported, but the unchanged Windows p99 and
+fresh-process RSS gates are not met. Resolving the startup fingerprint memory
+cost would be another correction; none is added under this one-change scope.
+Review this focused Draft update and measurements before assigning further work.
+Installed collector/SDK hashes and fresh sole-owner state remain unverified.
+There is no merge, deployment, restart, activation or historical qualification.

@@ -11,6 +11,12 @@ is authorized or performed. The normalizer, primary Parquet schema/writer, IPC,
 singleton lock and trading engines retain their existing contracts. Diagnostic
 errors/caps disarm only the observer; no historical exclusion is lifted.
 
+The focused overhead review adds one redundant-encoder-scan correction and
+balanced offline measurements. Prospective activation remains **BLOCKED**:
+Windows added p99 is 0.501827 ms against 0.5 ms; fresh-process peak RSS increases
+14.184 MiB / 13.125 MiB (Windows/Linux) against 8 MiB. Stop this one-change scope;
+no second memory/fingerprinting correction or operational action is authorized.
+
 The source baseline is fetched `origin/main` `c88666d`; this task uses
 `feature/issue34-bounded-depth-provenance`. Final code SHA and Draft PR are tracked
 by Git/PR metadata. PRs #32 and #33 remain exploratory Drafts. Current VPS
