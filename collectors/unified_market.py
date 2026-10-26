@@ -160,6 +160,21 @@ def source_timestamp(packet):
     return epoch*1000 if epoch > 0 else None
 
 
+def futures_ltt_raw_epoch(packet, security_id):
+    """Original SDK uint32 LTT, not a verified exchange instant.
+
+    Accept only a complete pinned-v2 NSE_FNO Full packet for the routed ID.
+    Zero is unavailable, as in source_timestamp; never infer from SDK LTT/receipt.
+    """
+    if not isinstance(packet, (bytes, bytearray)) or len(packet) != 162:
+        return None
+    code, size, segment, sid = struct.unpack_from('<BHBI', packet)
+    if (code, size, segment) != (8, 162, 2) or sid <= 0 or str(sid) != str(security_id):
+        return None
+    value = struct.unpack_from('<I', packet, 14)[0]
+    return value if value > 0 else None
+
+
 def validate_depth_frame(data):
     if not isinstance(data, (bytes, bytearray)) or not 12 <= len(data) <= 1024*1024:
         raise ValueError('Invalid depth frame size')
