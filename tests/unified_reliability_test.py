@@ -97,12 +97,14 @@ def test_upstream_status_invalidates_before_resume():
     assert len(emitted) == before
 
 
-def test_existing_normalizer_contracts_are_unchanged():
+def test_normalizer_contract_fingerprints():
+    # Option-chain fingerprint updated for documented flat best-quote fields.
+    # Depth/market fingerprints remain frozen; behavioral/schema tests are separate.
     import hashlib
     expected = {
         'normalize_depth_response':'3dfac17052d97deb0b1fee529b9949acbe0f837b14843b49b35d9b3fb09b7654',
         'normalize_market_response':'ddfcd4d9e6b1310a64a9079f822ab86666bfcc8d54ed0b01c4d0ffed1dc2cd38',
-        'normalize_option_chain':'028a58567749056998814e76f1ec4aa4ac4c71ea4e5a86951a4d7c943af8ebd9'}
+        'normalize_option_chain':'94711340ab0707a8df364e5521711c18390a8fb6e052319431e56283b3e82b73'}
     tree = ast.parse((ROOT/'collectors/dhan_depth_collector.py').read_text(encoding='utf-8'))
     actual = {n.name:hashlib.sha256(ast.dump(n, include_attributes=False).encode()).hexdigest()
               for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in expected}
