@@ -63,7 +63,7 @@ def reference_row(packet, at):
     target = SimpleNamespace(security_to_symbol={'13':'RELIANCE'}, prev_close={}, packet_count=0,
                              lock=threading.Lock(), buffer=[], last_flush=time.monotonic())
     ns['on_message'](target, None, packet)
-    return target.buffer[0]
+    return target.buffer[0] if target.buffer else None
 
 
 def test_equity_reference_schema_precision_and_session_reset(tmp_path):
