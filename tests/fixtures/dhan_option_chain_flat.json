@@ -1,0 +1,42 @@
+{
+  "status": "success",
+  "data": {
+    "last_price": 24512.35,
+    "oc": {
+      "24500.000000": {
+        "ce": {
+          "security_id": 900001,
+          "average_price": 151.25,
+          "last_price": 143.15,
+          "oi": 3500000,
+          "previous_close_price": 185.5,
+          "previous_oi": 3200000,
+          "previous_volume": 25000000,
+          "volume": 48000000,
+          "implied_volatility": 12.25,
+          "greeks": {"delta": 0.54, "gamma": 0.0014, "theta": -14.2, "vega": 11.8},
+          "top_bid_price": 143.1,
+          "top_bid_quantity": 150,
+          "top_ask_price": 143.3,
+          "top_ask_quantity": 225
+        },
+        "pe": {
+          "security_id": 900002,
+          "average_price": 139.75,
+          "last_price": 130.65,
+          "oi": 4100000,
+          "previous_close_price": 120.25,
+          "previous_oi": 3800000,
+          "previous_volume": 31000000,
+          "volume": 53000000,
+          "implied_volatility": 12.8,
+          "greeks": {"delta": -0.46, "gamma": 0.0013, "theta": -13.1, "vega": 11.9},
+          "top_bid_price": 130.55,
+          "top_bid_quantity": 300,
+          "top_ask_price": 130.75,
+          "top_ask_quantity": 375
+        }
+      }
+    }
+  }
+}

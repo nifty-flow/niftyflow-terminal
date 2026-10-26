@@ -3045,16 +3045,6 @@ def normalize_option_chain(
             {},
         )
 
-        ce_top = ce.get(
-            "top",
-            {},
-        )
-
-        pe_top = pe.get(
-            "top",
-            {},
-        )
-
         if not isinstance(
             ce_greeks,
             dict,
@@ -3066,18 +3056,6 @@ def normalize_option_chain(
             dict,
         ):
             pe_greeks = {}
-
-        if not isinstance(
-            ce_top,
-            dict,
-        ):
-            ce_top = {}
-
-        if not isinstance(
-            pe_top,
-            dict,
-        ):
-            pe_top = {}
 
         rows.append(
             {
@@ -3120,42 +3098,10 @@ def normalize_option_chain(
                 "ce_gamma": safe_float(ce_greeks.get("gamma")),
                 "ce_theta": safe_float(ce_greeks.get("theta")),
                 "ce_vega": safe_float(ce_greeks.get("vega")),
-                "ce_bid_price": safe_float(
-                    get_first(
-                        ce_top,
-                        [
-                            "buy_price",
-                            "bid_price",
-                        ],
-                    )
-                ),
-                "ce_bid_qty": safe_int(
-                    get_first(
-                        ce_top,
-                        [
-                            "buy_quantity",
-                            "bid_quantity",
-                        ],
-                    )
-                ),
-                "ce_ask_price": safe_float(
-                    get_first(
-                        ce_top,
-                        [
-                            "sell_price",
-                            "ask_price",
-                        ],
-                    )
-                ),
-                "ce_ask_qty": safe_int(
-                    get_first(
-                        ce_top,
-                        [
-                            "sell_quantity",
-                            "ask_quantity",
-                        ],
-                    )
-                ),
+                "ce_bid_price": safe_float(ce.get("top_bid_price")),
+                "ce_bid_qty": safe_int(ce.get("top_bid_quantity")),
+                "ce_ask_price": safe_float(ce.get("top_ask_price")),
+                "ce_ask_qty": safe_int(ce.get("top_ask_quantity")),
                 "ce_prev_close": safe_float(
                     get_first(
                         ce,
@@ -3199,42 +3145,10 @@ def normalize_option_chain(
                 "pe_gamma": safe_float(pe_greeks.get("gamma")),
                 "pe_theta": safe_float(pe_greeks.get("theta")),
                 "pe_vega": safe_float(pe_greeks.get("vega")),
-                "pe_bid_price": safe_float(
-                    get_first(
-                        pe_top,
-                        [
-                            "buy_price",
-                            "bid_price",
-                        ],
-                    )
-                ),
-                "pe_bid_qty": safe_int(
-                    get_first(
-                        pe_top,
-                        [
-                            "buy_quantity",
-                            "bid_quantity",
-                        ],
-                    )
-                ),
-                "pe_ask_price": safe_float(
-                    get_first(
-                        pe_top,
-                        [
-                            "sell_price",
-                            "ask_price",
-                        ],
-                    )
-                ),
-                "pe_ask_qty": safe_int(
-                    get_first(
-                        pe_top,
-                        [
-                            "sell_quantity",
-                            "ask_quantity",
-                        ],
-                    )
-                ),
+                "pe_bid_price": safe_float(pe.get("top_bid_price")),
+                "pe_bid_qty": safe_int(pe.get("top_bid_quantity")),
+                "pe_ask_price": safe_float(pe.get("top_ask_price")),
+                "pe_ask_qty": safe_int(pe.get("top_ask_quantity")),
                 "pe_prev_close": safe_float(
                     get_first(
                         pe,
