@@ -24,13 +24,13 @@ if __package__:
     from .session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from .unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
-                                validate_absolute_overrides, verify_runtime_layout)
+                                validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from .local_ipc import Publisher
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
-                                validate_absolute_overrides, verify_runtime_layout)
+                                validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from local_ipc import Publisher
 
 
@@ -1995,6 +1995,10 @@ def write_parquet_atomic(
     if dataframe.empty:
         return
 
+    if "ltt_raw_epoch" in dataframe.columns:
+        # Keep this optional provenance column integer even in all-null parts.
+        dataframe["ltt_raw_epoch"] = pd.array([row.get("ltt_raw_epoch") for row in rows], dtype="Int64")
+
     output_path.parent.mkdir(
         parents=True,
         exist_ok=True,
@@ -3530,6 +3534,7 @@ def combined_market_collector():
                     first_packets_logged += 1
 
                 source_ts_ms = None
+                ltt_raw_epoch = None
                 if UNIFIED_ACTIVE:
                     if isinstance(response, dict) and "_wire_packet" in response:
                         source_ts_ms = source_timestamp(response["_wire_packet"])
@@ -3545,6 +3550,9 @@ def combined_market_collector():
                         if EQUITY_QUOTES:
                             EQUITY_QUOTES.counters["unknown_packets"] += 1
                         continue
+                    if route == "futures":
+                        ltt_raw_epoch = futures_ltt_raw_epoch(
+                            response.get("_wire_packet"), response.get("security_id"))
                     response.pop("_wire_packet", None)
                 normalized = normalize_market_response(response, received_at)
                 if normalized is None:
@@ -3567,6 +3575,8 @@ def combined_market_collector():
                 if (route == "futures") if UNIFIED_ACTIVE else (security_id == str(MARKETS["NIFTY"]["futures_security_id"])):
                     if packet_type != "full data":
                         continue
+                    # Storage-only provenance: keep SDK payload/IPC and ltt intact.
+                    normalized["ltt_raw_epoch"] = ltt_raw_epoch
                     safe_queue_put(futures_queue, normalized, "futures")
                     note_feed_success(feed_key)
                     publish_local("futures", response, received_at, security_id, 2, source_ts_ms)

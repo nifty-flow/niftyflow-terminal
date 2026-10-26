@@ -45,7 +45,9 @@ def restore_current_session(amt_engine, futures_dir: Path, day: str,
     trade = TradeEngine()
     normalized_trades = []
     for ts, payload in items:
-        key = (ts, repr(sorted(payload.items())))
+        # Optional source provenance must not turn an old/new copy of the same
+        # observation into an additional trade during recovery.
+        key = (ts, repr(sorted((k, v) for k, v in payload.items() if k != "ltt_raw_epoch")))
         if key in seen:
             continue
         seen.add(key)

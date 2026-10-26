@@ -86,7 +86,7 @@ def test_p1_missing_heartbeat_and_slow_callback_fail_closed():
 
 def _run_market_session(sid, at=None):
     from tests.unified_golden_test import contracts, AT
-    from collectors.unified_market import source_timestamp
+    from collectors.unified_market import source_timestamp, futures_ltt_raw_epoch
     import struct
     mapping={str(sid+i):symbol for i,symbol in enumerate(SYMBOLS)}
     at=at or AT
@@ -110,7 +110,8 @@ def _run_market_session(sid, at=None):
         STOP_EVENT=stop, SESSION_STOP_EVENT=threading.Event(), SESSION_ACTIVE=active,
         logger=logging.getLogger('test'), time=time, now_ist=lambda:at, is_trading_session=lambda _:True,
         ensure_access_token_valid=Mock(), _register_feed=Mock(), _unregister_feed=Mock(), _token_rotated=lambda _:False,
-        source_timestamp=source_timestamp, market_route=market_route, EQUITY_WRITER=SimpleNamespace(put=Mock()),
+        source_timestamp=source_timestamp, futures_ltt_raw_epoch=futures_ltt_raw_epoch,
+        market_route=market_route, EQUITY_WRITER=SimpleNamespace(put=Mock()),
         publish_local=Mock(), safe_queue_put=Mock(), futures_queue='futures',spot_queue='spot',
         STATE_LOCK=threading.Lock(), STATE={},MARKET_STATE=defaultdict(dict),note_feed_success=Mock(),
         force_close_feed=Mock(), wait_feed_reconnect=Mock(), probe_token_after_feed_error=Mock(),send_throttled_error=Mock(),
