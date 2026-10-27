@@ -1,5 +1,16 @@
 # Current verified checkpoint
 
+## 28 October 2026: atomic-pair review corrections, source only
+
+Draft PR #42 retains atomic ASK commits and adds source-ID/segment checks before
+analytical IPC publication, plus live/strict zero-price-row validation parity.
+Mismatched or malformed primary side records remain preserved without schema
+changes. Existing controls reset analytical state; singleton acquisition and
+generation barriers remain intact. See the [correction evidence and legacy direct
+adapter limitation](ATOMIC_DEPTH_PAIRING_ISSUE34.md#28-october-focused-independent-review-corrections).
+This is Phase 2 source work, not a merge, deployment, live certification or
+historical requalification. The roadmap remains #34 -> #35 -> #36 -> #37.
+
 ## 27 October 2026: atomic BID/ASK reconstruction, source only
 
 The separately approved Issue [#34](https://github.com/hashimm10/niftyflow-terminal/issues/34)

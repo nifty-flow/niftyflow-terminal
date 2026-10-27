@@ -146,3 +146,110 @@ uses a real checkout and Python 3.14 with the full pinned requirements.
 Passing these checks establishes source behavior, not installed/live integrity
 or strategy eligibility. Git/PR metadata records the exact final source and CI
 result; no historical session has been certified.
+
+## 28 October: focused independent-review corrections
+
+The P1/P2 corrections retain the existing staging, ASK commit, generation
+barriers and acquisition owner. No strategy/quality threshold, primary schema,
+SDK artifact or historical file is changed.
+
+Before analytical depth publication, the collector now compares the actual
+SDK-decoded security ID and exchange segment with the configured subscription
+target. A mismatch emits an existing-schema RECONNECTING control with reason
+`depth_identity_mismatch` and observed/expected identity metadata. The mismatched
+side is never published as analytical depth. Pending/committed consumer state
+is invalidated through the existing control/reset path; fresh health and a
+fresh complete pair are required. No new source reconnect/retry is introduced.
+Correct packets use their checked source identity in the IPC envelope.
+
+Primary normalization/queue/writer processing remains intact for mismatched
+sides. In the unified collector only, `validate_depth_frame(check_identity=False)`
+retains structural length/code/row-count checks while deferring identity rejection
+to the analytical publication boundary. Thus structurally valid wrong-segment/ID
+observations remain decodable and persist with their original normalized values,
+including the original source security ID and receipt time. Previously the frame
+validator rejected wrong-segment observations before primary storage. Its default
+`check_identity=True` behavior is unchanged for standalone callers. The existing
+Parquet schema has no exchange-segment column; decoded segment identity is
+retained in the existing mismatch control metadata, not invented as a new column.
+
+IPC and OrderBookEngine reject zero-price rows carrying any nonzero quantity or
+orders before staging, committing or invoking downstream analytical engines.
+All-zero padding remains valid. Strict replay checks zero-row orders before
+integer conversion, so fractional nonzero orders cannot be truncated into valid
+padding. Original side data and primary persistence remain unchanged.
+
+Synthetic regressions cover mismatched BID/ASK IDs and segments at initialization,
+steady delivery, error reconnect and token rotation; invalid sides never form an
+analytical pair. Independent normalizer/writer comparisons check original source
+rows, IDs, timestamps and Parquet schemas. Malformed-row tests compare actual live
+callbacks/IPC with strict archive reading and verify no Feature/Liquidity/Event
+update. Other cases retain valid padding and structural truncation rejection.
+
+The initial reproduction command, before source corrections, was:
+
+```text
+python -m pytest -q -p no:cacheprovider tests/atomic_depth_validation_test.py
+```
+
+It returned **24 failed / 1 passed in 13.98s**, reproducing both findings while
+confirming legitimate padding already worked. The test file subsequently gained
+fractional-order, primary-preservation and structural-validation cases.
+
+Final Windows verification uses Python 3.14.8 and the existing isolated SDK 2.2.0
+without altering the installed environment:
+
+```powershell
+$env:PYTHONPATH = (Join-Path (Get-Location) 'tmp/issue34-sdk')
+$env:PYTHONDONTWRITEBYTECODE = '1'
+python -m pip check
+python -m pytest -q -p no:cacheprovider tests/atomic_depth_validation_test.py tests/atomic_depth_pair_test.py tests/atomic_depth_generation_test.py tests/atomic_depth_replay_test.py tests/unified_ipc_test.py tests/depth_callback_test.py tests/replay_depth_reader_test.py tests/replay_receive_order_test.py tests/phase10_4_replay_test.py tests/phase10_4_1_test.py tests/unified_golden_test.py tests/unified_reliability_test.py tests/unified_sdk_test.py
+python -m pytest -q -p no:cacheprovider
+python -m compileall -q backend collectors tools
+python -m tests.smoke_test
+$jsFailures = 0
+Get-ChildItem tests -Filter '*test.js' | ForEach-Object { node $_.FullName; if ($LASTEXITCODE -ne 0) { $jsFailures++ } }
+```
+
+Results: dependency check **No broken requirements found**; focused **172 passed,
+2 platform skips in 21.49s**; final full suite **1,161 passed, 6 skipped,
+2 subtests passed in 75.76s**; compilation exit **0**; smoke **PASS**; all **nine**
+JavaScript suites passed (`$jsFailures = 0`). The focused run exposed four pandas
+fixture dtype warnings; an explicit fixture cast removed them before the final
+full run, which passed without those warnings. All **36** correction cases pass.
+
+The isolated native-filesystem WSL Ubuntu run used Python 3.12.3, SDK 2.2.0 and
+`requirements-unified-dev.txt`. Its command is the focused command above without
+`tests/unified_reliability_test.py` (the existing full-AST fingerprints target
+Python 3.14), plus these real Linux IPC regressions:
+
+```text
+tests/ipc_acceptance_incident_test.py tests/ipc_burst_test.py tests/ipc_end_to_end_test.py tests/ipc_load_acceptance_test.py
+```
+
+The existing Linux verifier, smoke and compilation commands are:
+
+```text
+python tools/ops/unified_linux_verify.py
+python -m tests.smoke_test
+python -m compileall -q backend collectors tools
+```
+
+Linux returned **211 passed in 33.88s**, with no skips; all ten verifier checks,
+smoke and compilation passed. Broker imports/connections were **0/0**; stable
+delivery terminal drops/transport gaps were **0/0**. The deliberate disconnect
+remains explicitly `PARTIAL_ACROSS_FORCED_DISCONNECT`; installed/live continuity
+is unverified. The initial concurrent local attempts are retained, not counted
+as passing: Windows returned
+1,159 passed / 2 failed / 6 skipped after two `MemoryError`s reading collector
+source in fixtures; WSL ended before a pytest summary. Serial runs completed
+successfully without source changes to accommodate those resource failures.
+
+The legacy direct Dhan adapter remains outside this correction. It discards the
+reset callback and does not provide the unified-local generation-control contract;
+these source corrections do not certify its reset/continuity behavior.
+
+Final correction verification and exact CI identity are recorded below and in
+Draft PR #42. This remains Phase 2 (#34), followed by #35 -> #36 -> #37; no merge,
+deployment, production inspection, restart, live capture or historical research
+is authorized or performed by this correction.

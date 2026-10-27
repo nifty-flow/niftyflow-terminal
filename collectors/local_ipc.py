@@ -444,6 +444,8 @@ class Subscriber:
             if not all(isinstance(r, dict) and all(isinstance(r.get(k), (int, float)) and math.isfinite(r[k]) and r[k] >= 0
                        for k in ('price', 'quantity', 'orders')) for r in rows):
                 raise ValueError('Invalid IPC depth values')
+            if any(round(r['price'], 2) == 0 and (r['quantity'] != 0 or r['orders'] != 0) for r in rows):
+                raise ValueError('Invalid zero-price IPC depth row')
             if not any(r['price'] > 0 and r['quantity'] > 0 for r in rows):
                 raise ValueError('Empty IPC book side')
             prices = [round(r['price'], 2) for r in rows if r['price'] > 0]

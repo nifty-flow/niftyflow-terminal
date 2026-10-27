@@ -412,7 +412,7 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter, *, strict=Fa
                 except (TypeError, ValueError):
                     continue
                 if strict and px == 0:
-                    if qty != 0 or orders != 0:
+                    if qty != 0 or float(orders_raw) != 0:
                         raise ValueError("Invalid zero-price depth row")
                     continue  # Keep the packet boundary, including empty sides.
                 if strict and px in packet["levels"]:

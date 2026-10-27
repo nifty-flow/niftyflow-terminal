@@ -96,6 +96,8 @@ class OrderBookEngine:
                     if price is None or qty is None or orders is None or min(price, qty, orders) < 0:
                         raise ValueError("Invalid depth row values")
                     px = round(price, 2)
+                    if px == 0 and (qty != 0 or orders != 0):
+                        raise ValueError("Invalid zero-price depth row")
                     if px > 0 and px in parsed:
                         raise ValueError("Duplicate positive depth price")
                     parsed[px] = Level(px, int(qty), int(orders))

@@ -24,17 +24,17 @@ from tests.unified_golden_test import AT, contracts
 from tests.unified_reliability_test import definitions
 
 
-def wire(code, marker):
+def wire(code, marker, *, security_id=99, segment=2):
     sign = -1 if code == 41 else 1
     best = 100 if code == 41 else 101
     body = b''.join(struct.pack('<dII', best+sign*i*.01, marker, i+1) for i in range(200))
-    return struct.pack('<hBBiI', len(body)+12, code, 2, 99, 200)+body
+    return struct.pack('<hBBiI', len(body)+12, code, segment, security_id, 200)+body
 
 
 B1, A1, B2, A2 = wire(41, 1001), wire(51, 2001), wire(41, 1002), wire(51, 2002)
 
 
-def session(messages, *, rotate=False, baseline_source=None):
+def session(messages, *, rotate=False, baseline_source=None, publish_observer=None):
     ns = contracts()
     definitions({'SilentFullDepth'}, dict_ns := dict(FullDepth=FullDepth, UNIFIED_ACTIVE=True,
         validate_depth_frame=validate_depth_frame, asyncio=asyncio,
@@ -48,7 +48,9 @@ def session(messages, *, rotate=False, baseline_source=None):
     # Stacked messages contain several packets but exactly one recv.
     expected_packets = sum(len(m)//len(B1) for s in messages for m in s if isinstance(m, bytes)) - int(rotate)
     def factory(*args):
-        assert len(feeds) < len(messages), 'Unexpected collector reconnect'
+        if len(feeds) >= len(messages):
+            stop.set()
+            raise AssertionError('Unexpected collector reconnect')
         feed = object.__new__(feed_type)
         feed.depth_level = 200
         feed.loop = asyncio.new_event_loop()
@@ -71,9 +73,13 @@ def session(messages, *, rotate=False, baseline_source=None):
         feeds.append(feed)
         return feed
     checks = count()
+    def publish(*args):
+        published.append(deepcopy(args))
+        if publish_observer is not None:
+            publish_observer(*args)
     ns.update(SilentFullDepth=factory, UNIFIED_ACTIVE=True, DEPTH_PROVENANCE=None,
         STOP_EVENT=stop, SESSION_STOP_EVENT=threading.Event(), SESSION_ACTIVE=active,
-        FUTURES_EXCHANGE_SEGMENT='NSE_FNO', time=SimpleNamespace(monotonic=lambda:0),
+        FUTURES_EXCHANGE_SEGMENT=2, time=SimpleNamespace(monotonic=lambda:0),
         logger=Mock(), contextlib=contextlib, io=io, ensure_access_token_valid=Mock(),
         TOKEN_LOCK=threading.Lock(), DHAN_ACCESS_TOKEN='SYNTHETIC-UNUSED', TOKEN_GENERATION=1,
         CLIENT_ID='SYNTHETIC-UNUSED', DhanContext=Mock(), _register_feed=Mock(),
@@ -83,7 +89,7 @@ def session(messages, *, rotate=False, baseline_source=None):
         is_trading_session=lambda _: True, inspect_depth_packet=lambda _: (True, True),
         evaluate_depth_integrity=lambda *args: False, note_feed_success=Mock(),
         safe_queue_put=lambda q, rows, label: outputs.append(deepcopy(rows)), depth_queue=object(),
-        publish_local=lambda *args: published.append(deepcopy(args)),
+        publish_local=publish,
         STATE_LOCK=threading.Lock(), STATE={'depth_snapshots':0},
         MARKET_STATE={'NIFTY':{'depth_snapshots':0}}, safe_error=str,
         probe_token_after_feed_error=Mock(return_value=False), send_throttled_error=Mock(),
