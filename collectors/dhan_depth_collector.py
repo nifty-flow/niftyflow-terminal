@@ -3281,6 +3281,10 @@ def depth_collector(market):
 
             logger.info("%s depth WebSocket instrument: %s", market, instruments)
 
+            # An ordered existing-contract barrier precedes every new depth
+            # generation, including token rotation (which bypasses retry handling).
+            publish_local("control", {"state": "RECONNECTING", "feed": feed_key,
+                                      "reason": "depth_generation_start"}, now_ist())
             _register_feed(feed_key, depth_feed)
 
             with contextlib.redirect_stdout(io.StringIO()):

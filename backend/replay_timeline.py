@@ -21,10 +21,11 @@ from .paper_plan_integration import PaperPlanIntegration
 from .replay_engine import (
     ReplayConfig, ReplayEngineV1, build_config_from_args, merge_records,
     dataframe_records, list_parquet_files, normalize_futures_packet,
+    depth_reconstruction_identity,
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1"
+CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1"
 
 
 def _json_pack(payload: Mapping[str, Any]) -> bytes:
@@ -293,11 +294,13 @@ class ReplayTimelineBuilderV1:
         progress_callback: Optional[Any] = None,
     ) -> Dict[str, Any]:
         clock_start = time.monotonic()
+        reconstruction = depth_reconstruction_identity(config)
         if self.cache_path.exists():
             existing = ReplayCache.open(self.cache_path)
             try:
                 meta = existing.meta()
                 if (meta.get('cache_version') != CACHE_VERSION or
+                    meta.get('depth_reconstruction') != reconstruction or
                     meta.get('paper_plan_compatibility') != self.paper_plans.compatibility()):
                     raise ValueError('Incompatible cache preserved; select a new cache path for explicit preparation')
             finally:
@@ -486,6 +489,9 @@ class ReplayTimelineBuilderV1:
         }
         meta = {
             "cache_version": CACHE_VERSION,
+            "depth_reconstruction": reconstruction,
+            "source_continuity": manifest.get("source_continuity", "UNKNOWN"),
+            "source_qualified": False,
             "paper_plan_compatibility": self.paper_plans.compatibility(),
             "build_profile": {"prior_seed_seconds": seed_seconds,
                 "engine_and_frames_seconds": replay_seconds,

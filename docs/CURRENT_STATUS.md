@@ -1,5 +1,23 @@
 # Current verified checkpoint
 
+## 27 October 2026: atomic BID/ASK reconstruction, source only
+
+The separately approved Issue [#34](https://github.com/hashimm10/niftyflow-terminal/issues/34)
+implementation stages BID and commits a two-sided book only at corresponding
+ASK availability. Existing IPC controls provide generation barriers, including
+token rotation; startup validates side order before retaining a complete pair.
+Strict replay requires an explicit continuity assertion and has a distinct cache
+identity. See [behavior, compatibility and qualification limits](ATOMIC_DEPTH_PAIRING_ISSUE34.md).
+Baseline main is `567fb4ed976de195102632a0dca9d9eef4e3bb2b`; the focused branch/PR
+records the implementation SHA and verification. This is not deployment or
+live-session certification. Primary side rows/schema and historical files are
+unchanged; Issues #5/#34/#35 exclusions remain binding.
+
+The older checkpoints below retain their original dates. GitHub now reports
+PR #38 merged; that does not authorize its performance-blocked diagnostic
+activation. This task performs no production inspection, deployment, service
+restart, capture activation or historical strategy research.
+
 ## 25 October 2026: active provenance implementation, not live capture
 
 Issue [#34](https://github.com/hashimm10/niftyflow-terminal/issues/34) is active.
