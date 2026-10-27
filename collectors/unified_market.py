@@ -175,7 +175,13 @@ def futures_ltt_raw_epoch(packet, security_id):
     return value if value > 0 else None
 
 
-def validate_depth_frame(data):
+def validate_depth_frame(data, *, check_identity=True):
+    """Validate framing; acquisition preserves evidence before IPC rejection.
+
+    The default retains the existing futures-only boundary. The acquisition
+    caller may preserve structurally decodable wrong-identity observations in
+    primary storage and invalidate analytical IPC using the decoded identity.
+    """
     if not isinstance(data, (bytes, bytearray)) or not 12 <= len(data) <= 1024*1024:
         raise ValueError('Invalid depth frame size')
     offset = 0
@@ -184,7 +190,8 @@ def validate_depth_frame(data):
         size, code, segment, sid, rows = struct.unpack_from('<hBBiI', data, offset)
         if size < 12 or offset+size > len(data): raise ValueError('Invalid depth packet length')
         if code in {41, 51}:
-            if segment != 2 or sid <= 0 or not 1 <= rows <= 200 or size != 12+rows*16:
+            if (not 1 <= rows <= 200 or size != 12+rows*16 or
+                    (check_identity and (segment != 2 or sid <= 0))):
                 raise ValueError('Invalid futures depth observation boundary')
         elif code != 50:
             raise ValueError('Unknown depth response code')

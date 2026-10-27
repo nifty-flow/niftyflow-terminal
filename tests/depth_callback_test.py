@@ -66,8 +66,7 @@ def seed_expiry_burst(ns, ts, count=2000):
         assert ns['event_engine'].on_flow(dict(timestamp_ms=observed, direction='BUY',
             price=25000.05, volume=75, quantity_confidence='HIGH',
             quantity_class='SINGLE_TRADE_CONSISTENT', ltp=25000.05), book) == []
-    # A fresh ask arrives after the old bid has expired; no incomplete pair is emitted.
-    ns['on_depth']('ask', rows('ask'), ts+2500)
+    # The next atomic pair triggers expiry only at ASK availability.
     ns['broadcast_counts'].clear()
     return ts+2501
 
@@ -92,6 +91,8 @@ def test_expiry_batch_preserves_every_event_and_final_features():
     for ns in (old, new):
         end = seed_expiry_burst(ns, ts)
         ns['on_depth']('bid', rows('bid'), end)
+        assert ns['event_engine'].pending
+        ns['on_depth']('ask', rows('ask'), end+1)
         assert not ns['event_engine'].pending
         assert len(ns['ui_events']) == 2000
         assert len(ns['event_history']) == 100  # Existing production retention cap.
@@ -192,6 +193,7 @@ def benchmark():
         end = seed_expiry_burst(ns, ts)
         began = time.perf_counter()
         ns['on_depth']('bid', rows('bid'), end)
+        ns['on_depth']('ask', rows('ask'), end+1)
         results.append(dict(version=label, callback_ms=(time.perf_counter()-began)*1000,
             events=len(ns['ui_events']), snapshots=ns['broadcast_counts']['market_state']))
     print(json.dumps(results, indent=2))

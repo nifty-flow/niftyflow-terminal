@@ -321,6 +321,7 @@ class Subscriber:
         self.epoch = None
         self.sequence = None
         self.sides = {}
+        self.pending_depth_bid = None
         self.ready = False
         self.freshness = {}
         self.bootstrap = {}
@@ -338,6 +339,7 @@ class Subscriber:
 
     def _reset(self, reason):
         self.ready = False; self.sides.clear(); self.freshness.clear(); self.bootstrap.clear(); self.identities.clear()
+        self.pending_depth_bid = None
         if reason != 'stream_stale':
             self.upstream_state = 'RECOVERING'
             self.upstream_ts = None
@@ -442,22 +444,46 @@ class Subscriber:
             if not all(isinstance(r, dict) and all(isinstance(r.get(k), (int, float)) and math.isfinite(r[k]) and r[k] >= 0
                        for k in ('price', 'quantity', 'orders')) for r in rows):
                 raise ValueError('Invalid IPC depth values')
+            if any(round(r['price'], 2) == 0 and (r['quantity'] != 0 or r['orders'] != 0) for r in rows):
+                raise ValueError('Invalid zero-price IPC depth row')
             if not any(r['price'] > 0 and r['quantity'] > 0 for r in rows):
                 raise ValueError('Empty IPC book side')
+            prices = [round(r['price'], 2) for r in rows if r['price'] > 0]
+            if len(prices) != len(set(prices)):
+                raise ValueError('Duplicate positive IPC depth price')
         elif stream in {'futures', 'spot'}:
             try: price = float(payload.get('LTP', payload.get('ltp')))
             except (ValueError, TypeError): raise ValueError('Invalid IPC price')
             if not math.isfinite(price) or price <= 0: raise ValueError('Invalid IPC price')
+        complete_pair = None
+        if stream == 'depth':
+            if payload['side'] == 'bid':
+                if self.pending_depth_bid is not None:
+                    raise ValueError('Duplicate BID before corresponding ASK')
+                self.pending_depth_bid = event
+            else:
+                bid = self.pending_depth_bid
+                self.pending_depth_bid = None
+                if bid is None:
+                    if not self.ready and not self.sides:
+                        self.counters['startup_orphan_ask'] += 1
+                        return
+                    raise ValueError('Orphan ASK without BID')
+                if not 0 <= ts-bid['received_ts_ms'] <= 1500:
+                    raise ValueError('Depth counterpart outside pairing window')
+                complete_pair = {'bid': bid, 'ask': event}
         self.freshness[stream] = ts
         if not self.ready:
             if stream == 'depth':
-                if payload['side'] in self.sides: self.counters['startup_replaced_depth']+=1
-                self.sides[payload['side']] = event
+                if complete_pair is not None:
+                    if self.sides: self.counters['startup_replaced_depth'] += 2
+                    self.sides = complete_pair
             elif stream in {'futures', 'spot'}:
                 if stream in self.bootstrap: self.counters['startup_replaced_'+stream]+=1
                 self.bootstrap[stream] = event
             else: self.counters['startup_gated_equity']+=1
-            if set(self.sides) != {'bid', 'ask'} or set(self.bootstrap) != {'futures', 'spot'}: return
+            if (self.pending_depth_bid is not None or set(self.sides) != {'bid', 'ask'}
+                    or set(self.bootstrap) != {'futures', 'spot'}): return
             if abs(self.sides['bid']['received_ts_ms']-self.sides['ask']['received_ts_ms']) > 1500:
                 return
             updates = list(self.sides.values()) + list(self.bootstrap.values())

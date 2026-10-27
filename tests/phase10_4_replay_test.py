@@ -13,6 +13,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 
 from backend.replay_engine import select_time_partition_files
+from backend.replay_engine import LEGACY_DEPTH_RECONSTRUCTION
 from backend.replay_jobs import ReplayPreparationManager, CAPTURE_INTERVAL_MS, CACHE_SUFFIX, _clock_ms
 from backend.replay_timeline import CACHE_VERSION, ReplayTimelineBuilderV1, ReplayCache, _json_pack
 from backend.replay_view import ReplayCacheView
@@ -38,6 +39,7 @@ def fake_cache(path,day='2026-10-13',start='09:15',end='09:30',warmup=5,interval
             (60000,ts-60000,ts,_json_pack({'start_ts_ms':ts-60000,'closed':True})))
         c.execute('INSERT INTO amt_level_trail(ts,payload) VALUES(?,?)',(ts,_json_pack({'ts':ts,'vwap':23000+i})))
     meta={'cache_version':CACHE_VERSION,'date':day,'start_time':start,'end_time':end,
+        'depth_reconstruction':LEGACY_DEPTH_RECONSTRUCTION,
         'paper_plan_compatibility':b.paper_plans.compatibility(),
         'warmup_minutes':warmup,'frame_interval_ms':interval,'frame_count':6,
         'event_count':3,'zone_update_count':0}

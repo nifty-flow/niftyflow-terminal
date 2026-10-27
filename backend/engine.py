@@ -61,48 +61,74 @@ class OrderBookEngine:
     history: deque[list[dict[str, Any]]] = field(default_factory=deque)
     history_ts: deque[int] = field(default_factory=deque)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _pending_bid: tuple | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.history = deque(maxlen=self.history_size)
         self.history_ts = deque(maxlen=self.history_size)
 
+    def _invalidate_pair(self) -> None:
+        self._pending_bid = None
+        self.bids = {}
+        self.asks = {}
+        self.last_bid_ts = self.last_ask_ts = self.last_complete_ts = 0
+        self.mid = self.best_bid = self.best_ask = None
+
     def apply_side(self, side: str, rows: list[dict[str, Any]], received_ms: int) -> dict[str, Any] | None:
-        side = side.lower()
-        parsed: dict[float, Level] = {}
-        for row in rows:
-            price = safe_float(row.get("price"))
-            qty = safe_int(row.get("quantity"), 0)
-            orders = safe_int(row.get("orders"), 0)
-            if price is None:
-                continue
-            parsed[round(price, 2)] = Level(round(price, 2), max(0, qty), max(0, orders))
-
+        # Public state always represents the last completed native B->A pair.
+        # Pending sides must not leak through snapshot/normalized_book/futures.
         with self.lock:
-            if side == "bid":
-                self.bids = parsed
-                self.last_bid_ts = received_ms
-            elif side == "ask":
-                self.asks = parsed
-                self.last_ask_ts = received_ms
-            else:
-                return None
-
-            self._recompute_top()
-
-            # Dhan sends bid/ask packets separately. Only create a heatmap frame
-            # once both sides have arrived close together.
-            if not self.last_bid_ts or not self.last_ask_ts:
-                return None
-            if abs(self.last_bid_ts - self.last_ask_ts) > 1500:
-                return None
-            if self.last_complete_ts >= max(self.last_bid_ts, self.last_ask_ts):
-                return None
-
-            self.last_complete_ts = max(self.last_bid_ts, self.last_ask_ts)
-            frame = self._make_heatmap_frame()
-            self.history.append(frame)
-            self.history_ts.append(self.last_complete_ts)
-            return self.snapshot()
+            try:
+                side = side.lower()
+                if side not in ("bid", "ask") or not isinstance(rows, list) or not 1 <= len(rows) <= 200:
+                    raise ValueError("Invalid depth side")
+                if not isinstance(received_ms, (int, float)) or not math.isfinite(received_ms) or received_ms <= 0:
+                    raise ValueError("Invalid depth observation time")
+                if received_ms < self.last_complete_ts:
+                    raise ValueError("Depth observation time reversed")
+                parsed: dict[float, Level] = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise ValueError("Malformed depth row")
+                    price = safe_float(row.get("price"))
+                    qty = safe_float(row.get("quantity"))
+                    orders = safe_float(row.get("orders", 0))
+                    if price is None or qty is None or orders is None or min(price, qty, orders) < 0:
+                        raise ValueError("Invalid depth row values")
+                    px = round(price, 2)
+                    if px == 0 and (qty != 0 or orders != 0):
+                        raise ValueError("Invalid zero-price depth row")
+                    if px > 0 and px in parsed:
+                        raise ValueError("Duplicate positive depth price")
+                    parsed[px] = Level(px, int(qty), int(orders))
+                if not any(p > 0 and v.qty > 0 for p, v in parsed.items()):
+                    raise ValueError("Empty depth side")
+                pending = self._pending_bid
+                if side == "bid":
+                    if pending is not None:
+                        raise ValueError("Duplicate BID before corresponding ASK")
+                    self._pending_bid = (parsed, received_ms, self.security_id,
+                                         datetime.fromtimestamp(received_ms/1000, IST).date())
+                    return None
+                if pending is None:
+                    raise ValueError("Orphan ASK without BID")
+                bid, bid_ts, identity, day = pending
+                if (identity != self.security_id or
+                        datetime.fromtimestamp(received_ms/1000, IST).date() != day):
+                    raise ValueError("Depth pair identity/session changed")
+                if not 0 <= received_ms - bid_ts <= 1500:
+                    raise ValueError("Depth counterpart outside pairing window")
+                self.bids, self.asks = bid, parsed
+                self.last_bid_ts, self.last_ask_ts = bid_ts, received_ms
+                self.last_complete_ts = received_ms
+                self._pending_bid = None
+                self._recompute_top()
+                self.history.append(self._make_heatmap_frame())
+                self.history_ts.append(received_ms)
+                return self.snapshot()
+            except (ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
+                self._invalidate_pair()
+                raise ValueError(str(exc)) from None
 
     def _recompute_top(self) -> None:
         nonzero_bids = [p for p, x in self.bids.items() if x.qty > 0]
@@ -186,7 +212,11 @@ class OrderBookEngine:
 
     def causal_book(self, timestamp_ms: int) -> dict[str, Any] | None:
         """Return the latest complete book only when it is not from the future."""
-        book = self.normalized_book()
+        with self.lock:
+            pending = self._pending_bid
+            if pending is not None and timestamp_ms - pending[1] > 1500:
+                self._invalidate_pair()
+            book = self.normalized_book()
         if book is None:
             return None
         try:

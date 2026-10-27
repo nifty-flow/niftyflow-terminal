@@ -145,7 +145,9 @@ class ReplayPreparationManager:
             cache=ReplayCache.open(path)
             try:
                 meta=cache.meta()
-                if meta.get('cache_version')!=CACHE_VERSION or int(meta.get('frame_count') or 0)<=0:
+                from .replay_engine import LEGACY_DEPTH_RECONSTRUCTION
+                if (meta.get('cache_version')!=CACHE_VERSION or int(meta.get('frame_count') or 0)<=0
+                        or meta.get('depth_reconstruction') != LEGACY_DEPTH_RECONSTRUCTION):
                     return None
                 if meta.get('paper_plan_compatibility') != self.paper_inputs.compatibility():
                     return None

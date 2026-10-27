@@ -1832,7 +1832,9 @@ class SilentFullDepth(FullDepth):
         began = depth_provenance_call('decode_start', context, len(data)) if provenance is not None else None
         try:
             if UNIFIED_ACTIVE:
-                validate_depth_frame(data)
+                # Preserve decoded source identity in primary storage; the
+                # collector rejects mismatches before analytical publication.
+                validate_depth_frame(data, check_identity=False)
             update = self.process_data(data)
         except Exception:
             if provenance is not None:
@@ -3281,6 +3283,10 @@ def depth_collector(market):
 
             logger.info("%s depth WebSocket instrument: %s", market, instruments)
 
+            # An ordered existing-contract barrier precedes every new depth
+            # generation, including token rotation (which bypasses retry handling).
+            publish_local("control", {"state": "RECONNECTING", "feed": feed_key,
+                                      "reason": "depth_generation_start"}, now_ist())
             _register_feed(feed_key, depth_feed)
 
             with contextlib.redirect_stdout(io.StringIO()):
@@ -3382,6 +3388,19 @@ def depth_collector(market):
                 if market == 'NIFTY' and globals().get('DEPTH_PROVENANCE') is not None:
                     depth_provenance_call('normalized', getattr(depth_feed, '_depth_provenance_packet', None), rows)
 
+                identity_matches = (
+                    str(response.get("security_id")) == security_id and
+                    str(response.get("exchange_segment")) == str(FUTURES_EXCHANGE_SEGMENT)
+                )
+                if not identity_matches:
+                    # Invalidate pending/committed analysis without discarding
+                    # the original normalized side or substituting its identity.
+                    publish_local("control", {"state": "RECONNECTING", "feed": feed_key,
+                        "reason": "depth_identity_mismatch", "expected_security_id": security_id,
+                        "expected_exchange_segment": FUTURES_EXCHANGE_SEGMENT,
+                        "observed_security_id": response.get("security_id"),
+                        "observed_exchange_segment": response.get("exchange_segment")}, received_at)
+
                 if rows:
                     note_feed_success(feed_key)
                     normalized_count += 1
@@ -3391,9 +3410,10 @@ def depth_collector(market):
                         rows,
                         f"depth_{market.lower()}",
                     )
-                    publish_local("depth", {"side": packet_side, "rows": [
-                        {"price": r["price"], "quantity": r["quantity"], "orders": r["orders"]} for r in rows]},
-                        received_at, MARKETS[market]["futures_security_id"], 2)
+                    if identity_matches:
+                        publish_local("depth", {"side": packet_side, "rows": [
+                            {"price": r["price"], "quantity": r["quantity"], "orders": r["orders"]} for r in rows]},
+                            received_at, response["security_id"], response["exchange_segment"])
 
                     with STATE_LOCK:
                         STATE["last_depth"] = received_at

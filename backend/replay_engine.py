@@ -50,7 +50,21 @@ from .feature_engine import UnifiedFeatureEngineV1
 from .liquidity_zone_engine import LiquidityZoneEngineV1
 
 IST = timezone(timedelta(hours=5, minutes=30))
-REPLAY_VERSION = "NIFTYFlow-Replay-Engine-V1"
+REPLAY_VERSION = "NIFTYFlow-Replay-Engine-V1-AtomicPairSupportV1"
+LEGACY_DEPTH_RECONSTRUCTION = "LegacyLatestSides-ReceiveOrderV2"
+ATOMIC_DEPTH_RECONSTRUCTION = "AtomicBidAskV1"
+
+
+def depth_reconstruction_identity(config):
+    if config.depth_pairing == "legacy":
+        return LEGACY_DEPTH_RECONSTRUCTION
+    if config.depth_pairing != "atomic" or not config.depth_continuity_generation:
+        raise ValueError("SOURCE_CONTINUITY_UNKNOWN: atomic replay requires an explicit continuity assertion")
+    # A caller assertion identifies an input interval; it is not source certification.
+    import hashlib
+    token = hashlib.sha256(config.depth_continuity_generation.encode()).hexdigest()[:16]
+    return ATOMIC_DEPTH_RECONSTRUCTION + ":" + token
+
 DEFAULT_MARKET_OPEN = "09:15"
 DEFAULT_MARKET_CLOSE = "15:40"
 
@@ -228,6 +242,10 @@ class ReplayConfig:
     warmup_minutes: int = 5
     write_zone_updates: bool = True
     prune_time_partition_files: bool = False
+    # Legacy remains a labelled compatibility diagnostic. Strict reconstruction
+    # is explicit and cannot infer continuity from historical file adjacency.
+    depth_pairing: str = "legacy"
+    depth_continuity_generation: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +312,7 @@ def _normalize_depth_side_series(series: Any, pd: Any) -> Any:
     )
 
 
-def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[Dict[str, Any]]:
+def _iter_depth_side_packets(files: Sequence[Path], stats: Counter, *, strict=False) -> Iterator[Dict[str, Any]]:
     """Yield Dhan-style bid/ask packets, preserving packet boundaries across files.
 
     The original reader assumed ``snapshot_id`` represented a whole 200-level
@@ -305,7 +323,7 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
     runs and pair the latest sides within the same 1.5s causal tolerance.
     """
     pd = _require_parquet()
-    pending_key: Optional[Tuple[int, str, str]] = None
+    pending_key: Optional[Tuple[Any, ...]] = None
     pending_packet: Optional[Dict[str, Any]] = None
 
     def emit_pending() -> Optional[Dict[str, Any]]:
@@ -331,30 +349,47 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
         orders_name = first_column(df.columns, ("orders", "order_count", "num_orders"))
 
         if not ts_name or not side_name or not price_name or not qty_name:
+            if strict:
+                raise ValueError("Malformed depth file: missing required columns")
             stats["depth_files_missing_required_columns"] += 1
             continue
+        if strict and ("security_id" not in df or "snapshot_id" not in df or not orders_name):
+            raise ValueError("SOURCE_IDENTITY_UNKNOWN: strict depth requires original side identity and orders")
 
         work = pd.DataFrame({
             "__ts": _vectorized_depth_timestamp_ns(df[ts_name], pd),
             "__snapshot": df["snapshot_id"].astype(str) if "snapshot_id" in df else "",
             "__side": _normalize_depth_side_series(df[side_name], pd),
             "__price": pd.to_numeric(df[price_name], errors="coerce"),
-            "__qty": pd.to_numeric(df[qty_name], errors="coerce").fillna(0.0),
-            "__orders": pd.to_numeric(df[orders_name], errors="coerce").fillna(0.0) if orders_name else 0.0,
+            "__qty": pd.to_numeric(df[qty_name], errors="coerce"),
+            "__orders": pd.to_numeric(df[orders_name], errors="coerce") if orders_name else 0.0,
+            "__identity": df["security_id"].astype(str) if "security_id" in df else "",
         })
+        if strict:
+            if work[["__ts", "__side", "__snapshot"]].isna().any().any():
+                raise ValueError("Malformed depth packet identity/time/side")
+            if not work["__identity"].str.fullmatch(r"\d+").all() or df["snapshot_id"].isna().any():
+                raise ValueError("Malformed depth instrument/packet identity")
+            values = work[["__price", "__qty", "__orders"]]
+            if not values.map(lambda v: math.isfinite(v) and v >= 0).all().all():
+                raise ValueError("Invalid original depth row values")
+        else:
+            work[["__qty", "__orders"]] = work[["__qty", "__orders"]].fillna(0.0)
         work = work.dropna(subset=["__ts", "__side", "__price"])
-        work = work[work["__price"] > 0]
+        if not strict:
+            work = work[work["__price"] > 0]
         if work.empty:
             stats["depth_rows_invalid"] += int(len(df))
             continue
 
         work["__ts"] = work["__ts"].astype("int64")
         # Contiguous packet runs in recorded row order; never sort side labels.
-        boundaries = (work[["__ts", "__side", "__snapshot"]] !=
-                      work[["__ts", "__side", "__snapshot"]].shift()).any(axis=1).cumsum()
+        boundary_columns = ["__ts", "__side", "__snapshot"] + (["__identity"] if strict else [])
+        boundaries = (work[boundary_columns] != work[boundary_columns].shift()).any(axis=1).cumsum()
         for _, group in work.groupby(boundaries, sort=False):
             ts, side, snapshot = group.iloc[0][["__ts", "__side", "__snapshot"]]
-            key = (int(ts), str(side), str(snapshot))
+            identity = str(group.iloc[0]["__identity"])
+            key = (int(ts), str(side), str(snapshot), identity) if strict else (int(ts), str(side), str(snapshot))
             packet = {
                 "timestamp_ms": int(ts) // 1_000_000,
                 "source_timestamp_ns": int(ts),
@@ -362,6 +397,8 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
                 "side": str(side),
                 "levels": {},
                 "orders": {},
+                "security_id": identity,
+                "row_count": len(group),
             }
             for price_raw, qty_raw, orders_raw in zip(
                 group["__price"].tolist(),
@@ -374,12 +411,21 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter) -> Iterator[
                     orders = max(0, int(float(orders_raw)))
                 except (TypeError, ValueError):
                     continue
+                if strict and px == 0:
+                    if qty != 0 or float(orders_raw) != 0:
+                        raise ValueError("Invalid zero-price depth row")
+                    continue  # Keep the packet boundary, including empty sides.
+                if strict and px in packet["levels"]:
+                    raise ValueError("Duplicate positive depth price in original rows")
                 packet["levels"][px] = qty
                 packet["orders"][px] = orders
 
             if pending_key == key and pending_packet is not None:
+                if strict and set(pending_packet["levels"]) & set(packet["levels"]):
+                    raise ValueError("Duplicate positive depth price across file split")
                 pending_packet["levels"].update(packet["levels"])
                 pending_packet["orders"].update(packet["orders"])
+                pending_packet["row_count"] += packet["row_count"]
                 continue
 
             if pending_packet is not None:
@@ -402,8 +448,15 @@ def pair_depth_side_packets(
     packets: Iterable[Mapping[str, Any]],
     *,
     tolerance_ms: int = 1500,
+    mode: str = "legacy",
+    continuity_generation: Optional[str] = None,
 ) -> Iterator[ReplayRecord]:
-    """Pair latest bid/ask side packets using the live engine tolerance."""
+    """Reconstruct original side order; legacy output remains a diagnostic."""
+    if mode == "atomic":
+        yield from _pair_atomic_depth_packets(packets, tolerance_ms, continuity_generation)
+        return
+    if mode != "legacy":
+        raise ValueError("Unknown depth reconstruction mode")
     sequence = 0
     latest_bid: Optional[Mapping[str, Any]] = None
     latest_ask: Optional[Mapping[str, Any]] = None
@@ -454,10 +507,72 @@ def pair_depth_side_packets(
         }
         yield ReplayRecord(ts, 0, sequence, "depth", book, max(bid_ns, ask_ns))
 
-def iter_depth_books(files: Sequence[Path], stats: Counter) -> Iterator[ReplayRecord]:
+def _pair_atomic_depth_packets(packets, tolerance_ms, continuity_generation):
+    pending = None
+    interval_identity = None
+    previous_ns = -1
+    sequence = 0
+    for packet in packets:
+        generation = packet.get("generation", continuity_generation)
+        if not generation:
+            raise ValueError("SOURCE_CONTINUITY_UNKNOWN: original depth generation unavailable")
+        side = packet.get("side")
+        ns = int(packet.get("source_timestamp_ns", int(packet["timestamp_ms"])*1_000_000))
+        if ns <= 0 or ns < previous_ns:
+            raise ValueError("Depth receive time reversed in original packet order")
+        if not str(packet.get("security_id", "")).isdigit():
+            raise ValueError("SOURCE_IDENTITY_UNKNOWN: original depth instrument unavailable")
+        identity = (generation, str(packet["security_id"]),
+                    datetime.fromtimestamp(ns//1_000_000_000, IST).date())
+        if interval_identity is not None and identity != interval_identity:
+            raise ValueError("Depth continuity interval generation/instrument/session boundary")
+        interval_identity = identity
+        if not 1 <= packet.get("row_count", len(packet.get("levels") or {})) <= 200:
+            raise ValueError("Malformed original depth row count")
+        previous_ns = ns
+        if side == "BID":
+            if pending is not None:
+                raise ValueError("Duplicate BID before corresponding ASK")
+            pending = (packet, ns, generation)
+            continue
+        if side != "ASK" or pending is None:
+            raise ValueError("Orphan or unexpected depth side")
+        bid, bid_ns, bid_generation = pending
+        pending = None
+        if (generation != bid_generation or str(packet["security_id"]) != str(bid["security_id"])
+                or datetime.fromtimestamp(ns//1_000_000_000, IST).date() != datetime.fromtimestamp(bid_ns//1_000_000_000, IST).date()):
+            raise ValueError("Depth pair generation/instrument boundary")
+        if not 0 <= ns-bid_ns <= tolerance_ms*1_000_000:
+            raise ValueError("Depth counterpart outside pairing window")
+        sides = [dict(p.get("levels") or {}) for p in (bid, packet)]
+        if not all(1 <= len(levels) <= 200 for levels in sides) or not all(
+                math.isfinite(float(p)) and math.isfinite(float(q)) and p > 0 and q >= 0
+                for levels in sides for p, q in levels.items()):
+            raise ValueError("Malformed depth pair levels")
+        for p in (bid, packet):
+            if not all(math.isfinite(float(v)) and v >= 0 for v in (p.get("orders") or {}).values()):
+                raise ValueError("Malformed depth pair orders")
+        bids, asks = ({p: q for p, q in levels.items() if q > 0} for levels in sides)
+        if not bids or not asks:
+            raise ValueError("Empty depth pair side")
+        sequence += 1
+        ts = ns//1_000_000
+        yield ReplayRecord(ts, 0, sequence, "depth", {
+            "timestamp_ms": ts, "snapshot_id": f"atomic:{generation}:{sequence}",
+            "best_bid": max(bids), "best_ask": min(asks), "bids": bids, "asks": asks,
+            "bid_orders": dict(bid.get("orders") or {}), "ask_orders": dict(packet.get("orders") or {}),
+            "bid_packet_ts": bid_ns//1_000_000, "ask_packet_ts": ts,
+            "depth_reconstruction": ATOMIC_DEPTH_RECONSTRUCTION,
+            "source_continuity": "CALLER_ASSERTED_NOT_CERTIFIED",
+        }, ns)
+    if pending is not None:
+        raise ValueError("Missing ASK at end of depth input")
+
+
+def iter_depth_books(files: Sequence[Path], stats: Counter, *, mode="legacy", continuity_generation=None) -> Iterator[ReplayRecord]:
     """Reconstruct paired DOM books from Dhan bid/ask side packets."""
-    packets = _iter_depth_side_packets(files, stats)
-    for record in pair_depth_side_packets(packets, tolerance_ms=1500):
+    packets = _iter_depth_side_packets(files, stats, strict=mode == "atomic")
+    for record in pair_depth_side_packets(packets, tolerance_ms=1500, mode=mode, continuity_generation=continuity_generation):
         stats["depth_snapshots"] += 1
         payload = record.payload
         stats["depth_rows"] += len(payload.get("bids", {})) + len(payload.get("asks", {}))
@@ -1122,6 +1237,8 @@ def build_config_from_args(args: argparse.Namespace) -> ReplayConfig:
         max_spot_files=args.max_spot_files,
         warmup_minutes=max(0, int(args.warmup_minutes)),
         write_zone_updates=not args.no_zone_updates,
+        depth_pairing=getattr(args, "depth_pairing", "legacy"),
+        depth_continuity_generation=getattr(args, "depth_continuity_generation", None),
     )
 
 
@@ -1161,6 +1278,7 @@ def select_time_partition_files(files: Sequence[Path], date_text: str, start: dt
     return selected if selected else list(files)
 
 def merge_records(config: ReplayConfig, stats: Counter) -> Tuple[Iterator[ReplayRecord], Dict[str, Any]]:
+    reconstruction = depth_reconstruction_identity(config)
     depth_files = list_parquet_files(config.depth_dir, "depth200_", config.max_depth_files)
     futures_files = list_parquet_files(config.futures_dir, "futures_", config.max_futures_files)
     spot_files = list_parquet_files(config.spot_dir, "spot_", config.max_spot_files) if config.include_spot and config.spot_dir else []
@@ -1185,7 +1303,7 @@ def merge_records(config: ReplayConfig, stats: Counter) -> Tuple[Iterator[Replay
     evaluation_end_ms = int(datetime.combine(day, config.end_time).replace(tzinfo=IST).timestamp() * 1000)
     warmup_start_ms = max(0, evaluation_start_ms - max(0, config.warmup_minutes) * 60 * 1000)
 
-    depth_iter = iter_depth_books(depth_files, stats)
+    depth_iter = iter_depth_books(depth_files, stats, mode=config.depth_pairing, continuity_generation=config.depth_continuity_generation)
     futures_iter = iter_futures_packets(futures_files, stats)
     spot_iter = iter_spot_packets(spot_files, stats) if spot_files else iter(())
 
@@ -1208,6 +1326,9 @@ def merge_records(config: ReplayConfig, stats: Counter) -> Tuple[Iterator[Replay
             yield record
 
     manifest = {
+        "depth_reconstruction": reconstruction,
+        "source_continuity": "CALLER_ASSERTED_NOT_CERTIFIED" if config.depth_pairing == "atomic" else "UNKNOWN_LEGACY_SIDE_ARCHIVE",
+        "source_qualified": False,
         "date": config.date,
         "depth_dir": str(config.depth_dir),
         "futures_dir": str(config.futures_dir),
@@ -1275,6 +1396,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Prime engine state before the evaluation start (default: 5).",
     )
     parser.add_argument("--no-zone-updates", action="store_true")
+    parser.add_argument("--depth-pairing", choices=("legacy", "atomic"), default="legacy",
+                        help="Atomic requires an explicit reviewed continuity interval; legacy is diagnostic only.")
+    parser.add_argument("--depth-continuity-generation",
+                        help="Caller continuity assertion for the entire selected input, not source certification.")
     parser.set_defaults(include_spot=True)
     return parser
 
