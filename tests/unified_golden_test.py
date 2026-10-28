@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 import pyarrow.parquet as pq
+from collectors.source_receipt import TrackedBatch
 
 ROOT = Path(__file__).resolve().parents[1]
 AT = datetime(2026, 10, 15, 10, 2, tzinfo=timezone(timedelta(hours=5, minutes=30)))
@@ -22,7 +23,7 @@ def contracts(source=None):
     ns = dict(datetime=datetime, timezone=timezone, timedelta=timedelta, json=json, pd=pd, Path=Path,
               IST=AT.tzinfo, CHUNK_MINUTES=5, MAX_ROWS_PER_PART=100000, SNAPSHOT_COUNTER=count(1),
               MARKETS={'NIFTY':{'futures_security_id':99}}, FUTURES_ID_TO_MARKET={'99':'NIFTY'},
-              INDEX_ID_TO_MARKET={'13':'NIFTY'})
+              INDEX_ID_TO_MARKET={'13':'NIFTY'}, TrackedBatch=TrackedBatch)
     exec(compile(ast.Module(body=selected, type_ignores=[]), '<safe collector contracts>', 'exec'), ns)
     return ns
 

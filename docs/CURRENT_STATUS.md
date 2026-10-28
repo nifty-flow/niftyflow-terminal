@@ -1,5 +1,31 @@
 # Current verified checkpoint
 
+## 29 October 2026: PR #43 receipt safety corrections, offline only
+
+The primary writer unwraps queued receipt batches even after deactivation or
+rollover. Unsealed prior receipts become INCOMPLETE before replacement; missing
+accounting remains UNKNOWN. Admission now checks combined active/pending-completion
+occupancy against the unchanged 16,384 limit. Regression tests cover primary
+row/schema/timestamp parity across receipt transitions and drain paths. No
+production activation, deployment, schema/IPC change or qualification-policy
+change. Phase 2 remains blocked and Phase 3 closed.
+
+## 28 October 2026: minimal source-continuity receipt, offline only
+
+Issue #34 adds an opt-in bounded companion receipt on the existing unified
+collector path: observed generations/identity, actual queue admission and exact
+durably committed Parquet row ranges. Existing primary schema/values/timestamps,
+IPC, SDK, singleton ownership and analytical rules remain unchanged. Reconciliation
+returns mapped evidence or UNKNOWN, never source-qualified research. See
+[receipt/durability and operational-report semantics](SOURCE_CONTINUITY_RECEIPT_ISSUE34.md).
+
+Synthetic tests reproduce negative opening ages from caller/state sampling order;
+freshness semantics remain unchanged. Empty reported writer errors/readable EOD
+parts do not certify source continuity, volume-derived AMT or missing crash tails.
+No receipt/PR #38 activation, production access, deployment, restart, volume repair
+or retrospective October 28 qualification occurred. Phase 2 remains blocked;
+Phase 3 stays closed. The focused branch/PR records offline verification.
+
 ## 28 October 2026: atomic-pair review corrections, source only
 
 Draft PR #42 retains atomic ASK commits and adds source-ID/segment checks before
