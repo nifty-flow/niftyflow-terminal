@@ -34,7 +34,8 @@ def wire(code, marker, *, security_id=99, segment=2):
 B1, A1, B2, A2 = wire(41, 1001), wire(51, 2001), wire(41, 1002), wire(51, 2002)
 
 
-def session(messages, *, rotate=False, baseline_source=None, publish_observer=None):
+def session(messages, *, rotate=False, baseline_source=None, publish_observer=None,
+            receipt=None, queued_observer=None):
     ns = contracts()
     definitions({'SilentFullDepth'}, dict_ns := dict(FullDepth=FullDepth, UNIFIED_ACTIVE=True,
         validate_depth_frame=validate_depth_frame, asyncio=asyncio,
@@ -77,7 +78,12 @@ def session(messages, *, rotate=False, baseline_source=None, publish_observer=No
         published.append(deepcopy(args))
         if publish_observer is not None:
             publish_observer(*args)
-    ns.update(SilentFullDepth=factory, UNIFIED_ACTIVE=True, DEPTH_PROVENANCE=None,
+    def enqueue(q, rows, label):
+        value = receipt.wrap(rows,label) if receipt is not None else rows
+        if receipt is not None: receipt.admitted(value)
+        outputs.append(deepcopy(rows))
+        if queued_observer is not None: queued_observer(value)
+    ns.update(SilentFullDepth=factory, UNIFIED_ACTIVE=True, DEPTH_PROVENANCE=None,SOURCE_RECEIPT=receipt,
         STOP_EVENT=stop, SESSION_STOP_EVENT=threading.Event(), SESSION_ACTIVE=active,
         FUTURES_EXCHANGE_SEGMENT=2, time=SimpleNamespace(monotonic=lambda:0),
         logger=Mock(), contextlib=contextlib, io=io, ensure_access_token_valid=Mock(),
@@ -88,14 +94,14 @@ def session(messages, *, rotate=False, baseline_source=None, publish_observer=No
         now_ist=lambda: AT+timedelta(microseconds=len(decoded)),
         is_trading_session=lambda _: True, inspect_depth_packet=lambda _: (True, True),
         evaluate_depth_integrity=lambda *args: False, note_feed_success=Mock(),
-        safe_queue_put=lambda q, rows, label: outputs.append(deepcopy(rows)), depth_queue=object(),
+        safe_queue_put=enqueue, depth_queue=object(),
         publish_local=publish,
         STATE_LOCK=threading.Lock(), STATE={'depth_snapshots':0},
         MARKET_STATE={'NIFTY':{'depth_snapshots':0}}, safe_error=str,
         probe_token_after_feed_error=Mock(return_value=False), send_throttled_error=Mock(),
         wait_feed_reconnect=lambda *args: None)
     if baseline_source is None:
-        definitions({'depth_collector'}, ns)
+        definitions({'depth_collector','source_receipt_call'}, ns)
     else:
         # Same production loop with only the newly added barrier removed, to
         # compare exact primary rows/schema without depending on git at runtime.

@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import fcntl
 import io
+import hashlib
 from io import BytesIO
 import json
 import logging
@@ -26,12 +27,14 @@ if __package__:
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from .local_ipc import Publisher
+    from .source_receipt import SourceReceipt
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from local_ipc import Publisher
+    from source_receipt import SourceReceipt
 
 
 # ============================================================
@@ -63,6 +66,7 @@ OPERATIONS = None
 WRITER_ERRORS = {}
 RECEIVED_ROWS = {}
 IPC_PUBLISHER = None
+SOURCE_RECEIPT = None
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
 UNIFIED_RETRY = None
 SESSION_STOP_EVENT = threading.Event()
@@ -72,6 +76,38 @@ def publish_local(stream, payload, received_at, security_id=None, segment=None, 
     if IPC_PUBLISHER is not None:
         IPC_PUBLISHER.publish(stream, payload, int(received_at.timestamp()*1000),
                               security_id, segment, source_ts_ms)
+
+
+def source_receipt_call(method, *args, **kwargs):
+    """Receipt uncertainty must never interrupt primary acquisition."""
+    receipt = globals().get('SOURCE_RECEIPT')
+    if receipt is not None:
+        try: return getattr(receipt, method)(*args, **kwargs)
+        except Exception: receipt.fail('RECEIPT_HOOK_FAILED')
+
+
+def start_source_receipt():
+    """Opt-in reviewed 75-minute plan; called before producers, never a callback."""
+    global SOURCE_RECEIPT
+    SOURCE_RECEIPT = None
+    path = os.getenv('NIFTYFLOW_SOURCE_RECEIPT_PLAN')
+    if not path: return
+    try:
+        if not UNIFIED_ACTIVE: raise ValueError('Unified owner required')
+        plan = json.loads(Path(path).read_text(encoding='utf-8'))
+        expected = {'depth': [str(MARKETS['NIFTY']['futures_security_id']), 2],
+                    'futures': [str(MARKETS['NIFTY']['futures_security_id']), 2],
+                    'spot': [str(MARKETS['NIFTY']['index_security_id']), 0]}
+        refs = plan['references']
+        if (plan['expected'] != expected or datetime.fromisoformat(plan['start']).date() != now_ist().date()
+                or refs['collector_sha256'] != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+                or refs['sdk_manifest_sha256'] != hashlib.sha256((BASE_DIR.parent/'docs/sdk/dhan_sdk_manifest.json').read_bytes()).hexdigest()
+                or refs['instrument_mapping_sha256'] != hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()):
+            raise ValueError('Receipt plan differs from installed source/mapping/date')
+        SOURCE_RECEIPT = SourceReceipt(MARKET_DIRS['NIFTY']['root'], plan)
+        SOURCE_RECEIPT.checkpoint()
+    except Exception:
+        logger.error('Source receipt unavailable; qualification UNKNOWN; primary acquisition unchanged')
 
 
 def ipc_monitor():
@@ -2035,6 +2071,7 @@ def write_rows_to_chunk(
     rows,
     directory,
     prefix,
+    receipt_spans=None,
 ):
     if not rows:
         return 0
@@ -2091,6 +2128,14 @@ def write_rows_to_chunk(
                 part_rows,
                 output_path,
             )
+
+            if receipt_spans is not None and globals().get('SOURCE_RECEIPT') is not None:
+                # The normal writer supplies one already partitioned bucket.
+                # Never guess row associations for another caller/layout.
+                if len(grouped) != 1 or len(chunk_rows) != len(rows):
+                    source_receipt_call('fail', 'MIXED_BUCKET_MAPPING')
+                else:
+                    source_receipt_call('part_commit', output_path, part_rows, receipt_spans, offset)
 
             total_written += len(part_rows)
 
@@ -3181,13 +3226,19 @@ def safe_queue_put(
     item,
     queue_name,
 ):
+    tracked = item
+    if globals().get('SOURCE_RECEIPT') is not None:
+        tracked = source_receipt_call('wrap', item, queue_name)
+        if tracked is None: tracked = item
     try:
         if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
             depth_provenance_call('queue_start', queue_name, item)
         queue.put(
-            item,
+            tracked,
             timeout=2,
         )
+        if globals().get('SOURCE_RECEIPT') is not None:
+            source_receipt_call('admitted', tracked)
         if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
             depth_provenance_call('queue_outcome', queue_name, item, 'ACCEPTED')
         if globals().get('OPERATIONS') is not None:
@@ -3195,6 +3246,8 @@ def safe_queue_put(
                 RECEIVED_ROWS[queue_name] = RECEIVED_ROWS.get(queue_name,0) + (len(item) if isinstance(item,list) else 1)
 
     except Full:
+        if globals().get('SOURCE_RECEIPT') is not None:
+            source_receipt_call('reject', tracked, 'acquisition_queue_full')
         if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
             depth_provenance_call('queue_outcome', queue_name, item, 'FULL')
         send_throttled_error(
@@ -3202,6 +3255,8 @@ def safe_queue_put(
             f"{queue_name} queue is full. Data may be dropped.",
         )
     except Exception:
+        if globals().get('SOURCE_RECEIPT') is not None:
+            source_receipt_call('reject', tracked, 'acquisition_queue_error')
         if queue_name == 'depth_nifty' and globals().get('DEPTH_PROVENANCE') is not None:
             depth_provenance_call('queue_outcome', queue_name, item, 'ERROR')
         raise
@@ -3287,6 +3342,8 @@ def depth_collector(market):
             # generation, including token rotation (which bypasses retry handling).
             publish_local("control", {"state": "RECONNECTING", "feed": feed_key,
                                       "reason": "depth_generation_start"}, now_ist())
+            if globals().get('SOURCE_RECEIPT') is not None:
+                source_receipt_call('boundary', ('depth',), 'generation_start', now_ist(), generation=True)
             _register_feed(feed_key, depth_feed)
 
             with contextlib.redirect_stdout(io.StringIO()):
@@ -3299,6 +3356,8 @@ def depth_collector(market):
 
             while SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
                 if _token_rotated(feed_token_generation):
+                    if globals().get('SOURCE_RECEIPT') is not None:
+                        source_receipt_call('boundary', ('depth',), 'token_rotation', now_ist())
                     logger.info(
                         "%s 200-level depth token rotated; reconnecting.",
                         market,
@@ -3385,6 +3444,9 @@ def depth_collector(market):
                     received_at,
                     market,
                 )
+                if globals().get('SOURCE_RECEIPT') is not None:
+                    source_receipt_call('track', 'depth', rows, received_at,
+                                        response.get('security_id'), response.get('exchange_segment'))
                 if market == 'NIFTY' and globals().get('DEPTH_PROVENANCE') is not None:
                     depth_provenance_call('normalized', getattr(depth_feed, '_depth_provenance_packet', None), rows)
 
@@ -3446,6 +3508,8 @@ def depth_collector(market):
 
         except Exception as exc:
             if SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                if globals().get('SOURCE_RECEIPT') is not None:
+                    source_receipt_call('boundary', ('depth',), 'source_error', now_ist())
                 logger.warning(
                     "FEED RECONNECT | %s depth | error=%s",
                     market,
@@ -3515,6 +3579,8 @@ def combined_market_collector():
 
             dhan_context = DhanContext(CLIENT_ID, token)
             market_feed = ResilientMarketFeed(dhan_context, instruments, "v2")
+            if globals().get('SOURCE_RECEIPT') is not None:
+                source_receipt_call('boundary', ('futures', 'spot'), 'generation_start', now_ist(), generation=True)
             logger.info("Combined Market WebSocket instruments: %s", instruments)
 
             _register_feed(feed_key, market_feed)
@@ -3526,6 +3592,8 @@ def combined_market_collector():
 
             while SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
                 if _token_rotated(feed_token_generation):
+                    if globals().get('SOURCE_RECEIPT') is not None:
+                        source_receipt_call('boundary', ('futures', 'spot'), 'token_rotation', now_ist())
                     logger.info("Combined market feed token rotated; reconnecting.")
                     force_close_feed(feed_key, market_feed)
                     break
@@ -3567,6 +3635,15 @@ def combined_market_collector():
                             publish_local("equity_quote", row, received_at, row["security_id"], 1, source_ts_ms)
                         continue
                     if route is None:
+                        if globals().get('SOURCE_RECEIPT') is not None:
+                            decoded_type = response.get('type') if isinstance(response, dict) else None
+                            if decoded_type in ('Full Data', 'Ticker Data'):
+                                rejected_stream = 'futures' if decoded_type == 'Full Data' else 'spot'
+                                source_receipt_call('track', rejected_stream, [], received_at,
+                                                    response.get('security_id'), response.get('exchange_segment'),
+                                                    rejection_reason='routing_rejected')
+                            elif decoded_type not in ('Previous Close', 'Quote Data', 'Market Depth', 'OI Data'):
+                                source_receipt_call('fail', 'UNCLASSIFIED_SOURCE_INPUT')
                         if EQUITY_QUOTES:
                             EQUITY_QUOTES.counters["unknown_packets"] += 1
                         continue
@@ -3576,6 +3653,9 @@ def combined_market_collector():
                     response.pop("_wire_packet", None)
                 normalized = normalize_market_response(response, received_at)
                 if normalized is None:
+                    if globals().get('SOURCE_RECEIPT') is not None:
+                        source_receipt_call('track', route, [], received_at,
+                                            response.get('security_id'), response.get('exchange_segment'))
                     continue
 
                 market = normalized.get("market")
@@ -3587,6 +3667,9 @@ def combined_market_collector():
                 packet_type = str(normalized.get("packet_type") or "").strip().lower()
 
                 if market != "NIFTY":
+                    if globals().get('SOURCE_RECEIPT') is not None:
+                        source_receipt_call('track', route, [], received_at,
+                                            response.get('security_id'), response.get('exchange_segment'))
                     logger.warning(
                         "Ignoring combined market packet for unknown market: %s", market
                     )
@@ -3594,9 +3677,15 @@ def combined_market_collector():
 
                 if (route == "futures") if UNIFIED_ACTIVE else (security_id == str(MARKETS["NIFTY"]["futures_security_id"])):
                     if packet_type != "full data":
+                        if globals().get('SOURCE_RECEIPT') is not None:
+                            source_receipt_call('track', 'futures', [], received_at,
+                                                response.get('security_id'), response.get('exchange_segment'))
                         continue
                     # Storage-only provenance: keep SDK payload/IPC and ltt intact.
                     normalized["ltt_raw_epoch"] = ltt_raw_epoch
+                    if globals().get('SOURCE_RECEIPT') is not None:
+                        source_receipt_call('track', 'futures', normalized, received_at,
+                                            response.get('security_id'), response.get('exchange_segment'))
                     safe_queue_put(futures_queue, normalized, "futures")
                     note_feed_success(feed_key)
                     publish_local("futures", response, received_at, security_id, 2, source_ts_ms)
@@ -3612,12 +3701,18 @@ def combined_market_collector():
                     # The previous allow-list accepted only "ticker" and silently
                     # discarded every valid NIFTY index packet, leaving Spot=N/A.
                     if packet_type not in {"ticker data", "ticker", ""}:
+                        if globals().get('SOURCE_RECEIPT') is not None:
+                            source_receipt_call('track', 'spot', [], received_at,
+                                                response.get('security_id'), response.get('exchange_segment'))
                         logger.warning(
                             "Ignoring NIFTY index packet with unexpected packet_type=%r; security_id=%s",
                             packet_type,
                             security_id,
                         )
                         continue
+                    if globals().get('SOURCE_RECEIPT') is not None:
+                        source_receipt_call('track', 'spot', normalized, received_at,
+                                            response.get('security_id'), response.get('exchange_segment'))
                     safe_queue_put(spot_queue, normalized, "spot")
                     note_feed_success(feed_key)
                     publish_local("spot", response, received_at, security_id, 0, source_ts_ms)
@@ -3640,6 +3735,8 @@ def combined_market_collector():
 
         except Exception as exc:
             if SESSION_ACTIVE.is_set() and not STOP_EVENT.is_set():
+                if globals().get('SOURCE_RECEIPT') is not None:
+                    source_receipt_call('boundary', ('futures', 'spot'), 'source_error', now_ist())
                 recovered = False
                 if "429" not in str(exc).lower():
                     recovered = probe_token_after_feed_error(exc)
@@ -3808,6 +3905,7 @@ def _multi_market_writer(
     the currently open bucket so shutdown does not leave data in memory.
     """
     buffers = {}
+    receipt_buffers = {}
     latest_bucket = {}
     failed_buckets = set()
 
@@ -3821,11 +3919,16 @@ def _multi_market_writer(
         if bucket_key in failed_buckets:
             raise IOError('Prior partial write requires reconciliation; refusing duplicate retry')
         try:
-            written = write_rows_to_chunk(rows, market_data_dir(market, kind), base_name)
+            extra = ({'receipt_spans': receipt_buffers.get(bucket_key, [])}
+                     if globals().get('SOURCE_RECEIPT') is not None and kind in ('depth', 'futures', 'spot') else {})
+            written = write_rows_to_chunk(rows, market_data_dir(market, kind), base_name, **extra)
         except Exception:
+            if globals().get('SOURCE_RECEIPT') is not None:
+                source_receipt_call('fail', 'PRIMARY_WRITER_FAILED')
             failed_buckets.add(bucket_key)
             raise
         del buffers[bucket_key]
+        receipt_buffers.pop(bucket_key, None)
 
         with STATE_LOCK:
             STATE[state_key] += written
@@ -3895,9 +3998,14 @@ def _multi_market_writer(
                     item.done.set()
                 continue
 
+            token = None
+            if globals().get('SOURCE_RECEIPT') is not None:
+                unwrapped = source_receipt_call('unwrap', item)
+                if unwrapped is not None: item, token = unwrapped
+                else: item = getattr(item, 'value', item)
             items = item if isinstance(item, list) else [item]
 
-            for row in items:
+            for input_offset, row in enumerate(items):
                 if not isinstance(row, dict):
                     continue
 
@@ -3940,10 +4048,14 @@ def _multi_market_writer(
                     else chunk_start
                 )
 
-                buffers.setdefault(
+                bucket_rows = buffers.setdefault(
                     (market, chunk_start),
                     [],
-                ).append(row)
+                )
+                if token is not None:
+                    source_receipt_call('append_span', receipt_buffers.setdefault((market, chunk_start), []),
+                                        len(bucket_rows), token, input_offset)
+                bucket_rows.append(row)
 
         except Exception as exc:
             send_throttled_error(
@@ -4185,6 +4297,8 @@ def operational_report(kind, feeds=None, flush_ok=None):
 def monitor_stale_feeds():
     while not STOP_EVENT.wait(5):
         current = now_ist()
+        if globals().get('SOURCE_RECEIPT') is not None:
+            source_receipt_call('checkpoint', downstream=IPC_PUBLISHER.health() if IPC_PUBLISHER is not None else {})
         session = session_for(current, NSE_HOLIDAY_FILE)
         if OPERATIONS is not None and session['status'] == 'TRADING':
             if session['report'] <= current < session['close']:
@@ -4231,8 +4345,14 @@ def flush_session_writers(timeout=60):
         try: queue.put(barrier, timeout=max(.01,deadline-time.monotonic()))
         except Full: continue
         barriers[kind] = barrier
-    return {kind: kind in barriers and barriers[kind].done.wait(max(0,deadline-time.monotonic())) and barriers[kind].ok and producers_stopped
-            for kind in ('depth','futures','spot','options')}
+    results = {kind: kind in barriers and barriers[kind].done.wait(max(0,deadline-time.monotonic())) and barriers[kind].ok and producers_stopped
+               for kind in ('depth','futures','spot','options')}
+    if globals().get('SOURCE_RECEIPT') is not None:
+        if not all(results[k] for k in ('depth', 'futures', 'spot')):
+            source_receipt_call('fail', 'PRIMARY_DRAIN_INCOMPLETE')
+        source_receipt_call('checkpoint', producers_stopped=producers_stopped, at=now_ist(),
+                            downstream=IPC_PUBLISHER.health() if IPC_PUBLISHER is not None else {})
+    return results
 
 
 # ============================================================
@@ -4298,6 +4418,10 @@ def shutdown():
         thread.join(timeout=max(0,deadline-time.monotonic()))
     unfinished=producer_unfinished+[thread.name for thread in PARQUET_WRITER_THREADS if thread.is_alive()]
     if EQUITY_THREAD is not None and EQUITY_THREAD.is_alive(): unfinished.append(EQUITY_THREAD.name)
+    if globals().get('SOURCE_RECEIPT') is not None:
+        if unfinished or globals().get('WRITER_ERRORS'):
+            source_receipt_call('fail', 'SHUTDOWN_DRAIN_INCOMPLETE')
+        source_receipt_call('checkpoint', producers_stopped=not producer_unfinished, at=now_ist())
     if unfinished or globals().get('WRITER_ERRORS'):
         raise RuntimeError('Parquet shutdown drain incomplete: '+','.join(unfinished))
     logger.info('All core Parquet writers drained before singleton lock release')
@@ -4661,6 +4785,9 @@ def run_one_trading_session():
     # before opening market WebSockets. This catches account/session token
     # invalidation before it becomes a feed storm at 09:15.
     ensure_access_token_valid("pre-session 09:15 startup")
+
+    if globals().get('start_source_receipt') is not None:
+        start_source_receipt()
 
     SESSION_ACTIVE.set()
     if OPERATIONS is not None:

@@ -7,6 +7,26 @@ import threading
 import time as clock
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def write_durable_json(path, document):
+    """Existing collector checkpoint ordering: file fsync, rename, directory fsync.
+
+    Call from an operations/writer thread, never a market-data callback. A
+    successful return attests to this local filesystem contract, not acquisition
+    completeness or successful notification delivery.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    with temporary.open('w', encoding='utf-8') as output:
+        json.dump(document, output, sort_keys=True)
+        output.flush(); os.fsync(output.fileno())
+    temporary.replace(path)
+    if os.name != 'nt':
+        fd = os.open(path.parent, os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
 # NSE equities/F&O calendar, reviewed 2026-10-21:
 # https://www.nseindia.com/resources/exchange-communication-holidays
 HOLIDAYS_2026 = dict.fromkeys((
@@ -91,16 +111,7 @@ class Operations:
             self._save_locked()
 
     def _save_locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix('.tmp')
-        with temporary.open('w', encoding='utf-8') as output:
-            json.dump(self.state, output, sort_keys=True)
-            output.flush(); os.fsync(output.fileno())
-        temporary.replace(self.path)
-        if os.name != 'nt':
-            fd = os.open(self.path.parent, os.O_RDONLY)
-            try: os.fsync(fd)
-            finally: os.close(fd)
+        write_durable_json(self.path, self.state)
 
     def day(self, date):
         return self.state['sessions'].setdefault(date, {'reports': {}, 'incidents': {}, 'received': {}})

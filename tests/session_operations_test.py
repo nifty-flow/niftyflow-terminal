@@ -255,6 +255,52 @@ def test_connected_socket_without_valid_data_is_not_recovery():
     assert all(connections.values()) and not any(v['valid_fresh'] for v in feeds.values())
 
 
+def test_opening_sample_can_be_negative_when_feed_advances_after_caller_clock():
+    """Same-host clock ordering suffices; do not relax the negative-age gate."""
+    from websockets.protocol import State
+    current=at()
+    snapshot=dict(last_depth=current+timedelta(microseconds=224087),
+        last_spot=current+timedelta(microseconds=2282),last_futures=current,
+        last_options=current,depth_integrity_status='HEALTHY',depth_integrity_checked_at=current)
+    ns=dict(STATE_LOCK=threading.Lock(),FEED_OBJECTS_LOCK=threading.Lock(),
+        MARKET_STATE={'NIFTY':snapshot},to_ist=lambda value:value,
+        FEED_OBJECTS={k:SimpleNamespace(ws=SimpleNamespace(state=State.OPEN)) for k in ('depth_nifty','combined_market')},
+        STALE_AFTER_SECONDS=30,OPTION_STALE_AFTER_SECONDS=90)
+    definitions({'calculate_age','session_feed_metrics'},ns)
+    feeds,_,_=ns['session_feed_metrics'](current)
+    assert feeds['depth']['age_seconds']==pytest.approx(-.224087)
+    assert feeds['spot']['age_seconds']==pytest.approx(-.002282)
+    assert not feeds['depth']['valid_fresh'] and not feeds['spot']['valid_fresh']
+    persisted={k:dict(rows=1,unreadable=0,temporary=0) for k in feeds}
+    assert report_status(feeds,persisted,True,dict(publisher_drops=0,subscriber_drops=0))=='FAIL'
+    # Advancing only the caller's sample illustrates the ordering artifact;
+    # it does not change timestamps or the actual implementation's semantics.
+    later,_,_=ns['session_feed_metrics'](current+timedelta(seconds=1))
+    assert all(v['valid_fresh'] for v in later.values())
+
+
+def test_eod_readable_primary_counts_with_unknown_publisher_and_subscriber_loss_is_degraded(tmp_path):
+    ops=Operations(tmp_path/'ops.json',Mock(return_value=True));calendar=tmp_path/'calendar.json'
+    calendar.write_text('{}')
+    feeds={k:dict(valid_fresh=True,age_seconds=0,progress=1) for k in ('depth','futures','spot','options')}
+    counts={'depth':31457200,'futures':27194,'spot':226536,'options':1}
+    ns=dict(OPERATIONS=ops,STATE_LOCK=threading.Lock(),RECEIVED_ROWS={},now_ist=at,
+        session_for=session_for,NSE_HOLIDAY_FILE=calendar,
+        session_feed_metrics=lambda current:(feeds,dict(depth_integrity_status='HEALTHY'),{}),
+        parquet_evidence=lambda *a:{k:dict(files=1,rows=v,unreadable=0,temporary=0) for k,v in counts.items()},
+        MARKET_DIRS={'NIFTY':{k:tmp_path/k for k in feeds}},
+        IPC_PUBLISHER=SimpleNamespace(health=lambda:dict(subscriber_drops=17,subscriber_drops_terminal=17)),
+        WRITER_ERRORS={},EQUITY_WRITER=SimpleNamespace(errors=0,drops=0),report_status=report_status,time=time,json=json)
+    definitions({'operational_report','checkpoint_received'},ns)
+    ns['operational_report']('eod',feeds=feeds,flush_ok=dict.fromkeys(feeds,True))
+    payload=json.loads(ops.sender.call_args.args[0].split(' ',1)[1])
+    assert payload['outcome']=='DEGRADED' and payload['writer_errors']=={}
+    assert payload['drops']['publisher_drops']=='UNAVAILABLE'
+    assert payload['drops']['subscriber_drops']==17
+    assert {k:v['rows'] for k,v in payload['persisted'].items()}==counts
+    assert 'crash tail UNAVAILABLE' in payload['collection_totals']
+
+
 def test_concurrent_report_attempts_are_serialized(tmp_path):
     sender=Mock(return_value=True)
     ops=Operations(tmp_path/'ops.json',sender)
