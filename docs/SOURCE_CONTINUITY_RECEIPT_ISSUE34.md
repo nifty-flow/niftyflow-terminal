@@ -43,6 +43,13 @@ It never adopts a prior run's generations, side IDs or receipt. Existing receipt
 are not resumed. New metadata does not retrofit historical files or make October
 28 qualified; the frozen October 28 failure and October 29 plan remain unchanged.
 
+29 October review correction: startup retires an unsealed prior receipt as
+INCOMPLETE before clearing/replacing it, including missing or invalid next plans.
+The shared primary writer always unwraps already queued batches independently of
+recorder availability; deactivation, foreign runs and failed accounting cannot
+discard their original payloads. Pending admission enforces the combined
+`active + done` accounting cap before allocating another ticket. Limits are unchanged.
+
 ## Source, admission and persistence binding
 
 - Existing depth generation controls and combined futures/spot feed construction

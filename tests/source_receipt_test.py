@@ -374,3 +374,76 @@ def test_untracked_row_inside_committed_file_cannot_be_hidden(tmp_path):
     ns=contracts();r=receipt(tmp_path);known=queue_input(r,'futures',quote())
     write(ns,r,'futures',[known,quote(volume=101)])
     assert seal(r)['status']=='UNKNOWN'
+
+
+@pytest.mark.parametrize('kind',['depth','futures','spot'])
+@pytest.mark.parametrize('transition',['enabled','disabled','invalid','rollover','failed_startup','replaced','hook_error'])
+@pytest.mark.parametrize('drain',['sentinel','barrier'])
+def test_queued_primary_survives_receipt_transition_and_drain(tmp_path,kind,transition,drain):
+    ns=contracts();r=receipt(tmp_path/'actual')
+    values=([depth(ns),depth(ns,'Ask')] if kind=='depth' else
+            [quote(sid='13' if kind=='spot' else '99',seg=0 if kind=='spot' else 2,volume=v) for v in (100,101)])
+    originals=deepcopy(values)
+    ns.update(SOURCE_RECEIPT=r,TrackedBatch=TrackedBatch,Full=Full,Empty=Empty,
+        OPERATIONS=None,send_throttled_error=Mock(),STATE_LOCK=threading.Lock(),
+        STATE={'rows':0},MARKET_STATE={'NIFTY':{'rows':0}},MARKETS={'NIFTY':{}},
+        should_force_flush=lambda:False,market_data_dir=lambda *a:r.root/module.DIRECTORIES[kind],
+        logger=Mock(),FlushBarrier=FlushBarrier,os=SimpleNamespace(getenv=lambda _:None))
+    definitions({'safe_queue_put','source_receipt_call','start_source_receipt','_multi_market_writer'},ns)
+    class TransitionQueue(Queue):
+        reads=0
+        def get(self,*a,**kw):
+            item=super().get(*a,**kw);self.reads+=1
+            if self.reads==2:
+                if transition=='disabled':ns['SOURCE_RECEIPT']=None
+                elif transition=='invalid':r.fail('SYNTHETIC_RECEIPT_FAILURE')
+                elif transition=='hook_error':r.unwrap=Mock(side_effect=RuntimeError('synthetic accounting failure'))
+                elif transition in ('rollover','failed_startup','replaced'):
+                    if transition=='failed_startup':
+                        broken=tmp_path/'broken-plan.json';broken.write_text('{')
+                        ns.update(UNIFIED_ACTIVE=True,os=SimpleNamespace(getenv=lambda _:str(broken)))
+                    ns['start_source_receipt']()
+                    if transition=='replaced':ns['SOURCE_RECEIPT']=receipt(r.root)
+            return item
+    q=TransitionQueue()
+    for value in values:
+        r.track(kind,value,AT,'13' if kind=='spot' else '99',0 if kind=='spot' else 2)
+        ns['safe_queue_put'](q,value,'depth_nifty' if kind=='depth' else kind)
+    barrier=FlushBarrier()
+    if drain=='barrier':q.put(barrier)
+    q.put(None)
+    ns['_multi_market_writer'](q,kind,kind,'rows',kind+'_writer')
+    expected=[row for value in originals for row in (value if isinstance(value,list) else [value])]
+    files=list((r.root/module.DIRECTORIES[kind]).rglob('*.parquet'))
+    assert len(files)==1 and ns['STATE']['rows']==len(expected)
+    baseline=tmp_path/'baseline.parquet';ns['write_parquet_atomic'](expected,baseline)
+    actual,wanted=pq.read_table(files[0]),pq.read_table(baseline)
+    assert actual.schema==wanted.schema and actual.to_pylist()==wanted.to_pylist()==expected
+    assert values==originals and ns['send_throttled_error'].call_count==0
+    if drain=='barrier':assert barrier.done.is_set() and barrier.ok
+    if transition=='enabled':assert seal(r)['status']=='MAPPED'
+    else:
+        if transition in ('rollover','failed_startup','replaced'):
+            assert r.failed=='RECEIPT_DEACTIVATED'
+            assert json.loads(r.path.read_text())['state']=='INCOMPLETE'
+        if transition=='replaced':assert seal(ns['SOURCE_RECEIPT'])['status']=='UNKNOWN'
+        assert seal(r)['status']=='UNKNOWN'
+
+
+def test_combined_pending_occupancy_is_enforced_before_allocation(tmp_path,monkeypatch):
+    r=receipt(tmp_path);monkeypatch.setattr(module,'MAX_PENDING',3)
+    first=queue_input(r,'futures',quote())
+    # Reject before admission, as safe_queue_put does on Full.
+    row=quote();r.track('futures',row,AT,'99',2)
+    r.reject(r.wrap(row,'futures'),'acquisition_queue_full')
+    queue_input(r,'futures',quote())
+    assert len(r.active)+sum(map(len,r.done.values()))==3
+    next_row=quote();r.track('futures',next_row,AT,'99',2)
+    assert r.failed=='PENDING_LIMIT'
+    assert r.ordinals['futures']==3
+    assert len(r.active)+sum(map(len,r.done.values()))<=module.MAX_PENDING
+    assert r.wrap(next_row,'futures') is next_row
+    # Old queued payloads and new ordinary payloads still write after exhaustion.
+    write(contracts(),r,'futures',[first,next_row])
+    assert sum(pq.read_metadata(p).num_rows for p in tmp_path.rglob('*.parquet'))==2
+    assert seal(r)['status']=='UNKNOWN'

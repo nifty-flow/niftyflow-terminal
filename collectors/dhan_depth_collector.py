@@ -27,14 +27,14 @@ if __package__:
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from .local_ipc import Publisher
-    from .source_receipt import SourceReceipt
+    from .source_receipt import SourceReceipt, TrackedBatch
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from local_ipc import Publisher
-    from source_receipt import SourceReceipt
+    from source_receipt import SourceReceipt, TrackedBatch
 
 
 # ============================================================
@@ -89,6 +89,9 @@ def source_receipt_call(method, *args, **kwargs):
 def start_source_receipt():
     """Opt-in reviewed 75-minute plan; called before producers, never a callback."""
     global SOURCE_RECEIPT
+    if SOURCE_RECEIPT is not None and not SOURCE_RECEIPT.sealed:
+        source_receipt_call('fail', 'RECEIPT_DEACTIVATED')
+        source_receipt_call('checkpoint')
     SOURCE_RECEIPT = None
     path = os.getenv('NIFTYFLOW_SOURCE_RECEIPT_PLAN')
     if not path: return
@@ -3999,10 +4002,14 @@ def _multi_market_writer(
                 continue
 
             token = None
-            if globals().get('SOURCE_RECEIPT') is not None:
-                unwrapped = source_receipt_call('unwrap', item)
-                if unwrapped is not None: item, token = unwrapped
-                else: item = getattr(item, 'value', item)
+            if isinstance(item, TrackedBatch):
+                tracked = item
+                # Primary payload survival cannot depend on receipt lifecycle
+                # or accounting success (including queued prior-run batches).
+                item = tracked.value
+                if globals().get('SOURCE_RECEIPT') is not None:
+                    unwrapped = source_receipt_call('unwrap', tracked)
+                    if unwrapped is not None: token = unwrapped[1]
             items = item if isinstance(item, list) else [item]
 
             for input_offset, row in enumerate(items):

@@ -164,7 +164,9 @@ class SourceReceipt:
             if not self.generations[stream]: self._fail('MISSING_GENERATION'); return
             if getattr(self.local, 'pending', None) is not None:
                 self._fail('UNRESOLVED_ADMISSION'); return
-            if len(self.active) >= MAX_PENDING or self.ordinals[stream] >= 200000:
+            if len(self.active)+sum(len(v) for v in self.done.values()) >= MAX_PENDING:
+                self._fail('PENDING_LIMIT'); return
+            if self.ordinals[stream] >= 200000:
                 self._fail('INPUT_LIMIT'); return
             self.ordinals[stream] += 1
             rows = len(value) if isinstance(value, list) else int(isinstance(value, dict))

@@ -1,5 +1,15 @@
 # Current verified checkpoint
 
+## 29 October 2026: PR #43 receipt safety corrections, offline only
+
+The primary writer unwraps queued receipt batches even after deactivation or
+rollover. Unsealed prior receipts become INCOMPLETE before replacement; missing
+accounting remains UNKNOWN. Admission now checks combined active/pending-completion
+occupancy against the unchanged 16,384 limit. Regression tests cover primary
+row/schema/timestamp parity across receipt transitions and drain paths. No
+production activation, deployment, schema/IPC change or qualification-policy
+change. Phase 2 remains blocked and Phase 3 closed.
+
 ## 28 October 2026: minimal source-continuity receipt, offline only
 
 Issue #34 adds an opt-in bounded companion receipt on the existing unified
