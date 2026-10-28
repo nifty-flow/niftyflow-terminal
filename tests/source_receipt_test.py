@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from queue import Queue, Full, Empty
 import threading
+import uuid
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,8 +14,8 @@ import pyarrow.parquet as pq
 import pytest
 
 import collectors.source_receipt as module
-from collectors.source_receipt import SourceReceipt, TrackedBatch, review_receipt
-from collectors.session_operations import FlushBarrier
+from collectors.source_receipt import SourceReceipt, TrackedBatch, review_receipt, daily_plan, DAILY_POLICY
+from collectors.session_operations import FlushBarrier, Operations, session_for
 from tests.unified_golden_test import AT, contracts
 from tests.unified_reliability_test import definitions
 
@@ -67,6 +68,20 @@ def write(ns, r, s, items):
 def seal(r, **kw):
     r.checkpoint(producers_stopped=True,at=AT.replace(minute=5),**kw)
     return review_receipt(r.path,r.root)
+
+
+def daily_startup(tmp_path, at=AT):
+    source=tmp_path/'collectors'/'dhan_depth_collector.py';source.parent.mkdir(parents=True);source.write_text('synthetic source')
+    sdk=tmp_path/'docs'/'sdk'/'dhan_sdk_manifest.json';sdk.parent.mkdir(parents=True);sdk.write_text('{}')
+    calendar=tmp_path/'calendar.json';calendar.write_text('{}')
+    operations=Operations(tmp_path/'operations.json',Mock(return_value=True))
+    ns=dict(SOURCE_RECEIPT=None,OPERATIONS=operations,uuid=uuid,os=SimpleNamespace(getenv=lambda _:None),
+        json=json,Path=Path,UNIFIED_ACTIVE=True,MARKETS={'NIFTY':dict(futures_security_id='99',index_security_id='13')},
+        MARKET_DIRS={'NIFTY':{'root':tmp_path/'data'}},BASE_DIR=source.parent,__file__=str(source),
+        hashlib=hashlib,datetime=type(AT),now_ist=lambda:at,SourceReceipt=SourceReceipt,logger=Mock(),
+        daily_plan=daily_plan,DAILY_POLICY=DAILY_POLICY,session_for=session_for,NSE_HOLIDAY_FILE=calendar)
+    definitions({'start_source_receipt','source_receipt_call','report_source_receipt'},ns)
+    return ns
 
 
 def test_tied_quotes_and_depth_ids_reconcile_without_primary_or_ipc_changes(tmp_path):
@@ -347,20 +362,16 @@ def test_malformed_watermark_cannot_claim_later_part_already_durable(tmp_path):
 
 @pytest.mark.parametrize('fault',[None,'mapping','source','date','malformed'])
 def test_opt_in_startup_pins_reviewed_plan_and_failure_never_interrupts_primary(tmp_path,fault):
-    source=tmp_path/'collectors'/'dhan_depth_collector.py';source.parent.mkdir();source.write_text('synthetic source')
-    sdk=tmp_path/'docs'/'sdk'/'dhan_sdk_manifest.json';sdk.parent.mkdir(parents=True);sdk.write_text('{}')
-    p=plan();p['references'].update(collector_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-                                 sdk_manifest_sha256=hashlib.sha256(sdk.read_bytes()).hexdigest())
+    ns=daily_startup(tmp_path)
+    p=daily_plan(AT,plan()['expected'],ns['__file__'],tmp_path/'docs/sdk/dhan_sdk_manifest.json',
+                 session_for(AT,ns['NSE_HOLIDAY_FILE']))
     if fault=='mapping':p['expected']['depth']=['100',2]
     if fault=='source':p['references']['collector_sha256']='0'*64
     if fault=='date':p['start']=p['start'].replace('10-15','10-16')
     p['unrelated_secret']='SYNTHETIC-MUST-NOT-BE-RETAINED'
     file=tmp_path/'plan.json';file.write_text('{' if fault=='malformed' else json.dumps(p))
-    ns=dict(SOURCE_RECEIPT=None,os=SimpleNamespace(getenv=lambda _:str(file)),json=json,Path=Path,
-        UNIFIED_ACTIVE=True,MARKETS={'NIFTY':dict(futures_security_id='99',index_security_id='13')},
-        MARKET_DIRS={'NIFTY':{'root':tmp_path/'data'}},BASE_DIR=source.parent,__file__=str(source),
-        hashlib=hashlib,datetime=type(AT),now_ist=lambda:AT,SourceReceipt=SourceReceipt,logger=Mock())
-    definitions({'start_source_receipt'},ns);ns['start_source_receipt']()
+    ns['os']=SimpleNamespace(getenv=lambda _:str(file))
+    ns['start_source_receipt']()
     if fault:
         assert ns['SOURCE_RECEIPT'] is None and ns['logger'].error.call_count==1
         assert 'SYNTHETIC-MUST-NOT-BE-RETAINED' not in str(ns['logger'].error.call_args)
@@ -399,11 +410,13 @@ def test_queued_primary_survives_receipt_transition_and_drain(tmp_path,kind,tran
                 elif transition=='invalid':r.fail('SYNTHETIC_RECEIPT_FAILURE')
                 elif transition=='hook_error':r.unwrap=Mock(side_effect=RuntimeError('synthetic accounting failure'))
                 elif transition in ('rollover','failed_startup','replaced'):
+                    startup=daily_startup(tmp_path/'startup',AT+timedelta(days=1))
+                    startup.update(SOURCE_RECEIPT=r,MARKET_DIRS={'NIFTY':{'root':r.root}})
+                    ns.update({key:value for key,value in startup.items() if key not in ('start_source_receipt','source_receipt_call','report_source_receipt')})
                     if transition=='failed_startup':
                         broken=tmp_path/'broken-plan.json';broken.write_text('{')
                         ns.update(UNIFIED_ACTIVE=True,os=SimpleNamespace(getenv=lambda _:str(broken)))
                     ns['start_source_receipt']()
-                    if transition=='replaced':ns['SOURCE_RECEIPT']=receipt(r.root)
             return item
     q=TransitionQueue()
     for value in values:
@@ -415,7 +428,7 @@ def test_queued_primary_survives_receipt_transition_and_drain(tmp_path,kind,tran
     ns['_multi_market_writer'](q,kind,kind,'rows',kind+'_writer')
     expected=[row for value in originals for row in (value if isinstance(value,list) else [value])]
     files=list((r.root/module.DIRECTORIES[kind]).rglob('*.parquet'))
-    assert len(files)==1 and ns['STATE']['rows']==len(expected)
+    assert len(files)==1 and ns['STATE']['rows']==len(expected),ns['send_throttled_error'].call_args_list
     baseline=tmp_path/'baseline.parquet';ns['write_parquet_atomic'](expected,baseline)
     actual,wanted=pq.read_table(files[0]),pq.read_table(baseline)
     assert actual.schema==wanted.schema and actual.to_pylist()==wanted.to_pylist()==expected
@@ -426,7 +439,7 @@ def test_queued_primary_survives_receipt_transition_and_drain(tmp_path,kind,tran
         if transition in ('rollover','failed_startup','replaced'):
             assert r.failed=='RECEIPT_DEACTIVATED'
             assert json.loads(r.path.read_text())['state']=='INCOMPLETE'
-        if transition=='replaced':assert seal(ns['SOURCE_RECEIPT'])['status']=='UNKNOWN'
+        if transition in ('rollover','replaced'):assert review_receipt(ns['SOURCE_RECEIPT'].path,r.root)['status']=='UNKNOWN'
         assert seal(r)['status']=='UNKNOWN'
 
 
@@ -447,3 +460,157 @@ def test_combined_pending_occupancy_is_enforced_before_allocation(tmp_path,monke
     write(contracts(),r,'futures',[first,next_row])
     assert sum(pq.read_metadata(p).num_rows for p in tmp_path.rglob('*.parquet'))==2
     assert seal(r)['status']=='UNKNOWN'
+
+
+def test_automatic_daily_plan_rollover_and_expiry_without_environment_changes(tmp_path):
+    ns=daily_startup(tmp_path);ns['start_source_receipt']();first=ns['SOURCE_RECEIPT']
+    assert first.status()['state']=='OPEN'
+    state=ns['OPERATIONS'].day(AT.date().isoformat())['source_receipt']
+    assert state['mode']=='AUTOMATIC' and state['policy']==DAILY_POLICY
+    assert state['plan']['start'].endswith('T09:15:00+05:30')
+    assert state['plan']['end'].endswith('T10:30:00+05:30')
+    assert state['plan']['references']['collector_sha256']==hashlib.sha256(Path(ns['__file__']).read_bytes()).hexdigest()
+    ns['start_source_receipt']();assert ns['SOURCE_RECEIPT'] is first
+    assert len(list(first.path.parent.glob('*.json')))==1
+    ns['now_ist']=lambda:AT+timedelta(days=1)
+    ns['MARKETS']['NIFTY']['futures_security_id']='100'  # normal expiry resolution
+    ns['start_source_receipt']();second=ns['SOURCE_RECEIPT']
+    assert second.run_id!=first.run_id and second.day!=first.day
+    assert second.expected=={'depth':['100',2],'futures':['100',2],'spot':['13',0]}
+    assert second.records[0]['references']['instrument_mapping_sha256']!=first.records[0]['references']['instrument_mapping_sha256']
+    assert not any(second.generations.values()) and not any(second.ordinals.values())
+    assert json.loads(first.path.read_text())['state']=='INCOMPLETE'
+    assert second.status()['state']=='OPEN'
+
+
+@pytest.mark.parametrize('identity',[None,'','0','bad'])
+def test_daily_invalid_identity_is_unknown_without_fallback_or_retries(tmp_path,identity):
+    ns=daily_startup(tmp_path);ns['MARKETS']['NIFTY']['futures_security_id']=identity
+    ns['start_source_receipt']()
+    record=ns['OPERATIONS'].day(AT.date().isoformat())['source_receipt']
+    assert record['state']=='UNKNOWN' and record['reason']=='RECEIPT_IDENTITY_UNKNOWN'
+    assert ns['SOURCE_RECEIPT'] is None
+    ns['MARKETS']['NIFTY']['futures_security_id']='99'
+    ns['start_source_receipt']()
+    assert ns['SOURCE_RECEIPT'] is None and not list((tmp_path/'data').rglob('*.json'))
+    assert record['reason']=='RECEIPT_IDENTITY_UNKNOWN'
+
+
+def test_interrupted_daily_recording_is_not_resumed_or_replaced(tmp_path):
+    ns=daily_startup(tmp_path);ns['start_source_receipt']();r=ns['SOURCE_RECEIPT']
+    raw=r.path.read_bytes()
+    ns['SOURCE_RECEIPT']=None
+    ns['OPERATIONS']=Operations(ns['OPERATIONS'].path,Mock(return_value=True))
+    ns['start_source_receipt']();ns['report_source_receipt']()
+    record=ns['OPERATIONS'].day(r.day)['source_receipt']
+    assert record['state']=='UNKNOWN' and record['reason']=='INTERRUPTED_RECEIPT_RUN'
+    assert len(list(r.path.parent.glob('*.json')))==1 and r.path.read_bytes()==raw
+    assert review_receipt(r.path,r.root)['status']=='UNKNOWN'
+    assert 'INTERRUPTED_RECEIPT_RUN' in ns['OPERATIONS'].sender.call_args.args[0]
+
+
+def test_existing_unregistered_receipt_is_preserved_without_second_daily_run(tmp_path):
+    ns=daily_startup(tmp_path);root=ns['MARKET_DIRS']['NIFTY']['root'];old=receipt(root);old.checkpoint()
+    before=old.path.read_bytes();ns['start_source_receipt']()
+    assert ns['SOURCE_RECEIPT'] is None and old.path.read_bytes()==before
+    assert ns['OPERATIONS'].day(old.day)['source_receipt']['reason']=='EXISTING_RECEIPT_EVIDENCE'
+
+
+@pytest.mark.parametrize('failure',['operations','receipt'])
+def test_daily_durability_failure_does_not_raise_into_session_startup(tmp_path,monkeypatch,failure):
+    ns=daily_startup(tmp_path)
+    if failure=='operations':ns['OPERATIONS'].save=Mock(side_effect=OSError('synthetic unavailable ledger'))
+    else:monkeypatch.setattr(module,'write_durable_json',Mock(side_effect=OSError('synthetic receipt disk failure')))
+    ns['start_source_receipt']()
+    record=ns['OPERATIONS'].day(AT.date().isoformat())['source_receipt']
+    assert record['state']=='UNKNOWN'
+    assert ns['SOURCE_RECEIPT'] is None or ns['SOURCE_RECEIPT'].status()['state']=='UNKNOWN'
+    assert not list((tmp_path/'data').rglob('*.parquet'))
+
+
+def test_daily_monitor_announces_start_and_durable_completion_once(tmp_path):
+    ns=daily_startup(tmp_path);ns['start_source_receipt']();r=ns['SOURCE_RECEIPT']
+    ns['report_source_receipt']();ns['report_source_receipt']()
+    assert ns['OPERATIONS'].sender.call_count==1
+    end=AT.replace(hour=10,minute=30)
+    for s in module.STREAMS:r.track(s,[],end,*r.expected[s])
+    ns.update(STOP_EVENT=SimpleNamespace(wait=Mock(side_effect=[False,True])),
+        now_ist=lambda:end,IPC_PUBLISHER=None,SESSION_ACTIVE=threading.Event(),operational_report=Mock())
+    definitions({'monitor_stale_feeds'},ns);ns['monitor_stale_feeds']()
+    assert r.status()['state']=='SEAL'
+    assert ns['OPERATIONS'].day(r.day)['source_receipt']['state']=='COMPLETED'
+    assert ns['OPERATIONS'].sender.call_count==2
+    assert 'independent reconciliation/qualification pending' in ns['OPERATIONS'].sender.call_args.args[0]
+    ns['report_source_receipt']();assert ns['OPERATIONS'].sender.call_count==2
+
+
+def test_completion_notification_waits_for_receipt_durability(tmp_path,monkeypatch):
+    ns=daily_startup(tmp_path);ns['start_source_receipt']();r=ns['SOURCE_RECEIPT']
+    entered,release=threading.Event(),threading.Event();real=module.write_durable_json
+    def blocked(*args):entered.set();assert release.wait(5);real(*args)
+    monkeypatch.setattr(module,'write_durable_json',blocked)
+    worker=threading.Thread(target=r.checkpoint,kwargs=dict(producers_stopped=True,at=AT.replace(hour=10,minute=30)))
+    worker.start();assert entered.wait(5)
+    try:
+        assert r.sealed and r.status()['state']=='OPEN'
+        ns['report_source_receipt']()
+        assert ns['OPERATIONS'].sender.call_count==1 and 'STARTED' in ns['OPERATIONS'].sender.call_args.args[0]
+    finally:release.set();worker.join(5)
+    ns['report_source_receipt']();assert 'COMPLETED' in ns['OPERATIONS'].sender.call_args.args[0]
+
+
+def test_failed_seal_and_failed_notification_never_claim_completion_or_retry_send(tmp_path,monkeypatch):
+    ns=daily_startup(tmp_path);ns['start_source_receipt']();r=ns['SOURCE_RECEIPT']
+    ns['OPERATIONS'].sender.return_value=False
+    ns['report_source_receipt']();ns['report_source_receipt']()
+    assert ns['OPERATIONS'].sender.call_count==1
+    monkeypatch.setattr(module,'write_durable_json',Mock(side_effect=OSError('synthetic disk failure')))
+    r.checkpoint(producers_stopped=True,at=AT.replace(hour=10,minute=30))
+    ns['report_source_receipt']();ns['report_source_receipt']()
+    assert r.status()['state']=='UNKNOWN' and ns['OPERATIONS'].sender.call_count==2
+    assert all('COMPLETED' not in c.args[0] for c in ns['OPERATIONS'].sender.call_args_list)
+    assert 'RECEIPT_PERSISTENCE_FAILED' in ns['OPERATIONS'].sender.call_args.args[0]
+
+
+def test_automatic_receipt_precedes_actual_session_source_start(tmp_path):
+    import time
+    ns=daily_startup(tmp_path);stop,active=threading.Event(),threading.Event()
+    def sources():
+        assert ns['SOURCE_RECEIPT'].status()['state']=='OPEN'
+        assert active.is_set()
+        stop.set()
+    ns.update(wait_for_authenticated_session=lambda:True,_wait_for_session_start=lambda:True,
+        reset_session_state=lambda _:None,ensure_access_token_valid=lambda _:True,SESSION_ACTIVE=active,
+        time=time,STOP_EVENT=stop,start_session_feed_threads=sources,send_telegram=Mock(),
+        session_feed_metrics=lambda _:({},None,None),stop_session_feeds=active.clear,flush_session_writers=Mock(),
+        MARKET_CLOSE=AT.replace(hour=15,minute=40).time())
+    definitions({'run_one_trading_session'},ns);ns['run_one_trading_session']()
+    assert ns['SOURCE_RECEIPT'] and ns['flush_session_writers'].call_count==1
+
+
+def test_completed_daily_receipt_survives_restart_without_duplicate_or_rewrite(tmp_path):
+    ns=daily_startup(tmp_path);ns['start_source_receipt']();r=ns['SOURCE_RECEIPT']
+    r.checkpoint(producers_stopped=True,at=AT.replace(hour=10,minute=30))
+    ns['report_source_receipt']();before=r.path.read_bytes()
+    ns['SOURCE_RECEIPT']=None
+    ns['OPERATIONS']=Operations(ns['OPERATIONS'].path,Mock(return_value=True))
+    ns['start_source_receipt']();ns['report_source_receipt']()
+    assert ns['SOURCE_RECEIPT'] is None and r.path.read_bytes()==before
+    assert ns['OPERATIONS'].day(r.day)['source_receipt']['state']=='COMPLETED'
+    assert not ns['OPERATIONS'].sender.called and len(list(r.path.parent.glob('*.json')))==1
+
+
+@pytest.mark.parametrize('setting',['closed','short','legacy','elapsed'])
+def test_ineligible_daily_configuration_does_not_shift_the_window(tmp_path,setting):
+    ns=daily_startup(tmp_path)
+    if setting=='legacy':ns['UNIFIED_ACTIVE']=False
+    elif setting=='elapsed':ns['now_ist']=lambda:AT.replace(hour=11)
+    else:
+        session=session_for(AT,ns['NSE_HOLIDAY_FILE'])
+        if setting=='closed':session['status']='CLOSED'
+        else:session['close']=AT.replace(hour=10,minute=0)
+        ns['session_for']=lambda *args:session
+    ns['start_source_receipt']();ns['report_source_receipt']()
+    assert ns['SOURCE_RECEIPT'] is None
+    assert ns['OPERATIONS'].day(AT.date().isoformat())['source_receipt']['state']=='UNKNOWN'
+    assert 'UNKNOWN' in ns['OPERATIONS'].sender.call_args.args[0]

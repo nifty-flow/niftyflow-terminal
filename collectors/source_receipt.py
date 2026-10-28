@@ -8,7 +8,7 @@ research policy remain independent requirements.
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -28,6 +28,29 @@ SELECTION = {'depth': 'decoded depth observations', 'futures': 'Full Data', 'spo
 MAX_RECORDS = 512
 MAX_BYTES = 2 * 1024 * 1024
 MAX_PENDING = 16384
+DAILY_POLICY = 'PHASE2_DAILY_0915_1030_V1'
+
+
+def daily_plan(now, expected, collector_path, sdk_path, session):
+    """Approved collector-owned plan, after daily resolution; no acquisition."""
+    if now.tzinfo is None: raise ValueError('RECEIPT_TIME_UNKNOWN')
+    now = now.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    end = start+timedelta(minutes=75)
+    if (session.get('status') != 'TRADING' or session.get('date') != now.date().isoformat()
+            or session['open'] > start or session['close'] < end):
+        raise ValueError('UNSUPPORTED_RECEIPT_SESSION')
+    if now >= end: raise ValueError('RECEIPT_WINDOW_ELAPSED')
+    if (set(expected) != set(STREAMS) or any(
+            not isinstance(expected[s][0], str) or not expected[s][0].isascii()
+            or not expected[s][0].isdigit() or int(expected[s][0]) <= 0
+            or expected[s][1] != (0 if s == 'spot' else 2) for s in STREAMS)
+            or expected['depth'] != expected['futures']):
+        raise ValueError('RECEIPT_IDENTITY_UNKNOWN')
+    return dict(start=start.isoformat(), end=end.isoformat(), expected=deepcopy(expected),
+                references=dict(collector_sha256=hashlib.sha256(Path(collector_path).read_bytes()).hexdigest(),
+                    sdk_manifest_sha256=hashlib.sha256(Path(sdk_path).read_bytes()).hexdigest(),
+                    instrument_mapping_sha256=hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()))
 
 
 def timestamp_ns(value):
@@ -90,6 +113,7 @@ class SourceReceipt:
         self.lock = threading.RLock()
         self.persistence_lock = threading.Lock()
         self.last_checkpoint = None
+        self.durable_state = None
         self.sealed_downstream = None
         self.local = threading.local()
         self.records = []
@@ -347,8 +371,15 @@ class SourceReceipt:
                 if digest == self.last_checkpoint: return
                 write_durable_json(self.path, doc)
                 self.last_checkpoint = digest
+                with self.lock: self.durable_state = doc['state']
         except Exception:
             self.fail('RECEIPT_PERSISTENCE_FAILED')
+
+    def status(self):
+        """Operational state only; a seal is reported only after durable save."""
+        with self.lock:
+            return dict(state='UNKNOWN' if self.failed else self.durable_state or 'UNKNOWN',
+                        reason=self.failed, run_id=self.run_id, date=self.day, path=str(self.path))
 
 
 def review_receipt(path, root):

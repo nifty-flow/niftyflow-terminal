@@ -1,18 +1,29 @@
 # Bounded source-continuity receipt — Issue #34
 
-28 October 2026. Offline implementation only. This implements Task 1 of the
+29 October 2026. Offline implementation only. This implements Task 1 of the
 approved Phase 2 unblocking review; no deployment, capture activation, new
 acquisition owner, SDK/IPC contract, AMT change or research qualification.
 
 ## Scope and activation
 
 `collectors/source_receipt.py` records metadata on the existing unified collector
-path. It is **disabled unless an explicitly reviewed
-`NIFTYFLOW_SOURCE_RECEIPT_PLAN` is supplied**. No environment file, deployed
-configuration or deployment controller is changed by this implementation.
-Production enablement is a separately approved action. PR #38 remains disabled.
+path. The approved **PHASE2_DAILY_0915_1030_V1** policy now automatically prepares
+one daily plan at existing pre-acquisition session startup, after the singleton
+collector has resolved that day's instruments. This policy is the narrowly scoped
+approval for collector-owned plan generation; it is not source qualification or
+a general provenance/automatic research policy. No production environment,
+deployment controller or installed service is changed by this source PR.
+Deployment requires separate approval. PR #38 remains disabled.
 
-An optional plan contains only:
+No daily JSON, environment change or restart is required in automatic mode.
+The fixed receipt window is **[09:15,10:30) IST**; the qualification block remains
+**[09:45,10:15)** with unchanged rules. Calendar sessions that cannot contain the
+fixed window remain UNKNOWN rather than shifting it. Legacy acquisition does not
+gain a receipt or a new acquisition owner.
+An initial startup after 10:30 also remains UNKNOWN; it cannot create an empty
+receipt and report that the already-missed window completed.
+
+The generated plan retains the existing reviewed plan contract:
 
 - `start`, `end`: aware ISO timestamps in the chosen session, at most 75 minutes.
 - `expected`: `depth`, `futures`, `spot`, each `["security_id", segment]`.
@@ -23,6 +34,23 @@ An optional plan contains only:
   collector source and `docs/sdk/dhan_sdk_manifest.json`. The last is SHA-256
   of UTF-8 `json.dumps(expected, sort_keys=True)`; the date and actual resolved
   mapping must also agree. Existing pinned-SDK startup validation still applies.
+
+The resolved IDs, source/SDK fingerprints and canonical mapping hash are generated
+from installed files and the day's normal instrument resolution, including expiry
+rollover. `Operations.day(date)['source_receipt']` stores the plan, policy, UUID
+and PREPARED/STARTED/COMPLETED/UNKNOWN state. The UUID reservation is saved before
+any receipt is created. Repeated startup in the same process is idempotent;
+after process interruption the same day is UNKNOWN, without resuming counters,
+adopting generations or creating another receipt. A recorded completed day is
+preserved. Existing same-day receipt evidence without a reservation also prevents
+replacement. The next eligible day gets a fresh plan/UUID automatically.
+
+An optional `NIFTYFLOW_SOURCE_RECEIPT_PLAN` remains an explicit reviewed-file
+assertion: its four contract fields must exactly match the approved daily plan.
+An invalid/stale override fails UNKNOWN, never silently falls back to automatic
+mode. An obsolete date-pinned override must be removed once during a separately
+approved configuration migration to use automatic mode; no daily edits follow.
+The fixed policy does not accept an override that changes the receipt window.
 
 START additionally records SHA-256 of the concatenated installed
 `source_receipt.py` and `session_operations.py` bytes, so recorder/durability
@@ -109,6 +137,15 @@ Market callbacks do not read/write the receipt or hash files. Existing Parquet
 writer and monitor threads perform persistence; disk I/O does not hold the
 callback metadata lock. There is no new worker/service/subscriber. Unchanged
 snapshots do not trigger another write. Sealed downstream counters are frozen.
+
+The existing monitor and final drain/shutdown paths use Operations.once for
+bounded daily STARTED/COMPLETED/UNKNOWN notifications, outside callbacks. STARTED
+attests to a durable START, not fresh upstream observations. COMPLETED requires
+the successfully persisted SEAL, not the in-memory sealed flag; independent
+archive reconciliation and qualification remain pending. Failures use fixed
+sanitized reason codes. Existing Telegram ATTEMPTED/DELIVERY_UNCONFIRMED semantics
+still apply; a delivery failure never interrupts primary acquisition or retries
+until green. These messages do not replace opening/EOD reporting.
 
 Hard bounds: **512 records including closure, 2 MiB serialized output, 16,384
 pending/accounting tickets, 512 spans per part, 200,000 observed inputs per

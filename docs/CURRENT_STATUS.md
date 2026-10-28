@@ -1,5 +1,16 @@
 # Current verified checkpoint
 
+## 29 October 2026: automatic daily receipt policy, source only
+
+The unified collector prepares the approved daily 09:15–10:30 IST plan after
+instrument resolution and before acquisition, without a daily file or environment
+change. Existing Operations durability reserves one daily attempt, retains plan
+fingerprints and reports durable START, completion or UNKNOWN. Interrupted runs
+are not resumed/replaced to manufacture continuity; the next eligible day starts
+fresh. The 09:45–10:15 qualification block, primary rows/IPC, singleton and all
+receipt bounds remain unchanged. No production activation, deployment or restart
+was performed. Phase 2 remains blocked and Phase 3 closed.
+
 ## 29 October 2026: PR #43 receipt safety corrections, offline only
 
 The primary writer unwraps queued receipt batches even after deactivation or
