@@ -9,14 +9,14 @@
   "legacy_terminal_venv": "/REPLACE_WITH_ORIGINAL/terminal-env",
   "paths": {
     "COLLECTOR_DATA_ROOT": "/REPLACE_WITH_ORIGINAL/data",
-    "CONSTITUENTS_DATA_DIR": "/REPLACE_WITH_ORIGINAL/data/dhan/nifty/constituents",
+    "CONSTITUENTS_DATA_DIR": "/REPLACE_WITH_ORIGINAL/data/nifty/constituents",
     "COLLECTOR_ENV_FILE": "/REPLACE_WITH_ORIGINAL/.env",
     "NSE_HOLIDAY_FILE": "/REPLACE_WITH_ORIGINAL/nse_holidays.json",
     "COLLECTOR_LOCK_FILE": "/REPLACE_WITH_ORIGINAL/dhan_depth_collector.lock"
   },
   "baseline_paths": {
     "COLLECTOR_DATA_ROOT": "/REPLACE_WITH_ORIGINAL/data",
-    "CONSTITUENTS_DATA_DIR": "/REPLACE_WITH_ORIGINAL/data/dhan/nifty/constituents",
+    "CONSTITUENTS_DATA_DIR": "/REPLACE_WITH_ORIGINAL/data/nifty/constituents",
     "COLLECTOR_ENV_FILE": "/REPLACE_WITH_ORIGINAL/.env",
     "NSE_HOLIDAY_FILE": "/REPLACE_WITH_ORIGINAL/nse_holidays.json",
     "COLLECTOR_LOCK_FILE": "/REPLACE_WITH_ORIGINAL/dhan_depth_collector.lock"

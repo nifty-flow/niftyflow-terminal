@@ -82,7 +82,7 @@ def test_equity_reference_schema_precision_and_session_reset(tmp_path):
     assert writer.drops == 1
     stop = threading.Event(); stop.set()
     writer.run(stop)
-    files = list((tmp_path/'date=2026-10-15').glob('part-*.parquet'))
+    files = list((tmp_path/'2026/10/15').glob('part-*.parquet'))
     assert len(files) == 1 and writer.errors == 0
     import pyarrow.parquet as pq
     baseline = tmp_path/'baseline.parquet'
