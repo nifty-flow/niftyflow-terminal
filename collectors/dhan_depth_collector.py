@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, time as dt_time, timedelta, timezone
 from itertools import count
 from pathlib import Path
@@ -27,14 +28,14 @@ if __package__:
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from .local_ipc import Publisher
-    from .source_receipt import SourceReceipt, TrackedBatch
+    from .source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
                                 split_packets, safe_error, verify_sdk_artifact, source_timestamp, validate_depth_frame,
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from local_ipc import Publisher
-    from source_receipt import SourceReceipt, TrackedBatch
+    from source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
 
 
 # ============================================================
@@ -87,30 +88,93 @@ def source_receipt_call(method, *args, **kwargs):
 
 
 def start_source_receipt():
-    """Opt-in reviewed 75-minute plan; called before producers, never a callback."""
+    """One approved daily attempt, after resolution and before acquisition."""
     global SOURCE_RECEIPT
-    if SOURCE_RECEIPT is not None and not SOURCE_RECEIPT.sealed:
-        source_receipt_call('fail', 'RECEIPT_DEACTIVATED')
-        source_receipt_call('checkpoint')
-    SOURCE_RECEIPT = None
-    path = os.getenv('NIFTYFLOW_SOURCE_RECEIPT_PLAN')
-    if not path: return
+    operations = globals().get('OPERATIONS')
+    date = now_ist().date().isoformat()
+    recorder = None
     try:
-        if not UNIFIED_ACTIVE: raise ValueError('Unified owner required')
-        plan = json.loads(Path(path).read_text(encoding='utf-8'))
+        if operations is None: raise ValueError('RECEIPT_OPERATIONS_UNAVAILABLE')
+        with operations.lock:
+            existing = operations.day(date).get('source_receipt')
+            if existing is not None:
+                if SOURCE_RECEIPT is not None and SOURCE_RECEIPT.run_id == existing['run_id']:
+                    return
+                if existing['state'] not in ('COMPLETED', 'UNKNOWN'):
+                    existing.update(state='UNKNOWN', reason='INTERRUPTED_RECEIPT_RUN')
+                    operations.save()
+                return  # Never resume or create a second same-day receipt.
+            record = dict(run_id=uuid.uuid4().hex, policy=DAILY_POLICY, state='PREPARED', reason=None)
+            operations.day(date)['source_receipt'] = record
+            operations.save()  # Reserve durably before creating any receipt.
+        if SOURCE_RECEIPT is not None and not SOURCE_RECEIPT.sealed:
+            source_receipt_call('fail', 'RECEIPT_DEACTIVATED')
+            source_receipt_call('checkpoint')
+        SOURCE_RECEIPT = None
+        if not UNIFIED_ACTIVE: raise ValueError('UNIFIED_RECEIPT_OWNER_REQUIRED')
+        if next((MARKET_DIRS['NIFTY']['root']/'_source_receipts'/date).glob('*.json'), None) is not None:
+            raise ValueError('EXISTING_RECEIPT_EVIDENCE')
         expected = {'depth': [str(MARKETS['NIFTY']['futures_security_id']), 2],
                     'futures': [str(MARKETS['NIFTY']['futures_security_id']), 2],
                     'spot': [str(MARKETS['NIFTY']['index_security_id']), 0]}
-        refs = plan['references']
-        if (plan['expected'] != expected or datetime.fromisoformat(plan['start']).date() != now_ist().date()
-                or refs['collector_sha256'] != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-                or refs['sdk_manifest_sha256'] != hashlib.sha256((BASE_DIR.parent/'docs/sdk/dhan_sdk_manifest.json').read_bytes()).hexdigest()
-                or refs['instrument_mapping_sha256'] != hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()):
-            raise ValueError('Receipt plan differs from installed source/mapping/date')
-        SOURCE_RECEIPT = SourceReceipt(MARKET_DIRS['NIFTY']['root'], plan)
-        SOURCE_RECEIPT.checkpoint()
+        plan = daily_plan(now_ist(), expected, __file__, BASE_DIR.parent/'docs/sdk/dhan_sdk_manifest.json',
+                          session_for(now_ist(), NSE_HOLIDAY_FILE))
+        path = os.getenv('NIFTYFLOW_SOURCE_RECEIPT_PLAN')
+        if path:
+            reviewed = json.loads(Path(path).read_text(encoding='utf-8'))
+            if any(reviewed[k] != plan[k] for k in plan): raise ValueError('REVIEWED_RECEIPT_PLAN_MISMATCH')
+        with operations.lock:
+            record.update(plan=plan, mode='REVIEWED_FILE' if path else 'AUTOMATIC')
+            operations.save()
+        recorder = SourceReceipt(MARKET_DIRS['NIFTY']['root'], plan, run_id=record['run_id'])
+        recorder.checkpoint()
+        if recorder.failed: raise ValueError(recorder.failed)
+        with operations.lock:
+            record['state'] = 'STARTED'
+            operations.save()
+        SOURCE_RECEIPT = recorder
+    except Exception as exc:
+        reason = str(exc)
+        if not reason or any(c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ_' for c in reason): reason = type(exc).__name__
+        if recorder is not None:
+            recorder.fail(reason)
+            recorder.checkpoint()
+            SOURCE_RECEIPT = recorder
+        elif SOURCE_RECEIPT is not None: source_receipt_call('fail', reason)
+        if operations is not None:
+            try:
+                with operations.lock:
+                    record = operations.day(date).get('source_receipt')
+                    if record is not None: record.update(state='UNKNOWN', reason=reason)
+                    operations.save()
+            except Exception: pass
+        logger.error('Source receipt unavailable; qualification UNKNOWN; primary acquisition unchanged: %s', reason)
+
+
+def report_source_receipt():
+    """Existing monitor/shutdown only: durable Operations notifications, no callbacks."""
+    operations = globals().get('OPERATIONS')
+    if operations is None: return
+    try:
+        date = now_ist().date().isoformat()
+        with operations.lock:
+            record = operations.day(date).get('source_receipt')
+            if record is None: return
+            previous = (record['state'], record.get('reason'))
+            if SOURCE_RECEIPT is not None and SOURCE_RECEIPT.run_id == record['run_id']:
+                status = SOURCE_RECEIPT.status()
+                if status['state'] == 'UNKNOWN': record.update(state='UNKNOWN', reason=status['reason'])
+                elif status['state'] == 'SEAL': record.update(state='COMPLETED', reason=None)
+            if previous != (record['state'], record.get('reason')): operations.save()
+            prefix = 'SOURCE RECEIPT '+date+' run='+record['run_id']+'; '
+            if record['state'] in ('STARTED','COMPLETED'):
+                operations.once(date, 'source-receipt-started', prefix+'STARTED durable START; window 09:15-10:30 IST; qualification UNKNOWN')
+            if record['state'] == 'COMPLETED':
+                operations.once(date, 'source-receipt-completed', prefix+'COMPLETED durable seal; independent reconciliation/qualification pending')
+            elif record['state'] == 'UNKNOWN':
+                operations.once(date, 'source-receipt-failed', prefix+'UNKNOWN: '+str(record.get('reason')))
     except Exception:
-        logger.error('Source receipt unavailable; qualification UNKNOWN; primary acquisition unchanged')
+        logger.error('Source receipt operational report unavailable; qualification UNKNOWN')
 
 
 def ipc_monitor():
@@ -4306,6 +4370,7 @@ def monitor_stale_feeds():
         current = now_ist()
         if globals().get('SOURCE_RECEIPT') is not None:
             source_receipt_call('checkpoint', downstream=IPC_PUBLISHER.health() if IPC_PUBLISHER is not None else {})
+        if globals().get('report_source_receipt') is not None: report_source_receipt()
         session = session_for(current, NSE_HOLIDAY_FILE)
         if OPERATIONS is not None and session['status'] == 'TRADING':
             if session['report'] <= current < session['close']:
@@ -4359,6 +4424,7 @@ def flush_session_writers(timeout=60):
             source_receipt_call('fail', 'PRIMARY_DRAIN_INCOMPLETE')
         source_receipt_call('checkpoint', producers_stopped=producers_stopped, at=now_ist(),
                             downstream=IPC_PUBLISHER.health() if IPC_PUBLISHER is not None else {})
+    if globals().get('report_source_receipt') is not None: report_source_receipt()
     return results
 
 
@@ -4429,6 +4495,7 @@ def shutdown():
         if unfinished or globals().get('WRITER_ERRORS'):
             source_receipt_call('fail', 'SHUTDOWN_DRAIN_INCOMPLETE')
         source_receipt_call('checkpoint', producers_stopped=not producer_unfinished, at=now_ist())
+    if globals().get('report_source_receipt') is not None: report_source_receipt()
     if unfinished or globals().get('WRITER_ERRORS'):
         raise RuntimeError('Parquet shutdown drain incomplete: '+','.join(unfinished))
     logger.info('All core Parquet writers drained before singleton lock release')
