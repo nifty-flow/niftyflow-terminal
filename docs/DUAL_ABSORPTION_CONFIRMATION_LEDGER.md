@@ -50,6 +50,12 @@ admissions. Eligible initial events create both arm attempts. Directional groups
 are fixed `[A,A+120s)`; later members do not delay A, move its boundary, extend its
 deadline or become an earlier strength filter. New groups can overlap pending
 ones. Barriers close groups to subsequent membership across uncertain state.
+Explicit barriers also advance the analytical epoch and discard cached quotes/
+bar snapshots. Internal event/group IDs use `epoch:original-ID`; every event and
+attempt retains `original_event_id`, epoch and original publication order. Reused
+Event Engine IDs in a new epoch remain accountable even with UNKNOWN evidence;
+duplicates within the same epoch still raise. No qualification is inferred from
+an epoch change, and confirmations/groups cannot link across it.
 
 BUY near causal developing VAH maps to SHORT; SELL near VAL maps to LONG. Location
 uses the latest original futures reference quote available at A, age <=2.5s,
@@ -94,6 +100,10 @@ entry, outward structural SL ±0.10 analytical points, favorable objectives roun
 toward entry/front-run one exchange tick. The nearest two must remain distinct
 and favorable; a too-close nearest target is terminal, never skipped to rescue a
 farther plan. Targets retain source provenance. References use (1 lot,1 lot).
+The complete favorable objective pool is rounded/front-run and deduplicated
+before selecting those two; tick-equivalent objectives merge their provenance.
+The older reclaim observer retains its unchanged nearest-two default; only this
+ledger requests the complete unrounded pool from the shared helper.
 
 Optional `reviewed_costs` follows the existing PaperPlan reviewed-policy contract.
 Its unchanged charge calculator is reused with base slippage at least two ticks
@@ -111,7 +121,8 @@ hash require separate review/compatibility admission before any qualifying run.
 They do not silently replace the frozen baseline. Tests are entirely synthetic,
 including actual existing Execution/AMT bar publications without persistence.
 
-Verification: 30 new synthetic ledger tests cover both directions/timeframes,
+Verification: 34 synthetic ledger cases (including the permanent independent-review
+regressions) cover both directions/timeframes,
 the original engine publication path, first-failure and missing-publication
 terminality, E timing/quality, grouping/deduplication, source barriers, targets,
 metadata and conservative cost scenarios. The old reclaim regression suite also

@@ -168,7 +168,7 @@ def test_exact_group_boundary_and_overlapping_pending_groups():
     for sec in range(56,176):
         evs=[event(T+sec*NS,eid='linked')] if sec==174 else [event(T+sec*NS,eid='new')] if sec==175 else []
         feed(o,T+sec*NS,events=evs)
-    assert [g['event_ids'] for g in o.groups]==[['1','linked'],['new']]
+    assert [g['event_ids'] for g in o.groups]==[['0:1','0:linked'],['0:new']]
     assert len(o.attempts)==4 and o.attempts[0]['deadline_ns']==a+600*NS
 
 
@@ -268,7 +268,7 @@ def test_same_time_dedup_and_disjoint_selection_are_before_geometry_quality():
         evs=[event(T+sec*NS,eid='second')] if sec==121 else []
         feed(o,T+sec*NS,events=evs,price=99 if sec>=250 else 101,bars=bs)
     result=o.snapshot();eps=[e for e in result['episodes'] if e['minutes']==5]
-    assert len(eps)==1 and eps[0]['linked_attempt_ids']==['1:5','second:5']
+    assert len(eps)==1 and eps[0]['linked_attempt_ids']==['0:1:5','0:second:5']
     assert eps[0]['available_order'][0]==a and eps[0]['disjoint']
 
 
