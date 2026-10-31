@@ -111,9 +111,9 @@ def _geometry(attempt, state, order, day, contract, costs):
     # Actual C remains immutable in the attempt; no PaperPlan observation supplied.
     ep = dict(sign=attempt['sign'], structural_extreme=attempt['structural_extreme'],
               confirmation_order=list(order))
-    raw = research_geometry(ep, state)
+    raw = research_geometry(ep, state, full_objective_pool=True)
     out['unrounded_references'] = raw
-    if (raw.get('objective_pool') != 'COMPLETE_CURRENT_SESSION' or len(raw.get('targets', [])) != 2 or
+    if (raw.get('objective_pool') != 'COMPLETE_CURRENT_SESSION' or len(raw.get('targets', [])) < 2 or
             raw.get('reasons') or 'entry_reference' not in raw):
         out['reasons'] = raw.get('reasons') or ['TARGETS_OR_STRUCTURE_UNKNOWN']; return out
     c = _reviewed_contract(contract, attempt['identity'], day, order[0])
@@ -126,15 +126,19 @@ def _geometry(attempt, state, order, day, contract, costs):
         tick = Decimal(c['exchange_tick_size'])
         entry = _round(Decimal(raw['entry_reference']), tick, sign == 1)
         stop = _round(Decimal(raw['structural_sl']), tick, sign == -1)
-        targets = sorted({_round(Decimal(t['price']), tick, sign == -1)-sign*tick
-                          for t in raw['targets']}, reverse=sign == -1)
+        grouped = {}
+        for objective in raw['targets']:
+            target = _round(Decimal(objective['price']), tick, sign == -1)-sign*tick
+            grouped.setdefault(target, []).extend(deepcopy(objective['sources']))
+        prices = sorted(grouped, reverse=sign == -1)
         # A too-close nearest objective is terminal; never rescue it with a farther one.
-        if (stop <= 0 or sign*(entry-stop) <= 0 or len(targets) != 2 or
-                any(t <= 0 or sign*(t-entry) <= 0 for t in targets)):
+        if (stop <= 0 or sign*(entry-stop) <= 0 or len(prices) < 2 or
+                any(t <= 0 or sign*(t-entry) <= 0 for t in prices)):
             out['reasons'].append('ROUNDING_OR_OBJECTIVE_TOO_CLOSE'); return out
+        targets = prices[:2]
         out.update(status='DETACHED_REFERENCES', entry_reference=_text(entry),
                    structural_sl=_text(stop), targets=[dict(label='TP'+str(i+1), price=_text(t),
-                   sources=deepcopy(raw['targets'][i]['sources'])) for i,t in enumerate(targets)],
+                   sources=grouped[t]) for i,t in enumerate(targets)],
                    tranche_lots=[1,1], contract_reference=contract['review_reference'])
         try:
             scenarios = {}
@@ -169,6 +173,7 @@ class ConfirmationLedger:
         self.last_order = self.quote = None
         self.seen_events, self.bars, self.last_stream = set(), {}, {}
         self.quarantine_until = 0; self.finished = False
+        self.epoch = 0
 
     def _end(self, a, status, reason, order):
         a.update(status=status, reasons=[reason] if isinstance(reason,str) else list(reason),
@@ -189,6 +194,13 @@ class ConfirmationLedger:
         state, evidence, events, bars = deepcopy(state), deepcopy(evidence), deepcopy(events), deepcopy(bars)
         self.last_order = order
         failures = [str(barrier)] if barrier else []
+        if barrier:
+            # An explicit analytical/loss reset may restart Event Engine IDs
+            # without changing the upstream collector generation. Preserve IDs
+            # as annotations; namespace internal accounting by this barrier epoch.
+            self.epoch += 1
+            self.quote = None
+            self.bars = {}
         previous = self.last_stream.get(kind); self.last_stream[kind] = ns
         limits = {'depth':1500, 'futures':2500, 'spot':5000}
         if kind in limits and previous is not None and ns-previous > limits[kind]*MS:
@@ -296,9 +308,12 @@ class ConfirmationLedger:
         for ev in events:
             if ev.get('classification') != 'ABSORPTION_CANDIDATE':continue
             eid = ev.get('engine_event_id')
-            if eid is None or str(eid) in self.seen_events:raise ValueError('Missing/duplicate original event ID')
-            eid=str(eid);self.seen_events.add(eid)
-            row=dict(id=eid,available_order=list(order),event=ev,status='UNKNOWN',reasons=[])
+            if eid is None or (self.epoch,str(eid)) in self.seen_events:
+                raise ValueError('Missing/duplicate original event ID in epoch')
+            original_id=str(eid);self.seen_events.add((self.epoch,original_id))
+            eid=f'{self.epoch}:{original_id}'
+            row=dict(id=eid,original_event_id=original_id,epoch=self.epoch,
+                     available_order=list(order),event=ev,status='UNKNOWN',reasons=[])
             self.events.append(row)
             if not self.start <= ns < self.end:
                 row.update(status='REJECTED',reasons=['OUTSIDE_ADMISSION_WINDOW']);continue
@@ -323,6 +338,7 @@ class ConfirmationLedger:
             if abs(q['price']-boundary)>5:
                 row.update(status='REJECTED',reasons=['OUTSIDE_5_POINT_BOUNDARY']);continue
             group=next((g for g in reversed(self.groups) if g['sign']==sign and
+                        g['epoch']==self.epoch and
                         not g.get('closed_by_barrier') and g['identity']==q['identity'] and
                         g['generation']==evidence['generation'] and
                         ns<g['available_order'][0]+120*NS),None)
@@ -330,10 +346,11 @@ class ConfirmationLedger:
                 group['event_ids'].append(eid);group['evidence_start_ns']=min(group['evidence_start_ns'],begin)
                 row.update(status='GROUP_MEMBER',group_id=group['id']);continue
             group=dict(id=eid,sign=sign,available_order=list(order),event_ids=[eid],
-                       evidence_start_ns=begin,identity=q['identity'],generation=evidence['generation']);self.groups.append(group)
+                       epoch=self.epoch,evidence_start_ns=begin,identity=q['identity'],generation=evidence['generation']);self.groups.append(group)
             row.update(status='GROUP',group_id=eid)
             for minutes in (1,5):
-                a=dict(id=f'{eid}:{minutes}',group_id=eid,minutes=minutes,sign=sign,
+                a=dict(id=f'{eid}:{minutes}',group_id=eid,original_event_id=original_id,
+                       epoch=self.epoch,minutes=minutes,sign=sign,
                        available_order=list(order),deadline_ns=ns+600*NS,boundary=boundary,
                        identity=q['identity'],generation=evidence['generation'],evidence_start_ns=begin,
                        next_bar_start=(ns//(minutes*60*NS))*minutes*60000,
@@ -359,7 +376,7 @@ class ConfirmationLedger:
             # its decision. Full source qualification remains a separate review.
             group=next(g for g in self.groups if g['id']==a['group_id'])
             a['evidence_start_ns']=min(a['evidence_start_ns'],group['evidence_start_ns'])
-            key=(a['minutes'],a['sign'],tuple(a['confirmation_order']),tuple(a['identity']))
+            key=(a['epoch'],a['minutes'],a['sign'],tuple(a['confirmation_order']),tuple(a['identity']))
             if key in bykey:
                 bykey[key]['linked_attempt_ids'].append(a['id'])
                 bykey[key]['evidence_start_ns']=min(bykey[key]['evidence_start_ns'],a['evidence_start_ns'])

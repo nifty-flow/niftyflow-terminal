@@ -104,8 +104,12 @@ def supporting(state, sign, price, ms):
         'SUPPORTING' if sign*imbalance > 0 else 'CONTRADICTING' if sign*imbalance < 0 else 'NEUTRAL'))
 
 
-def research_geometry(ep,state,assumed_tick=None,paper_observation=None):
-    """Detached research prices; only a genuine same-time PaperPlan supplies a verified tick."""
+def research_geometry(ep,state,assumed_tick=None,paper_observation=None,*,full_objective_pool=False):
+    """Detached prices; the old observer keeps its nearest-two default.
+
+    The dual ledger requests the full unrounded pool so it can apply its reviewed
+    exchange tick before deduplication/selection. No old caller opts into this.
+    """
     sign = ep['sign']
     out = dict(research_only=True,is_paperplan=False,fill=None,costs='NOT_MODELED',
                status='UNAVAILABLE',tick_basis='UNKNOWN',reasons=[],targets=[])
@@ -186,7 +190,8 @@ def research_geometry(ep,state,assumed_tick=None,paper_observation=None):
                 out['reasons'].append('OBJECTIVE_TOO_CLOSE_AFTER_ROUNDING')
                 continue
             grouped.setdefault(target,[]).append(dict(source=source,raw_price=str(value),context_timestamp_ms=context))
-        for target in sorted(grouped,reverse=sign == -1)[:2]:
+        objectives = sorted(grouped,reverse=sign == -1)
+        for target in (objectives if full_objective_pool else objectives[:2]):
             reward = sign*(target-entry)
             out['targets'].append(dict(label='TP'+str(len(out['targets'])+1),price=str(target),
                 rounded=tick is not None,reward_points=str(reward),gross_rr=str(reward/risk),sources=grouped[target]))
