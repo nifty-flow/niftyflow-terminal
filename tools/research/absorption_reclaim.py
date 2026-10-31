@@ -42,6 +42,17 @@ def fresh(context, ms, limit):
             and type(ts) is int and 0 <= ms-ts <= limit)
 
 
+def first_close_decision(sign, boundary, close, excursion_order, end_ns):
+    """Shared strict reclaim predicate; caller validates bar/publication order.
+
+    An opening quote at the bar end cannot retrospectively supply its excursion.
+    None means no decisive close yet; False is terminal, including equality.
+    """
+    if excursion_order is None or excursion_order[0] >= end_ns:
+        return None
+    return sign*(close-boundary) > 0
+
+
 def safety(state, ns):
     """Current-source safety; major proximity/flow direction are not gates."""
     reasons, ms = [], ns//MS
@@ -276,9 +287,10 @@ class Observer:
                 # The boundary-opening quote cannot supply an excursion to a bar
                 # that has already ended. Close processing precedes _excursion.
                 excursion = ep.get('excursion_order')
-                if excursion is not None and excursion[0] < end_ns:
+                decision = first_close_decision(ep['sign'],ep['boundary'],close,excursion,end_ns)
+                if decision is not None:
                     ep['first_close'] = dict(bar=deepcopy(bar),available_order=list(order))
-                    if ep['sign']*(close-ep['boundary']) <= 0:
+                    if not decision:
                         self.terminate(ep,'REJECTED',['FIRST_CLOSE_FAILED_RECLAIM'],order)
                     else:
                         ep['confirmation_order'] = list(order)
