@@ -445,6 +445,17 @@ def publish_market_state(*, force: bool = False) -> None:
     schedule_broadcast(feature_engine.snapshot())
 
 
+def volume_evidence(payload):
+    """Analytical metadata only; never changes primary observations."""
+    reasons = set(state.trade.volume_reasons) | set(amt_context_engine.volume_reasons)
+    if not reasons:
+        return payload
+    result = {**payload, 'volume_status': 'UNKNOWN', 'volume_reasons': sorted(reasons)}
+    if isinstance(result.get('ui_payload'), dict):
+        result['ui_payload'] = {**result['ui_payload'], 'volume_status': 'UNKNOWN'}
+    return result
+
+
 def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
     published_event = False
     batch_budget = [16]
@@ -455,6 +466,7 @@ def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
         return snapshots[ts]
     for result in outputs:
         if isinstance(result, dict):
+            result = volume_evidence(result)
             feature_engine.on_event(result)
         ui_payload = result.get("ui_payload")
         if not isinstance(ui_payload, dict):
@@ -537,6 +549,7 @@ def on_depth(
                 zones_payload = liquidity_zone_engine.on_book(book)
                 refresh_major_liquidity(int(book["timestamp_ms"]))
             feature_engine.on_book(book)
+            zones_payload = volume_evidence(zones_payload)
             feature_engine.on_liquidity(zones_payload)
             schedule_broadcast(zones_payload)
 
@@ -583,6 +596,7 @@ def on_futures(response: dict[str, Any]) -> None:
                 "ltp": ltp,
             })
             refresh_major_liquidity(int(payload["ts"]), float(ltp))
+        zone_price_payload = volume_evidence(zone_price_payload)
         feature_engine.on_liquidity(zone_price_payload)
 
     # Every futures packet updates the pending Event Engine price path. This
@@ -603,6 +617,7 @@ def on_futures(response: dict[str, Any]) -> None:
         with liquidity_zone_lock:
             zones_payload = liquidity_zone_engine.on_flow(flow_event)
             refresh_major_liquidity(int(flow_event["timestamp_ms"]), safe_float(ltp))
+        zones_payload = volume_evidence(zones_payload)
         feature_engine.on_liquidity(zones_payload)
         schedule_broadcast(zones_payload)
 

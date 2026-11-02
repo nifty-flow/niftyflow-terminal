@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 from zoneinfo import ZoneInfo
 
-AMT_ENGINE_VERSION = "NIFTYFlow-AMT-5M-Context-Engine-V1.0"
+AMT_ENGINE_VERSION = "NIFTYFlow-AMT-5M-Context-Engine-V1.0.1-VolumeLineageV1"
 AMT_SCHEMA_VERSION = "NIFTYFlow-AMT5M-V1"
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -135,6 +135,7 @@ class AMTContextEngineV1:
             self._load_state()
 
     def _reset_current_session(self) -> None:
+        self._volume_reasons: set[str] = set()
         self._session_date: Optional[str] = None
         self._session_open_ts: Optional[int] = None
         self._session_close_ts: Optional[int] = None
@@ -174,6 +175,9 @@ class AMTContextEngineV1:
                     self._last_input_ts = _int(payload.get("last_input_ts"))
                     return
                 self._session_date = cur.get("session_date")
+                self._volume_reasons = set(cur.get("volume_reasons", []))
+                if "volume_reasons" not in cur:
+                    self._volume_reasons.add('LEGACY_CHECKPOINT_VOLUME_LINEAGE_UNKNOWN')
                 self._session_open_ts = _int(cur.get("session_open_ts"))
                 self._session_close_ts = _int(cur.get("session_close_ts"))
                 self._session_open_price = _num(cur.get("session_open_price"))
@@ -203,6 +207,7 @@ class AMTContextEngineV1:
         current = None
         if self._session_date:
             current = {
+                "volume_reasons": sorted(self._volume_reasons),
                 "session_date": self._session_date,
                 "session_open_ts": self._session_open_ts,
                 "session_close_ts": self._session_close_ts,
@@ -281,7 +286,7 @@ class AMTContextEngineV1:
         profile = self._calculate_profile(close_ts, force=True)
         first_lag = (self._first_trade_ts - self._session_open_ts) if self._first_trade_ts is not None and self._session_open_ts is not None else None
         close_lag = (self._session_close_ts - self._last_trade_ts) if self._last_trade_ts is not None and self._session_close_ts is not None else None
-        coverage_complete = (
+        coverage_complete = not self._volume_reasons and (
             first_lag is not None and first_lag <= 120_000
             and close_lag is not None and 0 <= close_lag <= 120_000
             and self._largest_packet_gap_ms <= 120_000
@@ -290,6 +295,8 @@ class AMTContextEngineV1:
         return {
             "session_date": self._session_date,
             "coverage_status": "COMPLETE" if coverage_complete else "PARTIAL",
+            "volume_status": "UNKNOWN" if self._volume_reasons else "CONSISTENT",
+            "volume_reasons": sorted(self._volume_reasons),
             "first_trade_lag_ms": first_lag,
             "last_trade_lag_ms": close_lag,
             "largest_packet_gap_ms": self._largest_packet_gap_ms,
@@ -326,6 +333,10 @@ class AMTContextEngineV1:
         return (bin_index + 0.5) * self.config.profile_bin_size_points
 
     def _calculate_profile(self, timestamp_ms: int, *, force: bool = False) -> dict[str, Any]:
+        if self._volume_reasons:
+            return {"vpoc": None, "vah": None, "val": None, "vwap": None,
+                    "profile_volume": _round(self._profile_total_volume),
+                    "value_area_width": None, "profile_price_levels": len(self._profile)}
         dirty_due = self._profile_dirty and (
             force
             or self._last_profile_calc_ts is None
@@ -541,6 +552,11 @@ class AMTContextEngineV1:
         ib_window_elapsed = bool(elapsed_ms is not None and elapsed_ms >= self.config.initial_balance_minutes * 60_000)
         ib_available = bool(ib_window_elapsed and coverage_open and gap_ok and self._ib_high is not None and self._ib_low is not None)
         session_coverage = "OPEN_ANCHORED" if coverage_open and gap_ok else "PARTIAL" if is_available else "NO_DATA"
+        if self._volume_reasons:
+            flags.append("VOLUME_LINEAGE_UNKNOWN")
+            profile = {**profile, **{k: None for k in ('vpoc','vah','val','vwap','value_area_width')}}
+            current_value_location = "UNKNOWN"
+            session_coverage = "PARTIAL" if is_available else "NO_DATA"
         if is_available and session_coverage == "PARTIAL":
             flags.append("CURRENT_SESSION_PARTIAL")
             auction_state, auction_reason, auction_evidence = (
@@ -585,6 +601,8 @@ class AMTContextEngineV1:
             "ib_window_elapsed": ib_window_elapsed,
             "ib_available": ib_available,
             "session_coverage": session_coverage,
+            "volume_status": "UNKNOWN" if self._volume_reasons else "CONSISTENT",
+            "volume_reasons": sorted(self._volume_reasons),
             "first_trade_lag_ms": first_lag,
             "initial_balance_minutes": self.config.initial_balance_minutes,
             "opening_location": opening_location,
@@ -632,6 +650,16 @@ class AMTContextEngineV1:
             return {"packets": accepted, "last_ts_ms": self._last_input_ts,
                     "session_coverage": self.context().get("session_coverage")}
 
+    @property
+    def volume_reasons(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._volume_reasons))
+
+    def mark_volume_unknown(self, reason: str) -> None:
+        """Preserve observations without certifying an unreconciled lineage."""
+        with self._lock:
+            self._volume_reasons.add(reason)
+
     def on_trade(self, trade: Mapping[str, Any]) -> dict[str, Any]:
         ts = _int(trade.get("ts", trade.get("timestamp_ms", trade.get("timestamp"))))
         price = _num(trade.get("ltp", trade.get("price")))
@@ -641,6 +669,8 @@ class AMTContextEngineV1:
         volume_delta = max(0.0, volume_delta)
         with self._lock:
             if self._last_input_ts is not None and ts < self._last_input_ts:
+                if trade.get('volume_status') == 'UNKNOWN':
+                    self._volume_reasons.update(trade.get('volume_reasons') or ['VOLUME_LINEAGE_UNKNOWN'])
                 self._stats["out_of_order_ignored"] += 1
                 return self._make_context(self._last_input_ts)
             self._stats["trade_packets"] += 1
@@ -671,13 +701,20 @@ class AMTContextEngineV1:
 
             started_session = self._session_date is None
             if started_session:
+                pending_volume_reasons = set(self._volume_reasons)
                 self._start_session(local.date())
+                self._volume_reasons.update(pending_volume_reasons)
             if self._session_date != local.date().isoformat():
                 # A state restore can leave a stale date in unusual clock/data
                 # scenarios. Never mix the sessions.
                 self._roll_session(ts, "DATE_ROLLOVER_RECOVERY")
                 self._start_session(local.date())
                 prior_ts = None
+
+            if trade.get('volume_status') == 'UNKNOWN':
+                self._volume_reasons.update(trade.get('volume_reasons') or ['VOLUME_LINEAGE_UNKNOWN'])
+            if self._volume_reasons:
+                volume_delta = 0.0  # Never allocate an uncertain increment to the current LTP.
 
             # Only in-session packets contribute to coverage diagnostics. A
             # packet arriving before the open or after the close cannot turn a

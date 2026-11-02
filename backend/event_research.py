@@ -90,6 +90,8 @@ class EventResearchCapture:
                               classification=event['classification'], direction=event.get('direction'),
                               quantity_confidence=event.get('quantity_confidence'),
                               quantity_evidence_class=event.get('quantity_evidence_class'),
+                              volume_status=event.get('volume_status', 'CONSISTENT'),
+                              volume_reasons=list(event.get('volume_reasons', [])),
                               event_price=event.get('event_price'),
                               causal_window_complete=event.get('causal_window_complete'),
                               replay_order=list(replay_order) if replay_order is not None else None,

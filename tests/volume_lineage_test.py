@@ -1,0 +1,220 @@
+"""Synthetic counter/state regressions; no archives, credentials or services."""
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from backend.engine import TradeEngine
+from backend.amt_context_engine import AMTContextEngineV1
+from backend.amt_session_recovery import restore_current_session
+from backend.local_amt_recovery import recover_local_amt
+from backend.replay_engine import normalize_futures_packet, ReplayEngineV1
+from backend.feature_engine import UnifiedFeatureEngineV1
+from backend.setup_engine import SetupEngineV1
+
+BASE = int(datetime(2030, 1, 7, 9, 15, tzinfo=timezone(timedelta(hours=5, minutes=30))).timestamp()*1000)
+
+
+def packet(volume, offset=0, **extra):
+    return dict(ltp=100.5, ltq=15, ltt=1, volume=volume,
+                best_bid_price=100, best_ask_price=100.5,
+                security_id='99', exchange_segment=2,
+                __replay_timestamp_ms=BASE+offset, **extra)
+
+
+def test_monotone_and_repeated_ltq_do_not_invent_executions():
+    engine = TradeEngine()
+    rows = [engine.apply(packet(v, i*100)) for i,v in enumerate([100,100,115])]
+    assert [r['volume_delta'] for r in rows] == [0,0,15]
+    assert all(r['volume_status'] == 'CONSISTENT' for r in rows)
+    assert engine.cvd == 15
+
+
+@pytest.mark.parametrize('middle', [None, 'bad', -1, float('nan'), float('inf')])
+def test_missing_counter_does_not_become_zero_or_recover(middle):
+    engine = TradeEngine()
+    engine.apply(packet(100))
+    bad = engine.apply(packet(middle, 100))
+    final = engine.apply(packet(110, 200))
+    assert bad['volume'] is None and bad['volume_delta'] is None
+    assert final['volume_delta'] == 10  # Diagnostic difference, not qualified activity.
+    assert final['volume_status'] == 'UNKNOWN'
+    assert engine.last_flow_event is None and engine.cvd == 0
+
+
+def test_decrease_keeps_diagnostic_estimator_but_cancels_flow():
+    engine = TradeEngine(); amt = AMTContextEngineV1()
+    rows = [engine.apply(packet(v,i*100)) for i,v in enumerate([100,90,105])]
+    for row in rows: amt.on_trade(row)
+    assert [r['volume_delta'] for r in rows] == [0,0,15]
+    assert rows[-1]['volume_status'] == 'UNKNOWN'
+    assert engine.last_flow_event is None and engine.cvd == 0
+    context = amt.context()
+    assert context['volume_status'] == 'UNKNOWN'
+    assert context['session_coverage'] != 'OPEN_ANCHORED'
+    assert context['vpoc'] is None and context['vwap'] is None
+
+
+def test_normalizer_preserves_missing_counter():
+    row = dict(received_at=BASE, ltp=100.5, ltq=15, volume=None)
+    assert normalize_futures_packet(row,Counter())[1]['volume'] is None
+
+
+def test_unknown_quantity_reaches_feature_and_setup_consumers():
+    trade = TradeEngine(); feature = UnifiedFeatureEngineV1()
+    for i,v in enumerate([100,90,105]):
+        feature.on_trade(trade.apply(packet(v,i*100)))
+    state = feature.snapshot(BASE+200,record=False)
+    assert state['data_quality']['volume_status'] == 'UNKNOWN'
+    assert state['data_quality']['source_status']['flow'] == 'UNKNOWN'
+    assert not state['availability']['flow']
+    assert state['flow_imbalance'] is None
+    assert state['flow_features']['latest_packet']['status'] == 'VOLUME_LINEAGE_UNKNOWN'
+    assert 'VOLUME_LINEAGE_UNKNOWN' in SetupEngineV1().on_market_state(state)['blocking_reasons']
+
+
+def test_reversed_observation_taints_without_rewinding_dependent_state():
+    trade = TradeEngine(); feature = UnifiedFeatureEngineV1(); amt = AMTContextEngineV1()
+    for offset,v in [(0,100),(200,115),(100,120)]:
+        row = trade.apply(packet(v,offset))
+        feature.on_trade(row); amt.on_trade(row)
+    state = feature.snapshot(BASE+200,record=False)
+    assert state['data_quality']['volume_status'] == 'UNKNOWN'
+    assert state['source_timestamps_ms']['flow'] == BASE+200
+    assert amt.context()['volume_status'] == 'UNKNOWN'
+
+
+@pytest.mark.parametrize('boundary', ['gap','session','identity'])
+def test_unreset_boundary_never_produces_qualified_flow(boundary):
+    engine = TradeEngine(); engine.apply(packet(100))
+    row = packet(150,{'gap':2501,'session':86400000,'identity':100}[boundary])
+    if boundary == 'identity': row['security_id'] = '100'
+    result = engine.apply(row)
+    assert result['volume_delta'] == 50
+    assert result['volume_status'] == 'UNKNOWN'
+    assert engine.last_flow_event is None
+
+
+def test_unknown_profile_status_survives_checkpoint(tmp_path):
+    path = tmp_path/'amt.json'
+    engine = AMTContextEngineV1(state_path=path)
+    engine.on_trade(dict(ts=BASE,ltp=100.5,volume_delta=0))
+    engine.mark_volume_unknown('UNRECONCILED_TRANSPORT_RESET')
+    engine.finalize_session(BASE+100)
+    # finalize_session may not persist until the ordinary persistence boundary.
+    engine._persist()
+    restored = AMTContextEngineV1(state_path=path)
+    assert restored.context()['volume_status'] == 'UNKNOWN'
+
+
+def test_legacy_checkpoint_cannot_silently_supply_clean_volume(tmp_path):
+    import json
+    path = tmp_path/'amt.json'
+    engine = AMTContextEngineV1(state_path=path)
+    engine.on_trade(dict(ts=BASE,ltp=100.5,volume_delta=10))
+    engine._persist()
+    legacy = json.loads(path.read_text())
+    del legacy['current_session']['volume_reasons']
+    path.write_text(json.dumps(legacy))
+    restored = AMTContextEngineV1(state_path=path)
+    assert restored.context()['volume_status'] == 'UNKNOWN'
+    assert restored.context()['vpoc'] is None
+
+
+def test_replay_uses_same_quantity_validity_and_labels_event_exports():
+    live = TradeEngine(); replay = ReplayEngineV1()
+    for i,v in enumerate([100,None,110]):
+        raw = packet(v,i*100)
+        expected = live.apply(raw)
+        replay._process_futures(raw,BASE+i*100,evaluation_start_ms=None)
+        assert replay.latest_trade_payload == expected
+    state = replay.feature_engine.snapshot(BASE+200,record=False)
+    assert state['data_quality']['volume_status'] == 'UNKNOWN'
+    replay._record_events([dict(engine_event_id=1,anchor_timestamp_ms=BASE,
+        finalized_timestamp_ms=BASE+200,classification='UNKNOWN',ui_payload={})])
+    assert replay._event_records[-1]['volume_status'] == 'UNKNOWN'
+    assert replay._event_records[-1]['ui_payload']['volume_status'] == 'UNKNOWN'
+
+
+def test_live_callback_labels_volume_dependent_liquidity_and_event_views():
+    from tests.depth_callback_test import callback_harness, rows
+    live = callback_harness(); published = []
+    live['schedule_broadcast'] = published.append
+    for i,v in enumerate([100,90,105]):
+        trade = live['state'].trade.apply(packet(v,i*100))
+        live['feature_engine'].on_trade(trade)
+    live['on_depth']('bid',rows('bid'),BASE+200)
+    live['on_depth']('ask',rows('ask'),BASE+201)
+    assert any(p.get('volume_status') == 'UNKNOWN' and 'zones' in p for p in published)
+    live['handle_engine_outputs']([dict(engine_event_id=1,anchor_timestamp_ms=BASE,
+        finalized_timestamp_ms=BASE+201,classification='UNKNOWN',ui_payload={'type':'event'})])
+    assert live['event_history'][-1]['volume_status'] == 'UNKNOWN'
+
+
+def test_old_ui_cache_is_preserved_and_rejected(tmp_path):
+    import json
+    from backend.replay_timeline import ReplayTimelineBuilderV1, CACHE_VERSION
+    from backend.replay_engine import ReplayConfig
+    path = tmp_path/'legacy.sqlite'
+    builder = ReplayTimelineBuilderV1(path)
+    connection = builder._init_db()
+    connection.execute('INSERT INTO meta VALUES(?,?)',('cache_version',json.dumps(CACHE_VERSION.removesuffix('-VolumeLineageV1'))))
+    connection.commit(); connection.close()
+    before = path.read_bytes()
+    with pytest.raises(ValueError,match='Incompatible cache preserved'):
+        builder.build(ReplayConfig(date='2030-01-07',depth_dir=tmp_path/'unused',futures_dir=tmp_path/'unused'))
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('side',['bid','ask'])
+def test_existing_positive_price_zero_quantity_mask_applies_live_and_strict(tmp_path,side):
+    from backend.engine import OrderBookEngine
+    from backend.replay_engine import iter_depth_books
+    from tests.replay_depth_reader_test import _write_timestamp_tie_fixture
+    import pandas as pd
+    path = _write_timestamp_tie_fixture(tmp_path)
+    frame = pd.read_parquet(path).iloc[:400].copy()
+    frame.loc[10 if side=='bid' else 210,'quantity'] = 0
+    frame.to_parquet(path,index=False)
+    before = path.read_bytes()
+    with pytest.raises(ValueError,match='positive-price'):
+        list(iter_depth_books([path],Counter(),mode='atomic',continuity_generation='synthetic'))
+    assert path.read_bytes() == before
+    book = OrderBookEngine(99)
+    if side=='ask':book.apply_side('bid',[dict(price=100,quantity=1,orders=1)],BASE)
+    with pytest.raises(ValueError,match='positive-price'):
+        book.apply_side(side,[dict(price=101 if side=='ask' else 100,quantity=1,orders=1),
+                              dict(price=102 if side=='ask' else 99,quantity=0,orders=1)],BASE+1)
+    assert book.normalized_book() is None
+
+
+def test_locked_book_is_not_normal_execution_quality():
+    feature = UnifiedFeatureEngineV1()
+    feature.on_book(dict(timestamp_ms=BASE,bids={100:10},asks={100:10}))
+    state = feature.snapshot(BASE,record=False)
+    assert state['spread_status'] == 'LOCKED'
+    assert 'LOCKED_BOOK' in state['data_quality']['quality_flags']
+
+
+def test_same_day_amt_preservation_is_not_volume_recovery():
+    trade = TradeEngine(); old = AMTContextEngineV1()
+    old.on_trade(trade.apply(packet(100)))
+    old.on_trade(trade.apply(packet(110,100)))
+    restored,_ = recover_local_amt(old.config,Path('unused'),BASE+200,old,allow_archive=False)
+    context = restored.on_trade(TradeEngine().apply(packet(130,200)))
+    assert context['volume_status'] == 'UNKNOWN'
+    assert context['session_coverage'] != 'OPEN_ANCHORED'
+    assert context['vah'] is None
+
+
+def test_recovery_rejects_original_order_reversal_without_sorting():
+    rows = [dict(received_at=BASE+t,ltp=100.5,volume=v) for t,v in [(0,100),(200,90),(100,110)]]
+    amt = AMTContextEngineV1()
+    with patch('backend.amt_session_recovery.list_parquet_files',return_value=[Path('mock.parquet')]), \
+         patch('backend.amt_session_recovery.dataframe_records',side_effect=lambda _:iter(rows)):
+        result = restore_current_session(amt,Path('unused'),'2030-01-07',cutoff_ms=BASE+300)
+    assert result['status'] == 'NOT_RESTORED'
+    assert result['reason'] == 'SOURCE_ORDER_REVERSAL'
+    assert amt.context()['volume_status'] == 'UNKNOWN'

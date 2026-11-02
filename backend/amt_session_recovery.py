@@ -38,7 +38,9 @@ def restore_current_session(amt_engine, futures_dir: Path, day: str,
         return {"status": "NOT_RESTORED", "reason": type(exc).__name__, "files": len(files)}
     if not items:
         return {"status": "NO_VALID_PACKETS", "files": len(files), "packets": 0}
-    items.sort(key=lambda v: v[0])
+    if any(b[1]['_replay_source_ns'] < a[1]['_replay_source_ns'] for a,b in zip(items,items[1:])):
+        amt_engine.mark_volume_unknown('SOURCE_ORDER_REVERSAL')
+        return {"status": "NOT_RESTORED", "reason": "SOURCE_ORDER_REVERSAL", "files": len(files)}
     # Avoid duplicate packets from overlapping Parquet parts. Equal timestamps
     # with DIFFERENT content are preserved because they can represent trades.
     seen = set()

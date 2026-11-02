@@ -302,14 +302,18 @@ class UnifiedFeatureEngineV1:
         volume_delta = _number(trade.get("volume_delta"))
         signed_delta: Optional[float] = None
         classified_qty: Optional[float] = None
-        if volume_delta is not None and volume_delta > 0 and classification == "BUY":
+        volume_known = trade.get('volume_status') != 'UNKNOWN'
+        if volume_known and volume_delta is not None and volume_delta > 0 and classification == "BUY":
             signed_delta = volume_delta
             classified_qty = volume_delta
-        elif volume_delta is not None and volume_delta > 0 and classification == "SELL":
+        elif volume_known and volume_delta is not None and volume_delta > 0 and classification == "SELL":
             signed_delta = -volume_delta
             classified_qty = volume_delta
         with self._lock:
             if self._flow_ts is not None and ts < self._flow_ts:
+                if not volume_known and self._trade is not None:
+                    self._trade = {**self._trade, 'volume_status': 'UNKNOWN',
+                                   'volume_reasons': list(trade.get('volume_reasons', []))}
                 self._stats["out_of_order_updates_ignored"] += 1
                 return
             self._trade = dict(trade)
@@ -394,6 +398,8 @@ class UnifiedFeatureEngineV1:
             "continuation_strength": full.get("continuation_strength", evidence.get("continuation_strength")),
             "causal_window_complete": full.get("causal_window_complete", ui_payload.get("causal_window_complete")),
             "evidence_basis": full.get("evidence_basis"),
+            "volume_status": full.get("volume_status", "CONSISTENT"),
+            "volume_reasons": list(full.get("volume_reasons", [])),
         }
         with self._lock:
             if event_id and event_id in self._event_ids:
@@ -610,8 +616,16 @@ class UnifiedFeatureEngineV1:
             liquidity_age = age(liquidity_ts)
             book_fresh = book_age is not None and book_age <= self.config.max_book_age_ms
             flow_fresh = flow_age is not None and flow_age <= self.config.max_flow_age_ms
+            volume_unknown = bool(trade and trade.get('volume_status') == 'UNKNOWN') or context_5m.get('volume_status') == 'UNKNOWN'
+            if latest_event and latest_event.get('volume_status') == 'UNKNOWN':
+                latest_event = None
+            if volume_unknown:
+                flow_fresh = False
+                recent_flows = []
+                latest_event = None
+                liquidity = {**(liquidity or {}), 'volume_status': 'UNKNOWN'}
             spot_fresh = spot_age is not None and spot_age <= self.config.max_spot_age_ms
-            liquidity_fresh = liquidity_age is not None and liquidity_age <= self.config.max_liquidity_age_ms
+            liquidity_fresh = not volume_unknown and liquidity_age is not None and liquidity_age <= self.config.max_liquidity_age_ms
 
             current_futures = _number(trade.get("ltp")) if trade else None
             if trade and flow_ts is not None and flow_ts > as_of:
@@ -643,7 +657,7 @@ class UnifiedFeatureEngineV1:
             delta_rate_status = flow_imbalance_status
             delta_rate = delta_rate_raw if flow_imbalance_status == "READY" else None
             current_delta: Optional[float] = None
-            if trade:
+            if trade and not volume_unknown:
                 c = str(trade.get("classification") or "").upper()
                 vd = _number(trade.get("volume_delta"))
                 if vd is not None and vd > 0 and c == "BUY":
@@ -651,7 +665,9 @@ class UnifiedFeatureEngineV1:
                 elif vd is not None and vd > 0 and c == "SELL":
                     current_delta = -vd
 
-            if trade is None:
+            if volume_unknown:
+                latest_packet_status = "VOLUME_LINEAGE_UNKNOWN"
+            elif trade is None:
                 latest_packet_status = "MISSING"
             else:
                 packet_volume_delta = _number(trade.get("volume_delta"))
@@ -668,6 +684,8 @@ class UnifiedFeatureEngineV1:
                 spread_status = "MISSING"
             elif book_crossed or spread_ticks < 0:
                 spread_status = "CROSSED"
+            elif spread_ticks == 0:
+                spread_status = "LOCKED"
             elif spread_ticks >= self.config.spread_critical_ticks:
                 spread_status = "VERY_WIDE"
             elif spread_ticks >= self.config.spread_warning_ticks:
@@ -845,12 +863,14 @@ class UnifiedFeatureEngineV1:
                     "latest_event_available_at": int(recent_event["available_at_ms"]) if recent_event else None,
                 },
                 data_quality={
+                    "volume_status": "UNKNOWN" if volume_unknown else "CONSISTENT",
+                    "volume_reasons": list((trade or {}).get('volume_reasons') or context_5m.get('volume_reasons') or []),
                     "source_age_ms": {"book": book_age, "flow": flow_age, "spot": spot_age, "liquidity": liquidity_age, "event": event_age},
                     "source_status": {
                         "book": "FRESH" if book_fresh else "STALE" if book_age is not None else "MISSING",
-                        "flow": "FRESH" if flow_fresh else "STALE" if flow_age is not None else "MISSING",
+                        "flow": "UNKNOWN" if volume_unknown else "FRESH" if flow_fresh else "STALE" if flow_age is not None else "MISSING",
                         "spot": "FRESH" if spot_fresh else "STALE" if spot_age is not None else "MISSING",
-                        "liquidity": "FRESH" if liquidity_fresh else "STALE" if liquidity_age is not None else "MISSING",
+                        "liquidity": "UNKNOWN" if volume_unknown else "FRESH" if liquidity_fresh else "STALE" if liquidity_age is not None else "MISSING",
                         "event": "FRESH" if recent_event else "STALE_OR_MISSING",
                         "amt_5m": "FRESH" if amt_fresh else "STALE" if context_5m.get("available") else context_5m.get("status", "NO_SESSION_DATA"),
                         "major_liquidity": "FRESH" if major_liquidity.get("available") else major_liquidity.get("status", "NO_SESSION_DATA"),
@@ -861,6 +881,8 @@ class UnifiedFeatureEngineV1:
                     "spread_status": spread_status,
                     "flow_imbalance_status": flow_imbalance_status,
                     "quality_flags": [
+                        *( ["LOCKED_BOOK"] if spread_status == 'LOCKED' else []),
+                        *( ["VOLUME_LINEAGE_UNKNOWN"] if volume_unknown else []),
                         *(["CROSSED_BOOK"] if book_crossed else []),
                         *(["WIDE_SPREAD"] if spread_status == "WIDE" else []),
                         *(["VERY_WIDE_SPREAD"] if spread_status == "VERY_WIDE" else []),
