@@ -56,6 +56,33 @@ analytical `volume`/`volume_delta` may now be null rather than zero; primary row
 and persisted schemas remain unchanged. Legacy payloads with explicitly supplied
 trade deltas remain approximate inputs, not independently qualified history.
 
+### Previous-session checkpoint correction (3 November 2026)
+
+Previous-session usability now requires COMPLETE coverage, explicit CONSISTENT
+volume status and an explicitly recorded empty list of volume reasons. One guard
+covers opening location, prior-dependent auction classification and exported
+prior levels/migration for both checkpoint loading and directly seeded summaries.
+Legacy, UNKNOWN, contradictory or malformed lineage retains its original nested
+diagnostic values, but exposes `previous_session_usable=false`, null prior-level
+references and unknown prior location/migration. COMPLETE-but-unusable summaries
+carry `PREVIOUS_SESSION_VOLUME_LINEAGE_UNKNOWN`; current-session volume status,
+developing profile and coverage remain independent. No missing metadata is added
+to historical summaries. Existing valid summaries remain usable.
+
+The AMT identity and prepared replay cache identity are advanced so previously
+prepared contexts cannot silently retain the old prior-session behavior. Internal
+CONSISTENT metadata remains necessary rather than sufficient for independent
+source qualification: receipt, contract/source attribution and volume semantics
+requirements remain unchanged. This correction does not unblock Phase 2.
+
+Offline correction evidence: the 19 focused prior-lineage cases initially yielded
+17 failures and two valid-case passes on the old implementation. After correction,
+all 19 pass within the 78-test AMT/recovery/lineage suite. The full pinned Windows
+suite reports 1,344 passed, six platform skips and two subtests passed; backend
+compileall, smoke and all existing JavaScript tests pass. Exact-head Linux CI and
+the correction commit are recorded on Draft PR #56. Independent delta review is
+still required; no merge, deployment or historical-data modification occurred.
+
 ## Bounded historical qualification result
 
 Predeclared six-date metadata/provenance preflight: the five previously researched

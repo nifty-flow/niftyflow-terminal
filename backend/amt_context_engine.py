@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 from zoneinfo import ZoneInfo
 
-AMT_ENGINE_VERSION = "NIFTYFlow-AMT-5M-Context-Engine-V1.0.1-VolumeLineageV1"
+AMT_ENGINE_VERSION = "NIFTYFlow-AMT-5M-Context-Engine-V1.0.2-PreviousSessionLineageV1"
 AMT_SCHEMA_VERSION = "NIFTYFlow-AMT5M-V1"
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -395,11 +395,24 @@ class AMTContextEngineV1:
             return "BELOW_VALUE"
         return "IN_VALUE"
 
+    def _previous_session_usable(self) -> bool:
+        """Require the retained lineage contract, independently of current state.
+
+        Internal consistency is necessary, not independent receipt/source
+        certification. Legacy summaries remain diagnostic values only.
+        """
+        previous = self._previous_session
+        return bool(isinstance(previous, Mapping)
+                    and previous.get("coverage_status") == "COMPLETE"
+                    and previous.get("volume_status") == "CONSISTENT"
+                    and isinstance(previous.get("volume_reasons"), list)
+                    and not previous["volume_reasons"])
+
     def _opening_location(self) -> str:
         if self._session_open_price is None or not self._previous_session:
             return "UNKNOWN"
         prev = self._previous_session
-        if prev.get("coverage_status") != "COMPLETE":
+        if not self._previous_session_usable():
             return "UNKNOWN"
         return self._relative_location(self._session_open_price, _num(prev.get("vah")), _num(prev.get("val")))
 
@@ -411,7 +424,7 @@ class AMTContextEngineV1:
     ) -> tuple[str, str, list[str]]:
         bars = list(self._completed_bars)
         prev = self._previous_session or {}
-        if prev.get("coverage_status") != "COMPLETE":
+        if not self._previous_session_usable():
             prev = {}
         reasons: list[str] = []
         if not bars:
@@ -522,7 +535,7 @@ class AMTContextEngineV1:
         opening_location = self._opening_location()
         auction_state, auction_reason, auction_evidence = self._classify_auction(timestamp_ms, profile, current_value_location)
         previous = dict(self._previous_session) if self._previous_session else None
-        previous_usable = bool(previous) and previous.get("coverage_status") == "COMPLETE"
+        previous_usable = self._previous_session_usable()
         prev_vpoc = _num(previous.get("vpoc")) if previous_usable else None
         vpoc = _num(profile.get("vpoc"))
         migration_points = vpoc - prev_vpoc if vpoc is not None and prev_vpoc is not None else None
@@ -540,8 +553,10 @@ class AMTContextEngineV1:
             flags.append("PROFILE_VOLUME_NOT_YET_AVAILABLE")
         if previous is None:
             flags.append("PREVIOUS_SESSION_UNAVAILABLE")
-        elif previous.get("coverage_status") != "COMPLETE":
+        elif not previous_usable:
             flags.append("PREVIOUS_SESSION_PARTIAL")
+            if previous.get("coverage_status") == "COMPLETE":
+                flags.append("PREVIOUS_SESSION_VOLUME_LINEAGE_UNKNOWN")
         if current_bar and not current_bar.get("closed"):
             flags.append("CURRENT_5M_BAR_INCOMPLETE")
         if self._largest_packet_gap_ms > 30_000:

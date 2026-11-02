@@ -123,6 +123,76 @@ def test_legacy_checkpoint_cannot_silently_supply_clean_volume(tmp_path):
     assert restored.context()['vpoc'] is None
 
 
+@pytest.mark.parametrize('has_current', [False, True])
+@pytest.mark.parametrize('lineage,usable', [
+    ({}, False),
+    ({'volume_status': 'CONSISTENT'}, False),
+    ({'volume_reasons': []}, False),
+    ({'volume_status': 'UNKNOWN', 'volume_reasons': []}, False),
+    ({'volume_status': 'CONSISTENT', 'volume_reasons': ['SOURCE_ORDER_REVERSAL']}, False),
+    ({'volume_status': 'CONSISTENT', 'volume_reasons': None}, False),
+    ({'volume_status': 'CONSISTENT', 'volume_reasons': ''}, False),
+    ({'volume_status': 'CONSISTENT', 'volume_reasons': {}}, False),
+    ({'volume_status': 'CONSISTENT', 'volume_reasons': []}, True),
+])
+def test_previous_checkpoint_lineage_is_independent_of_current(tmp_path, has_current, lineage, usable):
+    import json
+    path = tmp_path/'amt.json'
+    engine = AMTContextEngineV1(state_path=path)
+    if has_current:
+        trade = TradeEngine()
+        for i, v in enumerate([100, 115, 130]):
+            engine.on_trade(trade.apply(packet(v, i*100)))
+    previous = dict(session_date='2030-01-04', coverage_status='COMPLETE',
+                    vpoc=100, vah=101, val=99, session_high=105, session_low=95,
+                    session_close=100, **lineage)
+    checkpoint = engine._serializable_state()
+    checkpoint['previous_session'] = previous
+    path.write_text(json.dumps(checkpoint))
+    restored = AMTContextEngineV1(state_path=path)
+    if not has_current:
+        trade = TradeEngine()
+        for i, v in enumerate([100, 115, 130]):
+            restored.on_trade(trade.apply(packet(v, i*100)))
+    context = restored.context(BASE+1200)  # Allow the ordinary profile refresh.
+    assert context['previous_session'] == previous  # Diagnostics remain untouched.
+    assert context['previous_session_usable'] is usable
+    for field in ('vpoc', 'vah', 'val'):
+        assert context['previous_'+field] == (previous[field] if usable else None)
+    assert context['opening_location'] == ('IN_VALUE' if usable else 'UNKNOWN')
+    if not usable:
+        assert context['value_migration'] == 'UNKNOWN'
+        assert 'PREVIOUS_SESSION_VOLUME_LINEAGE_UNKNOWN' in context['data_quality']['flags']
+    assert context['volume_status'] == 'CONSISTENT'
+    assert context['session_coverage'] == 'OPEN_ANCHORED'
+    assert context['profile_volume'] == 30
+    assert all(context[field] is not None for field in ('vpoc', 'vah', 'val', 'vwap'))
+    feature = UnifiedFeatureEngineV1()
+    feature.update_context(amt_5m=context)
+    state = feature.snapshot(BASE+1200, record=False)
+    assert state['amt_5m']['previous_session_usable'] is usable
+    assert state['data_quality']['volume_status'] == 'CONSISTENT'
+    restored._persist()
+    reloaded = AMTContextEngineV1(state_path=path).context(BASE+1200)
+    assert reloaded['previous_session'] == previous
+    assert reloaded['previous_session_usable'] is usable
+
+
+def test_seeded_legacy_prior_cannot_drive_auction_or_migration():
+    engine = AMTContextEngineV1()
+    engine.seed_previous_session(dict(session_date='2030-01-04', coverage_status='COMPLETE',
+                                     vpoc=90, vah=100, val=80))
+    # Continuous, independently unchanged current state closes two bars above
+    # the legacy VAH. It must not manufacture prior-value acceptance/migration.
+    for offset in range(0, 600001, 2000):
+        context = engine.on_trade(dict(ts=BASE+offset, ltp=101, volume_delta=1,
+                                      volume_status='CONSISTENT'))
+    assert context['previous_session_usable'] is False
+    assert context['value_migration'] == 'UNKNOWN'
+    assert context['auction_state'] != 'VALUE_ACCEPTANCE'
+    assert context['session_coverage'] == 'OPEN_ANCHORED'
+
+
 def test_replay_uses_same_quantity_validity_and_labels_event_exports():
     live = TradeEngine(); replay = ReplayEngineV1()
     for i,v in enumerate([100,None,110]):
@@ -160,7 +230,7 @@ def test_old_ui_cache_is_preserved_and_rejected(tmp_path):
     path = tmp_path/'legacy.sqlite'
     builder = ReplayTimelineBuilderV1(path)
     connection = builder._init_db()
-    connection.execute('INSERT INTO meta VALUES(?,?)',('cache_version',json.dumps(CACHE_VERSION.removesuffix('-VolumeLineageV1'))))
+    connection.execute('INSERT INTO meta VALUES(?,?)',('cache_version',json.dumps(CACHE_VERSION.removesuffix('-PreviousSessionLineageV1'))))
     connection.commit(); connection.close()
     before = path.read_bytes()
     with pytest.raises(ValueError,match='Incompatible cache preserved'):
