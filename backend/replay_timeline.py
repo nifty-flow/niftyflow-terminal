@@ -25,7 +25,7 @@ from .replay_engine import (
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1"
+CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1-VolumeLineageV1-PreviousSessionLineageV1"
 
 
 def _json_pack(payload: Mapping[str, Any]) -> bytes:
@@ -199,7 +199,8 @@ def _seed_previous_session_amt(
                 "packets": 0,
             }
 
-        packets.sort(key=lambda item: item[0])
+        if any(b[1]['_replay_source_ns'] < a[1]['_replay_source_ns'] for a,b in zip(packets,packets[1:])):
+            return {"status": "UNAVAILABLE", "reason": "SOURCE_ORDER_REVERSAL", "session_date": candidate.isoformat()}
         prior_trade = TradeEngine()
         prior_amt = AMTContextEngineV1(amt_cfg, state_path=None)
         for ts, raw_payload in packets:
@@ -226,10 +227,14 @@ def _seed_previous_session_amt(
 
 def _trade_state(replay: ReplayEngineV1, last_flow: Optional[Dict[str, Any]], last_ltq: int = 0) -> Dict[str, Any]:
     t = replay.trade_engine
+    latest = replay.latest_trade_payload or {}
     return {
         "ltp": t.prev_ltp,
         "ltq": int(last_ltq or 0),
-        "volume": t.prev_volume or 0,
+        "volume": latest.get('volume', t.prev_volume),
+        "volume_delta": latest.get('volume_delta'),
+        "volume_status": latest.get('volume_status', 'CONSISTENT'),
+        "volume_reasons": list(latest.get('volume_reasons', [])),
         "estimated_buy": t.estimated_buy,
         "estimated_sell": t.estimated_sell,
         "estimated_delta": t.estimated_buy - t.estimated_sell,

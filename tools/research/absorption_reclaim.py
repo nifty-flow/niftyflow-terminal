@@ -42,6 +42,17 @@ def fresh(context, ms, limit):
             and type(ts) is int and 0 <= ms-ts <= limit)
 
 
+def first_close_decision(sign, boundary, close, excursion_order, end_ns):
+    """Shared strict reclaim predicate; caller validates bar/publication order.
+
+    An opening quote at the bar end cannot retrospectively supply its excursion.
+    None means no decisive close yet; False is terminal, including equality.
+    """
+    if excursion_order is None or excursion_order[0] >= end_ns:
+        return None
+    return sign*(close-boundary) > 0
+
+
 def safety(state, ns):
     """Current-source safety; major proximity/flow direction are not gates."""
     reasons, ms = [], ns//MS
@@ -93,8 +104,12 @@ def supporting(state, sign, price, ms):
         'SUPPORTING' if sign*imbalance > 0 else 'CONTRADICTING' if sign*imbalance < 0 else 'NEUTRAL'))
 
 
-def research_geometry(ep,state,assumed_tick=None,paper_observation=None):
-    """Detached research prices; only a genuine same-time PaperPlan supplies a verified tick."""
+def research_geometry(ep,state,assumed_tick=None,paper_observation=None,*,full_objective_pool=False):
+    """Detached prices; the old observer keeps its nearest-two default.
+
+    The dual ledger requests the full unrounded pool so it can apply its reviewed
+    exchange tick before deduplication/selection. No old caller opts into this.
+    """
     sign = ep['sign']
     out = dict(research_only=True,is_paperplan=False,fill=None,costs='NOT_MODELED',
                status='UNAVAILABLE',tick_basis='UNKNOWN',reasons=[],targets=[])
@@ -175,7 +190,8 @@ def research_geometry(ep,state,assumed_tick=None,paper_observation=None):
                 out['reasons'].append('OBJECTIVE_TOO_CLOSE_AFTER_ROUNDING')
                 continue
             grouped.setdefault(target,[]).append(dict(source=source,raw_price=str(value),context_timestamp_ms=context))
-        for target in sorted(grouped,reverse=sign == -1)[:2]:
+        objectives = sorted(grouped,reverse=sign == -1)
+        for target in (objectives if full_objective_pool else objectives[:2]):
             reward = sign*(target-entry)
             out['targets'].append(dict(label='TP'+str(len(out['targets'])+1),price=str(target),
                 rounded=tick is not None,reward_points=str(reward),gross_rr=str(reward/risk),sources=grouped[target]))
@@ -276,9 +292,10 @@ class Observer:
                 # The boundary-opening quote cannot supply an excursion to a bar
                 # that has already ended. Close processing precedes _excursion.
                 excursion = ep.get('excursion_order')
-                if excursion is not None and excursion[0] < end_ns:
+                decision = first_close_decision(ep['sign'],ep['boundary'],close,excursion,end_ns)
+                if decision is not None:
                     ep['first_close'] = dict(bar=deepcopy(bar),available_order=list(order))
-                    if ep['sign']*(close-ep['boundary']) <= 0:
+                    if not decision:
                         self.terminate(ep,'REJECTED',['FIRST_CLOSE_FAILED_RECLAIM'],order)
                     else:
                         ep['confirmation_order'] = list(order)

@@ -131,10 +131,10 @@ def test_zero_price_nonzero_row_rejected_live_and_strict_before_analysis(tmp_pat
 
 
 @pytest.mark.parametrize('side', [41, 51], ids=['bid', 'ask'])
-@pytest.mark.parametrize('quantity,orders', [(10, 0), (0, 10), (0, 0)])
-def test_collector_preserves_zero_row_source_values_and_primary_schema(tmp_path, side, quantity, orders):
+@pytest.mark.parametrize('price,quantity,orders', [(0, 10, 0), (0, 0, 10), (0, 0, 0), (100, 0, 10)])
+def test_collector_preserves_zero_row_source_values_and_primary_schema(tmp_path, side, price, quantity, orders):
     modified = bytearray(wire(side, 7000))
-    struct.pack_into('<dII', modified, 12+199*16, 0, quantity, orders)
+    struct.pack_into('<dII', modified, 12+199*16, price, quantity, orders)
     messages = [bytes(modified), A1] if side == 41 else [B1, bytes(modified)]
     actual, _, decoded = session([messages])
     ns = contracts()

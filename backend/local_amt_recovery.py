@@ -35,6 +35,7 @@ def recover_local_amt(config, futures_root, cutoff_ms, previous_engine=None, *, 
                 # Preserve already-observed same-day context across a transport
                 # reset. The next live trade records any real timestamp gap;
                 # do not manufacture missing flow or rescan archives per gap.
+                previous_engine.mark_volume_unknown('UNRECONCILED_TRANSPORT_RESET')
                 return previous_engine, {'cutoff_ms':cutoff_ms,
                     'prior':{'status':'PRESERVED' if prior else 'UNAVAILABLE',
                              'session_date':prior.get('session_date') if prior else None},
