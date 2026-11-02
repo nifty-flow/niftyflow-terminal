@@ -1,5 +1,17 @@
 # Current verified checkpoint
 
+## 29 October 2026: constituent storage standardization, source only
+
+Both constituent writers now partition under `YYYY/MM/DD`, defaulting to the
+existing collector data root's `nifty/constituents`; explicit root overrides stay
+honored. Instrument mapping CSVs are separated under `_metadata`. Shared readers
+discover canonical and legacy mirrors without counting a copied part twice;
+different-content collisions fail explicitly. A reviewed-manifest, copy-only
+migration verifies bytes, rows and session dates and never deletes sources or
+overwrites destinations. See [storage contract](CONSTITUENT_STORAGE.md).
+No production migration, configuration reconciliation, deployment or restart
+has occurred. Existing frozen source/qualification plans retain their pinned
+baselines; this source change does not rebaseline or qualify any session.
 ## 2 November 2026: volume-validity correctness and bounded historical preflight
 
 Source-only Issues #34/#5 corrections preserve atomic ASK commits and primary

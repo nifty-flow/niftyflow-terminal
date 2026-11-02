@@ -29,6 +29,7 @@ if __package__:
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from .local_ipc import Publisher
     from .source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
+    from .constituent_storage import write_mapping
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
@@ -36,6 +37,7 @@ else:
                                 validate_absolute_overrides, verify_runtime_layout, futures_ltt_raw_epoch)
     from local_ipc import Publisher
     from source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
+    from constituent_storage import write_mapping
 
 
 # ============================================================
@@ -55,7 +57,7 @@ if os.getenv('UNIFIED_EQUITIES_ENABLED','0') == '1' or os.getenv('UNIFIED_IPC_EN
 
 DATA_ROOT = Path(os.getenv("COLLECTOR_DATA_ROOT", str(BASE_DIR / "data")))
 UNIFIED_EQUITIES = os.getenv("UNIFIED_EQUITIES_ENABLED", "0") == "1"
-EQUITY_ROOT = Path(os.getenv("CONSTITUENTS_DATA_DIR", "./data/dhan/nifty/constituents"))
+EQUITY_ROOT = Path(os.getenv("CONSTITUENTS_DATA_DIR", str(DATA_ROOT / "nifty" / "constituents")))
 if not EQUITY_ROOT.is_absolute():
     EQUITY_ROOT = BASE_DIR / EQUITY_ROOT
 EQUITY_WRITER = EquityWriter(EQUITY_ROOT)
@@ -987,8 +989,7 @@ def resolve_market_instruments():
         EQUITY_ROOT.mkdir(parents=True, exist_ok=True)
         frame = pd.DataFrame([{"symbol": symbol, "security_id": sid, "exchange_segment": "NSE_EQ"}
                               for sid, symbol in mapping.items()])
-        frame.to_csv(EQUITY_ROOT / "instrument_mapping.csv", index=False)
-        frame.to_csv(EQUITY_ROOT / f"instrument_mapping-{now_ist().date().isoformat()}.csv", index=False)
+        write_mapping(frame, EQUITY_ROOT, now_ist().date().isoformat())
         EQUITY_QUOTES = EquityQuotes(mapping)
     futures_id_map = {}
 

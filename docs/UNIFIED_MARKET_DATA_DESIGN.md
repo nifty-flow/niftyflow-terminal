@@ -45,7 +45,7 @@ Existing collector runs separate FullDepth and mixed Futures Full / NIFTY index 
 
 Route by `(exchange_segment, security_id, packet_type)` rather than ID alone. The existing market router recognizes only futures/spot and must be extended; simply subscribing to equities is insufficient. Verify mixed SDK modes and instrument tuples before implementation.
 
-Preserve constituent field semantics and Parquet compatibility: `received_at`, `received_at_epoch_ms`, session date, symbol, ID, LTP, LTQ, LTT, ATP, cumulative volume, aggregate buy/sell quantity, OHLC, previous close and existing additional fields. Preserve the current constituent partitioning under `data/dhan/nifty/constituents/date=YYYY-MM-DD/` (verify effective resolved path on VPS). Do not modify depth/futures/spot/options schemas or append to immutable Parquet parts.
+Preserve constituent field semantics and Parquet compatibility: `received_at`, `received_at_epoch_ms`, session date, symbol, ID, LTP, LTQ, LTT, ATP, cumulative volume, aggregate buy/sell quantity, OHLC, previous close and existing additional fields. The original design retained `data/dhan/nifty/constituents/date=YYYY-MM-DD/`; the separately approved storage-standardization change now uses `data/nifty/constituents/YYYY/MM/DD/`, with mapping metadata under `_metadata/`. See [copy-only migration and compatibility](CONSTITUENT_STORAGE.md); no historical file is automatically moved. Do not modify depth/futures/spot/options schemas or append to immutable Parquet parts.
 
 ## 5. IPC/event contract
 

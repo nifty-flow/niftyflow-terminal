@@ -54,7 +54,11 @@ The candidate supports `COLLECTOR_DATA_ROOT`, `CONSTITUENTS_DATA_DIR`,
 Defaults retain script-relative baseline behavior. **Set absolute original paths**
 when running from a new checkout. `COLLECTOR_DATA_ROOT` is the parent containing
 `nifty/depth_200`, `nifty/futures_full`, `nifty/spot`, `nifty/options_chain`.
-Constituents retain `date=YYYY-MM-DD/part-*.parquet` beneath their separate root.
+Constituents now use `YYYY/MM/DD/part-*.parquet` beneath
+`$COLLECTOR_DATA_ROOT/nifty/constituents` by default. An explicit
+`CONSTITUENTS_DATA_DIR` is still honored. Dated mapping CSVs and the latest alias
+live under `_metadata/`. Existing protected layouts/rollback paths are not
+rewritten by this source change; see [storage and copy-only migration](CONSTITUENT_STORAGE.md).
 The original collector's exact lock file must be shared with the candidate; a
 new checkout's default lock does not protect the original process.
 

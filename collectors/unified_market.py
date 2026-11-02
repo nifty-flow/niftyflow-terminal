@@ -14,6 +14,10 @@ from queue import Queue, Full, Empty
 import struct
 import time
 from zoneinfo import ZoneInfo
+if __package__:
+    from .constituent_storage import partition_dir
+else:
+    from constituent_storage import partition_dir
 
 IST = ZoneInfo('Asia/Kolkata')
 RUNTIME_PATH_KEYS = ('COLLECTOR_DATA_ROOT','CONSTITUENTS_DATA_DIR','COLLECTOR_ENV_FILE',
@@ -291,8 +295,8 @@ class EquityWriter:
                 # Never mix trading sessions in a partition, including at shutdown.
                 for day in sorted({r['session_date'] for r in pending}):
                     rows = [r for r in pending if r['session_date'] == day]
-                    directory = self.root / f'date={day}'
                     try:
+                        directory = partition_dir(self.root, day)
                         directory.mkdir(parents=True, exist_ok=True)
                         self.parts += 1
                         path = directory / f'part-{time.time_ns()}-{self.parts:05d}.parquet'

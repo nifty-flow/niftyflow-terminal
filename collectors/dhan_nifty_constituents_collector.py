@@ -9,7 +9,7 @@ Features
 - Does not generate or refresh tokens; update DHAN_ACCESS_TOKEN in .env.constituents when it expires.
 - Resolves NSE equity Security IDs dynamically from Dhan's instrument master.
 - Subscribes to quote packets for all 50 currently configured NIFTY constituents.
-- Writes immutable Parquet chunks under data/dhan/nifty/constituents/date=YYYY-MM-DD/.
+- Writes immutable Parquet chunks under data/nifty/constituents/YYYY/MM/DD/.
 - Does not place orders and does not collect full-depth DOM.
 
 Install (Windows PowerShell):
@@ -45,6 +45,10 @@ import pandas as pd
 import requests
 import websocket
 from dotenv import load_dotenv
+if __package__:
+    from .constituent_storage import partition_dir, write_mapping
+else:
+    from constituent_storage import partition_dir, write_mapping
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = Path(
@@ -131,7 +135,8 @@ WS_URL = (
     "wss://api-feed.dhan.co?version=2&token={token}&clientId={client_id}&authType=2"
 )
 
-DATA_DIR_VALUE = os.getenv("CONSTITUENTS_DATA_DIR", "./data/dhan/nifty/constituents")
+DATA_DIR_VALUE = os.getenv("CONSTITUENTS_DATA_DIR", str(
+    Path(os.getenv("COLLECTOR_DATA_ROOT", str(BASE_DIR / "data"))) / "nifty" / "constituents"))
 DATA_DIR = Path(DATA_DIR_VALUE)
 if not DATA_DIR.is_absolute():
     DATA_DIR = (BASE_DIR / DATA_DIR).resolve()
@@ -325,12 +330,12 @@ def load_security_ids() -> dict[str, str]:
         )
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(
+    write_mapping(pd.DataFrame(
         [
             {"symbol": s, "security_id": sid, "exchange_segment": "NSE_EQ"}
             for s, sid in symbol_to_id.items()
         ]
-    ).to_csv(DATA_DIR / "instrument_mapping.csv", index=False)
+    ), DATA_DIR, datetime.now(IST).date().isoformat())
     log.info(
         "Resolved %d equities from %s: %s",
         len(symbol_to_id),
@@ -399,7 +404,7 @@ class Collector:
         self.started_at = datetime.now(IST)
 
     def _output_dir(self, session_date: str) -> Path:
-        path = DATA_DIR / f"date={session_date}"
+        path = partition_dir(DATA_DIR, session_date)
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -409,14 +414,15 @@ class Collector:
                 self.last_flush = time.monotonic()
                 return
             rows, self.buffer = self.buffer, []
-        frame = pd.DataFrame(rows)
-        session_date = str(rows[0]["session_date"])
-        self.part_counter += 1
-        filename = f"part-{int(time.time() * 1000)}-{self.part_counter:05d}.parquet"
-        path = self._output_dir(session_date) / filename
-        frame.to_parquet(path, index=False, engine="pyarrow", compression="snappy")
+        for session_date in sorted({str(row['session_date']) for row in rows}):
+            part = [row for row in rows if str(row['session_date']) == session_date]
+            frame = pd.DataFrame(part)
+            self.part_counter += 1
+            filename = f"part-{int(time.time() * 1000)}-{self.part_counter:05d}.parquet"
+            path = self._output_dir(session_date) / filename
+            frame.to_parquet(path, index=False, engine="pyarrow", compression="snappy")
+            log.info("Wrote %d rows -> %s", len(part), path)
         self.last_flush = time.monotonic()
-        log.info("Wrote %d rows -> %s", len(rows), path)
 
     def _subscribe(self, ws) -> None:
         instruments = [
