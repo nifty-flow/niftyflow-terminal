@@ -18,7 +18,7 @@ def epoch_ms(day: str, hh: int, mm: int) -> int:
 
 
 def prior_session_rows():
-    """Full prior-session, one-minute cumulative-volume samples (09:15–15:29)."""
+    """Full prior-session samples inside the unchanged 2.5s futures-age limit."""
     day = "2026-10-09"
     start = datetime.strptime(day, "%Y-%m-%d").replace(hour=9, minute=15, tzinfo=IST)
     end = datetime.strptime(day, "%Y-%m-%d").replace(hour=15, minute=30, tzinfo=IST)
@@ -33,7 +33,7 @@ def prior_session_rows():
             "volume": i * 10,
             "ltq": 10,
         })
-        cursor += timedelta(minutes=1)
+        cursor += timedelta(seconds=2)
         i += 1
     return rows
 

@@ -37,7 +37,7 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from .engine import TradeEngine, safe_float, safe_int
+from .engine import TradeEngine, safe_float, safe_int, counter_volume
 from .amt_context_engine import AMTContextConfig, AMTContextEngineV1
 from .execution_context_engine import ExecutionContextEngineV1
 from .major_liquidity_engine import MajorLiquidityZoneEngineV1
@@ -417,6 +417,8 @@ def _iter_depth_side_packets(files: Sequence[Path], stats: Counter, *, strict=Fa
                     continue  # Keep the packet boundary, including empty sides.
                 if strict and px in packet["levels"]:
                     raise ValueError("Duplicate positive depth price in original rows")
+                if strict and qty == 0:
+                    raise ValueError("Invalid positive-price zero-quantity depth row")
                 packet["levels"][px] = qty
                 packet["orders"][px] = orders
 
@@ -592,7 +594,7 @@ def normalize_futures_packet(row: Mapping[str, Any], stats: Counter) -> Optional
 
     ltp = finite_number(first_present(row, ("ltp", "LTP", "last_price", "last_traded_price")))
     ltq = safe_int(first_present(row, ("ltq", "LTQ", "last_traded_quantity")), 0)
-    volume = safe_int(first_present(row, ("volume", "Volume", "total_volume", "volume_traded")), 0)
+    volume = counter_volume(first_present(row, ("volume", "Volume", "total_volume", "volume_traded")))
     ltt_raw = first_present(row, ("ltt", "LTT"))
     ltt = safe_int(ltt_raw, 0)
 
@@ -799,6 +801,12 @@ class ReplayEngineV1:
             if event_id is not None:
                 self._seen_event_ids.add(event_id)
             record = dict(event)
+            volume_reasons = set(self.trade_engine.volume_reasons) | set(self.amt_context_engine.volume_reasons)
+            record.setdefault('volume_status', 'CONSISTENT')
+            if volume_reasons:
+                record.update(volume_status='UNKNOWN', volume_reasons=sorted(volume_reasons))
+                if isinstance(record.get('ui_payload'), dict):
+                    record['ui_payload'] = {**record['ui_payload'], 'volume_status': 'UNKNOWN'}
             self._event_records.append(record)
             self.feature_engine.on_event(record)
             evidence = self.event_research_capture.capture(
@@ -819,6 +827,7 @@ class ReplayEngineV1:
     ) -> None:
         reference_price = self.zone_engine.reference_price
         tick_size = self.zone_engine.config.tick_size
+        volume_reasons = sorted(set(self.trade_engine.volume_reasons) | set(self.amt_context_engine.volume_reasons))
         for zone in self.zone_engine.zones.values():
             zone_id = zone.zone_id
             if self.fast_zone_archive:
@@ -833,6 +842,8 @@ class ReplayEngineV1:
             else:
                 public = zone.as_public_dict(reference_price, tick_size)
                 self.zone_archive[zone_id] = dict(public)
+                if volume_reasons:
+                    self.zone_archive[zone_id].update(volume_status='UNKNOWN', volume_reasons=volume_reasons)
                 state = str(public["state"])
                 interactions = int(public["interactions"])
                 replenishment = int(public["replenishment_cycles"])
@@ -868,6 +879,8 @@ class ReplayEngineV1:
                     "state": state,
                     **changes,
                 }
+                if volume_reasons:
+                    record.update(volume_status='UNKNOWN', volume_reasons=volume_reasons)
                 if self.retain_zone_update_records:
                     self.zone_update_records.append(record)
                 self.stats["zone_update_records"] += 1
@@ -884,6 +897,10 @@ class ReplayEngineV1:
             zone_id: zone.as_public_dict(reference_price, tick_size)
             for zone_id, (zone, reference_price) in self._zone_archive_refs.items()
         }
+        volume_reasons = sorted(set(self.trade_engine.volume_reasons) | set(self.amt_context_engine.volume_reasons))
+        if volume_reasons:
+            for row in self.zone_archive.values():
+                row.update(volume_status='UNKNOWN', volume_reasons=volume_reasons)
         # No remaining need to retain both forms after report generation.
         self._zone_archive_refs.clear()
 
@@ -1164,6 +1181,7 @@ class ReplayEngineV1:
             "engine_event_id", "anchor_timestamp_ms", "finalized_timestamp_ms",
             "direction", "event_price", "flow_volume", "classification",
             "causal_window_complete", "books_observed", "replenishment_cycles",
+            "volume_status", "volume_reasons",
             "displayed_reduction_quantity", "displayed_addition_quantity",
             "held_books", "level_reached", "level_crossed", "level_disappeared",
             "price_1s_ltp", "price_2s_ltp", "absorption_score",
@@ -1182,6 +1200,7 @@ class ReplayEngineV1:
             "reduction_events", "reduced_quantity", "addition_events",
             "added_quantity", "replenishment_cycles", "interactions",
             "aggressive_volume", "reached_count", "crossed",
+            "volume_status", "volume_reasons",
             "crossed_ts_ms", "last_interaction_ts_ms", "distance_ticks",
         ]
         with (output_dir / "zones.csv").open("w", newline="", encoding="utf-8") as fp:

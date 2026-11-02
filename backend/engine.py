@@ -98,6 +98,8 @@ class OrderBookEngine:
                     px = round(price, 2)
                     if px == 0 and (qty != 0 or orders != 0):
                         raise ValueError("Invalid zero-price depth row")
+                    if px > 0 and qty == 0:
+                        raise ValueError("Invalid positive-price zero-quantity depth row")
                     if px > 0 and px in parsed:
                         raise ValueError("Duplicate positive depth price")
                     parsed[px] = Level(px, int(qty), int(orders))
@@ -235,6 +237,18 @@ class OrderBookEngine:
             )
 
 
+def counter_volume(value: Any) -> int | None:
+    """An unavailable counter is not an observed zero. No source-row mutation."""
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        number = float(value)
+        integer = int(value)
+        return integer if math.isfinite(number) and number >= 0 and number == integer else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 @dataclass
 class TradeEngine:
     prev_volume: int | None = None
@@ -249,6 +263,10 @@ class TradeEngine:
     last_quantity_evidence_class: str = "LTQ_UNAVAILABLE"
     last_quantity_confidence: str = "UNKNOWN"
     last_quote_integrity: str = "UNKNOWN"
+    volume_reasons: set[str] = field(default_factory=set)
+    last_input_ts: int | None = None
+    volume_day: str | None = None
+    volume_identity: tuple | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     @staticmethod
@@ -284,7 +302,7 @@ class TradeEngine:
         with self.lock:
             ltp = safe_float(response.get("ltp"))
             ltq = safe_int(response.get("ltq"), 0)
-            volume = safe_int(response.get("volume"), 0)
+            volume = counter_volume(response.get("volume"))
             ltt = safe_int(response.get("ltt"), 0)
             best_bid = safe_float(response.get("best_bid_price"))
             best_ask = safe_float(response.get("best_ask_price"))
@@ -295,14 +313,25 @@ class TradeEngine:
             event_ts = safe_int(response.get("__replay_timestamp_ms"), 0)
             if event_ts <= 0:
                 event_ts = now_ms()
-            volume_delta = 0
-            if self.prev_volume is not None and volume >= self.prev_volume:
+            day = datetime.fromtimestamp(event_ts / 1000, IST).date().isoformat()
+            identity = (str(response.get("security_id")), response.get("exchange_segment"))
+            if self.last_input_ts is not None and not 0 <= event_ts-self.last_input_ts <= 2500:
+                self.volume_reasons.add("VOLUME_OBSERVATION_GAP_OR_REVERSAL")
+            if self.volume_day is not None and day != self.volume_day:
+                self.volume_reasons.add("VOLUME_SESSION_CHANGED_WITHOUT_RESET")
+            if self.volume_identity is not None and identity != self.volume_identity:
+                self.volume_reasons.add("VOLUME_IDENTITY_CHANGED_WITHOUT_RESET")
+            self.last_input_ts, self.volume_day, self.volume_identity = event_ts, day, identity
+            volume_delta = 0 if volume is not None else None
+            if volume is None:
+                self.volume_reasons.add("VOLUME_COUNTER_UNAVAILABLE")
+            elif self.prev_volume is not None and volume >= self.prev_volume:
                 volume_delta = volume - self.prev_volume
-            elif self.prev_volume is None:
-                volume_delta = 0
-            else:
-                # Session rollover/reset. Do not manufacture negative activity.
-                volume_delta = 0
+            elif self.prev_volume is not None:
+                # Permitted source fluctuation is not proof of a reset or a
+                # correction algorithm. Keep diagnostic arithmetic, taint use.
+                self.volume_reasons.add("CUMULATIVE_VOLUME_DECREASE")
+            volume_consistent = not self.volume_reasons
 
             classification = "unknown"
             classified_qty = 0
@@ -320,7 +349,7 @@ class TradeEngine:
             # Conservative quote-aware inference: only an LTP exactly at a
             # valid BBO endpoint is assigned a side. LTP outside the quote is
             # treated as incoherent for live event generation.
-            if volume_delta > 0 and ltp is not None:
+            if volume_consistent and volume_delta is not None and volume_delta > 0 and ltp is not None:
                 eps = 1e-6
                 if quote_integrity == "VALID":
                     at_ask = abs(ltp - best_ask) <= eps if best_ask is not None else False
@@ -344,8 +373,10 @@ class TradeEngine:
                     classification_reason = quote_integrity
 
             quantity_class, quantity_confidence, volume_to_ltq_ratio = (
-                self._quantity_evidence(volume_delta, ltq)
+                self._quantity_evidence(volume_delta or 0, ltq)
             )
+            if not volume_consistent:
+                quantity_class, quantity_confidence = "VOLUME_LINEAGE_UNKNOWN", "UNKNOWN"
 
             if classification == "buy":
                 self.estimated_buy += classified_qty
@@ -353,13 +384,14 @@ class TradeEngine:
             elif classification == "sell":
                 self.estimated_sell += classified_qty
                 self.cvd -= classified_qty
-            elif volume_delta:
+            elif volume_consistent and volume_delta:
                 self.unknown_volume += volume_delta
 
             if ltt:
                 self.last_trade_ts = ltt
 
-            self.prev_volume = volume
+            if volume is not None:
+                self.prev_volume = volume
             self.prev_ltt = ltt
             self.prev_ltp = ltp
             self.last_quantity_evidence_class = quantity_class
@@ -391,6 +423,8 @@ class TradeEngine:
                 "ltt": ltt,
                 "volume": volume,
                 "volume_delta": volume_delta,
+                "volume_status": "CONSISTENT" if volume_consistent else "UNKNOWN",
+                "volume_reasons": sorted(self.volume_reasons),
                 "classification": classification,
                 "classification_reason": classification_reason,
                 "estimated_buy": self.estimated_buy,

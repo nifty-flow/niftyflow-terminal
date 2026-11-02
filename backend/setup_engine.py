@@ -111,6 +111,8 @@ class SetupEngineV1:
         amt = m.get('amt_5m') or {}
         major = m.get('major_liquidity') or {}
         quality = m.get('data_quality') or {}
+        if quality.get('volume_status') == 'UNKNOWN' or amt.get('volume_status') == 'UNKNOWN':
+            return self._default(ts, day, 'NO_SETUP', ['VOLUME_LINEAGE_UNKNOWN'])
         source = quality.get('source_status') or {}
         pattern = None
         family, bias, region_side, expected_class, event_direction = (None,) * 5

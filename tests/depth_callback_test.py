@@ -39,7 +39,7 @@ def callback_harness(source=None):
     from backend.event_research import EventResearchCapture
     ns['event_research_capture'] = EventResearchCapture()
     ns['schedule_broadcast'] = broadcast
-    names = {'on_depth', 'refresh_major_liquidity', 'handle_engine_outputs',
+    names = {'on_depth', 'refresh_major_liquidity', 'handle_engine_outputs', 'volume_evidence',
              'publish_market_state', 'combined_health_snapshot'}
     tree = ast.parse(source or Path('backend/app.py').read_text(encoding='utf-8'))
     selected = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]

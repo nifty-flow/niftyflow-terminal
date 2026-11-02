@@ -1,5 +1,19 @@
 # Current verified checkpoint
 
+## 2 November 2026: volume-validity correctness and bounded historical preflight
+
+Source-only Issues #34/#5 corrections preserve atomic ASK commits and primary
+acquisition/Parquet. Missing/decreasing counters and unreconciled boundaries now
+taint dependent volume/AMT/research state instead of manufacturing qualification.
+Original-order recovery fails closed and legacy analytical caches are preserved
+but incompatible. See [contract and qualification limits](PHASE2_VOLUME_VALIDITY_ISSUE34.md).
+
+The five-session plus October15 metadata preflight stopped at missing historical
+source/state lineage: **0/116 independently qualified confirmations**, no certified
+window duration. Corrected atomic historical counts remain UNKNOWN, not assumed
+valid from adjacency. Original masks/data/reserves are unchanged. Phase2 remains
+NO-GO and Phase3 closed. No merge, deployment, restart or historical replay.
+
 ## 29 October 2026: automatic daily receipt policy, source only
 
 The unified collector prepares the approved daily 09:15–10:30 IST plan after
