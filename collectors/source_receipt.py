@@ -18,8 +18,10 @@ import uuid
 
 if __package__:
     from .session_operations import write_durable_json
+    from .instrument_provenance import review_provenance
 else:
     from session_operations import write_durable_json
+    from instrument_provenance import review_provenance
 
 VERSION = 'NIFTYFlow-SourceReceipt-V1'
 STREAMS = ('depth', 'futures', 'spot')
@@ -133,7 +135,10 @@ class SourceReceipt:
                                   persisted_rows=0, persisted_inputs=0) for s in STREAMS}
         self._append('START', start_ns=self.start, end_ns=self.end,
                      expected=self.expected, references=dict(refs), selection=SELECTION, implementation_sha256=hashlib.sha256(
-                         Path(__file__).read_bytes()+Path(__file__).with_name('session_operations.py').read_bytes()).hexdigest())
+                         Path(__file__).read_bytes()+Path(__file__).with_name('session_operations.py').read_bytes()
+                         +Path(__file__).with_name('instrument_provenance.py').read_bytes()).hexdigest(),
+                     instrument_provenance=deepcopy(plan.get('instrument_provenance',
+                         dict(status='UNKNOWN', reason='LEGACY_PLAN_NO_MASTER_PROVENANCE'))))
 
     def _fail(self, reason):
         # Sticky: never recover a receipt by adopting a new baseline.
@@ -545,6 +550,8 @@ def review_receipt(path, root):
         return dict(status='MAPPED', qualification='UNKNOWN', source_qualified=False, run_id=doc['run_id'],
                     parts=list(commits.values()), boundaries=boundaries, counts=seal['counts'],
                     references=header['references'], implementation_sha256=header['implementation_sha256'],
+                    futures_instrument_provenance=review_provenance(root, header.get('instrument_provenance'),
+                        doc['session_date'], str(header['expected']['futures'][0])),
                     downstream_ipc_cumulative=doc.get('downstream_ipc_cumulative'))
     except Exception as exc:
         # Never expose arbitrary paths/exception payloads as a qualification.

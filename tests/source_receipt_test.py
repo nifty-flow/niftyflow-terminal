@@ -16,6 +16,7 @@ import pytest
 import collectors.source_receipt as module
 from collectors.source_receipt import SourceReceipt, TrackedBatch, review_receipt, daily_plan, DAILY_POLICY
 from collectors.session_operations import FlushBarrier, Operations, session_for
+from collectors.instrument_provenance import review_provenance
 from tests.unified_golden_test import AT, contracts
 from tests.unified_reliability_test import definitions
 
@@ -79,7 +80,8 @@ def daily_startup(tmp_path, at=AT):
         json=json,Path=Path,UNIFIED_ACTIVE=True,MARKETS={'NIFTY':dict(futures_security_id='99',index_security_id='13')},
         MARKET_DIRS={'NIFTY':{'root':tmp_path/'data'}},BASE_DIR=source.parent,__file__=str(source),
         hashlib=hashlib,datetime=type(AT),now_ist=lambda:at,SourceReceipt=SourceReceipt,logger=Mock(),
-        daily_plan=daily_plan,DAILY_POLICY=DAILY_POLICY,session_for=session_for,NSE_HOLIDAY_FILE=calendar)
+        daily_plan=daily_plan,DAILY_POLICY=DAILY_POLICY,session_for=session_for,NSE_HOLIDAY_FILE=calendar,
+        review_provenance=review_provenance)
     definitions({'start_source_receipt','source_receipt_call','report_source_receipt'},ns)
     return ns
 

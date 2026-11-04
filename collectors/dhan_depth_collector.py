@@ -30,6 +30,7 @@ if __package__:
     from .local_ipc import Publisher
     from .source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
     from .constituent_storage import write_mapping
+    from .instrument_provenance import preserve_provenance, review_provenance
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
@@ -38,6 +39,7 @@ else:
     from local_ipc import Publisher
     from source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
     from constituent_storage import write_mapping
+    from instrument_provenance import preserve_provenance, review_provenance
 
 
 # ============================================================
@@ -70,6 +72,7 @@ WRITER_ERRORS = {}
 RECEIVED_ROWS = {}
 IPC_PUBLISHER = None
 SOURCE_RECEIPT = None
+INSTRUMENT_PROVENANCE = None
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
 UNIFIED_RETRY = None
 SESSION_STOP_EVENT = threading.Event()
@@ -125,6 +128,12 @@ def start_source_receipt():
         if path:
             reviewed = json.loads(Path(path).read_text(encoding='utf-8'))
             if any(reviewed[k] != plan[k] for k in plan): raise ValueError('REVIEWED_RECEIPT_PLAN_MISMATCH')
+        # An optional companion reference leaves the existing reviewed plan's
+        # three fingerprints and receipt row-accounting contract unchanged.
+        proof = review_provenance(MARKET_DIRS['NIFTY']['root'],
+            globals().get('INSTRUMENT_PROVENANCE'), date, expected['futures'][0])
+        plan['instrument_provenance'] = (proof['reference'] if proof['status'] == 'VERIFIED'
+                                        else dict(status='UNKNOWN', reason=proof['reason']))
         with operations.lock:
             record.update(plan=plan, mode='REVIEWED_FILE' if path else 'AUTOMATIC')
             operations.save()
@@ -836,11 +845,14 @@ def load_instrument_master():
             timeout=INSTRUMENT_MASTER_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
+        retrieved_at = now_ist().isoformat()
 
         dataframe = pd.read_csv(
             BytesIO(response.content),
             low_memory=False,
         )
+        dataframe.attrs['instrument_master_response'] = dict(raw=response.content,
+            retrieved_at=retrieved_at, source=response.url)
     except Exception as exc:
         raise RuntimeError(f"Unable to download Dhan instrument master: {safe_error(exc)}") from None
 
@@ -1008,6 +1020,7 @@ def resolve_market_instruments():
     INDEX_ID_TO_MARKET = {
         str(config["index_security_id"]): market for market, config in MARKETS.items()
     }
+    prepare_instrument_provenance(dataframe)
 
     logger.info(
         "Active instruments: %s",
@@ -1019,6 +1032,37 @@ def resolve_market_instruments():
             for market, config in MARKETS.items()
         },
     )
+
+
+def prepare_instrument_provenance(dataframe):
+    """Publish identity readiness only after immutable evidence and readback.
+
+    Missing evidence affects research identity, never primary acquisition. No
+    fallback to configured tick sizes, stale downloads or resolver assertions.
+    """
+    global INSTRUMENT_PROVENANCE
+    INSTRUMENT_PROVENANCE = dict(status='UNKNOWN', reason='MASTER_PROVENANCE_UNAVAILABLE')
+    date = now_ist().date().isoformat()
+    try:
+        response = dataframe.attrs.pop('instrument_master_response')
+        INSTRUMENT_PROVENANCE = preserve_provenance(MARKET_DIRS['NIFTY']['root'],
+            response['raw'], response['retrieved_at'], response['source'], date,
+            str(MARKETS['NIFTY']['futures_security_id']))
+        operations = globals().get('OPERATIONS')
+        if operations is None: raise ValueError('MASTER_OPERATIONS_UNAVAILABLE')
+        with operations.lock:
+            operations.day(date)['instrument_provenance'] = INSTRUMENT_PROVENANCE
+            operations.save()
+    except Exception as exc:
+        INSTRUMENT_PROVENANCE = dict(status='UNKNOWN', reason=type(exc).__name__)
+        operations = globals().get('OPERATIONS')
+        if operations is not None:
+            try:
+                with operations.lock:
+                    operations.day(date)['instrument_provenance'] = INSTRUMENT_PROVENANCE
+                    operations.save()
+            except Exception: pass
+        logger.error('Instrument provenance UNKNOWN; primary acquisition unchanged: %s', type(exc).__name__)
 
 
 def resolve_instruments_until_ready(current_date):
