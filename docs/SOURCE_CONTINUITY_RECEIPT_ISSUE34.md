@@ -219,6 +219,11 @@ deployment, PR #38 activation or research promotion is made by this change.
 
 ## Offline tests
 
+Daily futures master provenance is an optional START companion reference,
+independent of row reconciliation and the original three plan fingerprints.
+See [retained-byte identity and tick contract](DAILY_INSTRUMENT_PROVENANCE.md).
+Legacy or missing master evidence remains UNKNOWN even when parts are MAPPED.
+
 `tests/source_receipt_test.py` covers exact primary/schema parity, timestamp ties,
 actual collector generation/identity and combined-stream hooks, acquisition vs
 IPC loss, file splits, writer/receipt failures, partial commits, reused side IDs,
