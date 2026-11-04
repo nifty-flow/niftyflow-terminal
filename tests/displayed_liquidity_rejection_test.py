@@ -178,6 +178,8 @@ def test_no_future_price_selection_and_reversed_order():
 def test_flow_input_rejected_and_resource_limit():
     f=Fixture()
     with pytest.raises(ValueError): f.send(0,'flow',{'volume':100},initialize=True)
+    assert f.ledger.observations==1  # rejected input now consumes the budget
+    f=Fixture()
     f.ledger.limit=1
     f.price(0,initialize=True);f.price(1)
     assert f.ledger.finalized and not f.ledger.active
@@ -261,3 +263,60 @@ def test_missing_reference_and_malformed_evidence_remain_unknown():
     assert all(r['status']=='UNKNOWN' for r in a['responses'].values())
     g=Fixture();g.warm();g.price(36,evidence={'checks':['PASS']})
     assert not g.ledger.active
+
+
+def pending_bid(f, t):
+    f.send(t,'bid',[dict(price=round(100-i*.05,2),quantity=1000 if i==0 else 1,orders=1) for i in range(200)])
+
+
+def test_review_missing_ask_before_confirmation_taints_original_boundary():
+    f=Fixture();f.warm();f.through(59)
+    pending_bid(f,59.5);f.price(60);f.price(60.25)
+    a=f.ledger.finish()['attempts'][0]
+    assert a['decision']=='CONFIRMED'  # retain observed decision, revoke qualification
+    assert a['qualification']=='UNKNOWN'
+    assert all(r['status']=='UNKNOWN' for r in a['responses'].values())
+    assert f.ledger.evidence[-1]['start_ns']==START+59_500_000_000
+    assert not f.ledger.snapshot()['summary']['qualified_evidence_windows']
+
+
+@pytest.mark.parametrize('failure',['finish','invalid_ask','duplicate_bid'])
+def test_pending_pair_taints_observed_response_but_preserves_earlier_horizon(failure):
+    f=Fixture();f.warm();f.through(180)
+    pending_bid(f,180.5);f.price(181);f.price(181.25)
+    assert f.ledger.attempts[0]['responses']['120']['status']=='QUALIFIED'
+    if failure=='invalid_ask':
+        f.send(181.3,'ask',[dict(price=101+i*.05,quantity=0,orders=1) for i in range(200)])
+    elif failure=='duplicate_bid': pending_bid(f,181.3)
+    a=f.ledger.finish()['attempts'][0]
+    assert a['qualification']=='QUALIFIED'  # confirmation preceded the affected pair
+    assert a['responses']['30']['status']=='QUALIFIED'
+    assert a['responses']['120']['status']=='UNKNOWN'
+    assert a['responses']['120']['signed_change'] is None
+    assert a['responses']['300']['status']=='UNKNOWN'
+
+
+def test_independent_completed_outcomes_survive_later_missing_ask():
+    f=Fixture();f.warm();f.through(363);pending_bid(f,363.2)
+    a=f.ledger.finish()['attempts'][0]
+    assert a['qualification']=='QUALIFIED'
+    assert all(r['status']=='QUALIFIED' for r in a['responses'].values())
+
+
+@pytest.mark.parametrize('bad',['reversed','malformed_order','unsupported_kind'])
+def test_review_rejected_calls_cannot_bypass_observation_cap(bad):
+    f=Fixture();f.ledger.limit=1;f.price(0,initialize=True)
+    for _ in range(100):
+        order=None if bad=='malformed_order' else (START,0)
+        try: f.ledger.observe(order,'flow' if bad=='unsupported_kind' else 'price',{'price':100})
+        except ValueError: pass
+    assert f.ledger.finalized and not f.ledger.active
+    assert f.ledger.observations==2  # one admitted call plus terminal overflow
+    assert len(f.ledger.evidence)==2
+
+
+def test_malformed_first_call_also_consumes_capacity():
+    f=Fixture();f.ledger.limit=1
+    with pytest.raises(ValueError): f.ledger.observe(None,'price',None)
+    f.price(0,initialize=True)
+    assert f.ledger.finalized and f.ledger.observations==2

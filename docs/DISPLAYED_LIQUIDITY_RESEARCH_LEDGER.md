@@ -70,6 +70,10 @@ Local book/price freshness limits remain1500/2500ms. A gap over5s taints from
 the new observation. Any invalid input, unknown mask, identity/session/source or
 delivery-generation change cancels pending state, censors dependent responses and
 requires explicit fresh initialization. It never bridges lost observations.
+An unresolved BID retains its original evidence timestamp until a valid ASK
+completes it. Missing/invalid counterparts taint dependent confirmations and
+responses from that BID timestamp, including endpoints already observed before
+discovery. Outcomes whose complete evidence ends before it remain qualified.
 Full initialization history is retained conservatively as each attempt's start;
 30s score saturation is not a license to discard older state. Same-epoch attempts
 sharing this history are clustered as dependent, not independent trials.
@@ -87,6 +91,10 @@ qualified while later response windows are censored.
 Per-session defaults cap100,000 observations and10,000 zone attempts. Limit
 exhaustion stops evidence fail closed. Outputs are in-memory detached structures;
 the caller may serialize JSON/JSONL. Path extrema use constant memory per attempt.
+All calls consume the observation budget, including malformed/reversed input.
+One terminal overflow record is retained; calls after termination raise without
+growing counters or evidence. Existing per-call diagnostic records remain bounded
+by the charged call count; this does not introduce another queue or capacity.
 No primary file is opened or written by the module.
 
 ## Review and prospective prerequisites

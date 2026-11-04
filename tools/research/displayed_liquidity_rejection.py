@@ -49,6 +49,7 @@ class DisplayedLiquidityLedger:
         self.observations = 0
         self.finalized = False
         self.blocked_until_ns = 0
+        self.pending_bid_ns = None
 
     def _initialize(self, ns, e):
         self.epoch += 1
@@ -71,6 +72,10 @@ class DisplayedLiquidityLedger:
 
     def _interrupt(self, ns, reason, status='UNKNOWN', begin=None):
         begin = ns if begin is None else begin
+        # The book engine clears its pending side on invalid counterparts. Keep
+        # our original evidence boundary until the whole pair validates instead.
+        if self.pending_bid_ns is not None:
+            begin = min(begin, self.pending_bid_ns)
         for a in self.attempts:
             ongoing = self._live(a) or (a['decision'] == 'CONFIRMED' and
                 (a['reference'] is None or any(r['status']=='OBSERVED' for r in a['responses'].values())))
@@ -88,6 +93,7 @@ class DisplayedLiquidityLedger:
                 a['qualification'] = status
                 a['reasons'].append(reason)
         self.active = False
+        self.pending_bid_ns = None
         self.evidence.append(dict(at_ns=ns, start_ns=begin, status=status, reason=reason))
 
     def observe(self, order, kind, payload, evidence=None, *, initialize=False):
@@ -98,6 +104,13 @@ class DisplayedLiquidityLedger:
         """
         if self.finalized:
             raise ValueError('Ledger is finalized')
+        # Charge every call, including malformed and rejected-order input. One
+        # terminal overflow record is allowed; subsequent calls cannot append.
+        self.observations += 1
+        if self.observations > self.limit:
+            self._interrupt(self.orders[0] if self.orders else 0, 'RESOURCE_LIMIT')
+            self.finalized = True
+            return
         if (not isinstance(order, (tuple, list)) or len(order) != 2 or
                 any(type(x) is not int for x in order) or order[0] <= 0):
             raise ValueError('Integer original (ns, ordinal) required')
@@ -109,11 +122,6 @@ class DisplayedLiquidityLedger:
             self._interrupt(max(ns, self.orders[0]), 'SOURCE_ORDER', 'REJECTED')
             return
         self.orders = order
-        self.observations += 1
-        if self.observations > self.limit:
-            self._interrupt(ns, 'RESOURCE_LIMIT')
-            self.finalized = True
-            return
         e = evidence if isinstance(evidence, dict) else {}
         checks = e.get('checks') if isinstance(e.get('checks'), dict) else {}
         valid = (e.get('status') == 'PASS' and isinstance(e.get('reference'), str) and
@@ -158,10 +166,13 @@ class DisplayedLiquidityLedger:
                 if positive != sorted(positive, reverse=kind == 'bid'):
                     raise ValueError('SIDE_ORDER')
                 self.book.apply_side(kind, rows, ns/1e6)
+                if kind == 'bid':
+                    self.pending_bid_ns = ns
                 if kind == 'ask':
                     book = self.book.normalized_book()
                     if not book or book['best_bid'] >= book['best_ask']:
                         raise ValueError('LOCKED_OR_CROSSED')
+                    self.pending_bid_ns = None
                     self.last['book'] = ns
                     self.zones.on_book(book, replay_order=(ns, 0, order[1]))
                     self._zones(ns)
