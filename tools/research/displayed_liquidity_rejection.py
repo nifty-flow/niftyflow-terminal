@@ -212,7 +212,11 @@ class DisplayedLiquidityLedger:
                     decision='WARMING_UP', qualification='OBSERVED', reasons=[], tests=[], inside=False,
                     persistence_ms=0, books=0, score=0, eligible=False, second_order=None, confirmation_ns=None,
                     confirmation_order=None, reference=None, responses={}, path_min=0, path_max=0))
-            a = next(a for a in reversed(self.attempts) if a['id'] == f'{self.epoch}:{z.zone_id}')
+            a = next((a for a in reversed(self.attempts) if a['id'] == f'{self.epoch}:{z.zone_id}'), None)
+            if a is None and getattr(self, '_streaming_retention', False):
+                continue  # Durable tombstone; this engine-visible ID cannot be reborn.
+            if a is None:
+                raise RuntimeError('Missing lifecycle record')
             if not self._live(a):
                 continue
             a.update(end_ns=ns, persistence_ms=z.persistence_ms, books=z.observed_books, score=z.score)
