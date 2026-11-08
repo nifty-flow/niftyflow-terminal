@@ -189,8 +189,6 @@ class StreamingDisplayedLiquidityLedger(DisplayedLiquidityLedger):
         if self.failure: raise RuntimeError('STREAM_INCOMPLETE')
         try:
             super().observe(*args,**kwargs)
-            if resident_bytes((self.attempts,self.seen,self.evidence))>64*1024*1024:
-                raise ValueError('RESIDENT_BYTES')
             for a in self.attempts:
                 if '_creation_order' not in a:
                     self.created+=1;a['_creation_order']=self.created
@@ -199,6 +197,8 @@ class StreamingDisplayedLiquidityLedger(DisplayedLiquidityLedger):
                                 strong_eligible=a['eligible'],two_tests=a['second_order'] is not None,
                                 observed_confirmed=a['decision']=='CONFIRMED',observed_failed=a['decision']=='FAILED').items():
                     stages[k]=stages.get(k,False) or v
+            if resident_bytes((self.attempts,self.seen,self.evidence))>64*1024*1024:
+                raise ValueError('RESIDENT_BYTES')
             if self.finalized: raise ValueError('LEDGER_RESOURCE_LIMIT')
             self._drain()
         except Exception:
