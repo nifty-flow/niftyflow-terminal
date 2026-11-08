@@ -20,6 +20,14 @@ corrected ledger. Exact cross-stream ties must be explicitly marked unresolved
 unless source evidence orders them; no timestamp sorting may conceal reversals.
 Only the ledger's restricted final qualification is authoritative; source-record
 checks/admission are prefix evidence, not full window/response certification.
+Every crossed mask start is applied before processing the next observation or
+draining streaming records, including intervals containing no observations.
+The earliest crossed boundary interrupts the old state; an unresolved BID may
+backdate it further. Existing freshness backdating and recovery quarantine still
+apply. Half-open mask ends permit fresh BID initialization, never inherited zone
+state. Completed independent responses before the interruption remain unchanged.
+Masks must be pinned before ingestion; late contradictory evidence fails closed
+if it would revise already-finalized streaming records.
 The output retains all row references and ledger rejections, but strips bar,
 boundary/reference prices, signed response and excursion values. Source kind
 `price` and aggregate price-observation counts are metadata, not response values.

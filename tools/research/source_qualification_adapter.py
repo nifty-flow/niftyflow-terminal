@@ -53,16 +53,24 @@ class SourceQualificationAdapter:
             checks['source_admission_loss'] = 'UNKNOWN'; reasons.append('ROW_MAPPING_UNKNOWN')
         if not ordering_known or ns < self.previous_ns:
             checks['original_order'] = 'UNKNOWN'; reasons.append('ORDER_UNKNOWN')
+        # Account for every crossed half-open mask, even with no row inside it.
+        # A first observation has no earlier analytical history to invalidate.
+        exclusion_start = min((a for a,b in self.masks if a < b and
+            ((self.previous_ns >= 0 and self.previous_ns < a <= ns) or
+             (self.previous_ns < 0 and a <= ns < b))), default=None)
         self.previous_ns = max(ns, self.previous_ns)
         if any(a <= ns < b for a,b in self.masks):
             checks['gap_recovery'] = 'FAIL'; reasons.append('ORIGINAL_MASK')
+        if exclusion_start is not None:
+            self.book = OrderBookEngine(int(self.identity[0]))
+        active = self.ledger.active and exclusion_start is None
         gen = event.get('generation')
         if self.generation != gen:
             if self.ledger.active:
                 checks['state_lineage']='UNKNOWN'; reasons.append('GENERATION_BOUNDARY')
             self.book = OrderBookEngine(int(self.identity[0]))
             self.generation = gen
-        if not self.ledger.active and (kind!='bid' or not self.contract_reference):
+        if not active and (kind!='bid' or not self.contract_reference):
             checks['state_lineage']='UNKNOWN'; reasons.append('AWAIT_FRESH_BID_ORIGIN')
         try:
             if kind in ('bid','ask'):
@@ -79,14 +87,15 @@ class SourceQualificationAdapter:
         except (ValueError, TypeError, KeyError):
             checks['depth_integrity']='FAIL'; reasons.append('INVALID_NATIVE_PAIR_OR_ROW')
         status = 'FAIL' if 'FAIL' in checks.values() else 'UNKNOWN' if 'UNKNOWN' in checks.values() else 'PASS'
-        initialize = status=='PASS' and not self.ledger.active and kind=='bid'
+        initialize = status=='PASS' and not active and kind=='bid'
         if initialize:
             self.origin = ns
         evidence = dict(status=status, reference=event.get('reference',''),
             identity=event['identity'], source_generation=gen,
             delivery_generation='offline:'+str(gen), start_ns=self.origin or ns,
             end_ns=ns, checks=checks, state_origin_known=initialize)
-        self.ledger.observe((ns,self.sequence),kind,event['payload'],evidence,initialize=initialize)
+        self.ledger.observe((ns,self.sequence),kind,event['payload'],evidence,
+                            initialize=initialize, exclusion_start_ns=exclusion_start)
         # The ledger additionally enforces native pairing, freshness, generations,
         # bar lineage and retroactive pending-BID taint. Its outcome is authoritative.
         self.records.append(dict(ns=ns,kind=kind,ordinal=event['ordinal'],

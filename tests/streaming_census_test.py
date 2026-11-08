@@ -162,3 +162,72 @@ def test_other_resource_limits(tmp_path,monkeypatch,resource):
     else:f.ledger.limit=0
     with pytest.raises(ValueError):f.price(0,initialize=True)
     assert json.loads((tmp_path/'c/manifest.json').read_text())['status']=='INCOMPLETE'
+
+
+def test_mask_preserves_completed_and_drained_paths_with_exact_mode_parity(tmp_path):
+    from tests.source_qualification_adapter_test import masked_fixture, sealed_rows
+    from tools.research.streaming_census import sealed_attempt
+
+    def normalized(row):
+        return {k:v for k,v in row.items() if k not in ('stages', 'creation_order')}
+
+    outputs = []
+    for streaming in (False, True):
+        f = masked_fixture(tmp_path, streaming, [(400_200_000_000, 400_400_000_000)])
+        f.warm()
+        f.through(363)
+        completed = normalized(sealed_attempt(f.ledger.attempts[0]))
+        assert all(r['status'] == 'QUALIFIED' for r in completed['responses'].values())
+        for t in range(364, 401):
+            f.price(t)
+            f.book(t)
+        if streaming:
+            assert not f.ledger.attempts  # Already immutable and durably drained.
+        f.price(401)
+        assert not f.ledger.active
+        f.book(401)
+        assert f.ledger.epoch == 2
+        rows = [normalized(a) for a in sealed_rows(f)]
+        assert {k:v for k,v in rows[0].items() if k != 'dependence_cluster'} == completed
+        assert rows[1]['epoch'] == 2 and rows[1]['qualification'] == 'UNKNOWN'
+        outputs.append(rows)
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize('mask_start', [10_200_000_000, 59_200_000_000, 100_200_000_000])
+def test_mask_stage_census_parity_before_drain(tmp_path, monkeypatch, mask_start):
+    from tests.source_qualification_adapter_test import masked_fixture, sealed_rows
+    outputs = []
+    for streaming in (False, True):
+        f = masked_fixture(tmp_path, streaming, [(mask_start, mask_start+200_000_000)])
+        detected = []
+        if streaming:
+            drain = f.ledger._drain
+            def checked_drain(*args, **kwargs):
+                if f.ledger.orders[0] >= START+mask_start and not detected:
+                    evidence = [e for e in f.ledger.evidence if e.get('reason') == 'ORIGINAL_MASK']
+                    assert evidence and evidence[0]['start_ns'] == START+mask_start
+                    detected.append(True)
+                return drain(*args, **kwargs)
+            monkeypatch.setattr(f.ledger, '_drain', checked_drain)
+        # Sequential native inputs; never restart Fixture.through at an older time.
+        f.book(0)
+        for t in range(1, 103):
+            f.price(t, 100 if t in (36, 38) else None)
+            f.book(t, qty=500 if t < 12 and t%2 else 1000)
+        rows = sealed_rows(f)
+        if streaming:
+            assert detected
+        outputs.append([{k:v for k,v in a.items() if k not in ('stages', 'creation_order')}
+                        for a in rows])
+    assert outputs[0] == outputs[1]
+
+
+def test_late_exclusion_before_finality_fails_closed(tmp_path):
+    f = Fixture()
+    f.ledger = StreamingDisplayedLiquidityLedger(['61471', 2], directory=tmp_path/'c')
+    f.warm()
+    # Newly supplied, unfrozen evidence cannot silently amend an immutable prefix.
+    with pytest.raises(ValueError, match='FINALITY_VIOLATION'):
+        f.price(36, exclusion_start_ns=f.ledger.frontier-1)
+    assert json.loads((tmp_path/'c/manifest.json').read_text())['status'] == 'INCOMPLETE'
