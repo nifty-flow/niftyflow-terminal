@@ -99,6 +99,11 @@ No primary file is opened or written by the module.
 
 ## Review and prospective prerequisites
 
+An explicitly opt-in offline [bounded census profile](BOUNDED_RESEARCH_CENSUS.md)
+retains finalized lifecycles on disk. Legacy defaults and the cumulative cap above
+remain unchanged. Streaming manifests are not source qualification, and real-data
+use requires independent review and separate authorization.
+
 `tests/displayed_liquidity_rejection_test.py` uses deterministic synthetic depth,
 prices and explicitly synthetic evidence. Its autouse guard makes zone on_flow
 raise; both directions and source/reset/publication/response boundaries are tested.

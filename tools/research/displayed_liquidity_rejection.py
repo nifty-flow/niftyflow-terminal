@@ -96,11 +96,25 @@ class DisplayedLiquidityLedger:
         self.pending_bid_ns = None
         self.evidence.append(dict(at_ns=ns, start_ns=begin, status=status, reason=reason))
 
-    def observe(self, order, kind, payload, evidence=None, *, initialize=False):
+    def _check_freshness(self, ns):
+        for stream, threshold in (('book', 1_500_000_000), ('price', 2_500_000_000)):
+            prior = self.last.get(stream, self.origin)
+            if ns-prior > threshold:
+                if ns-prior > 5_000_000_000:
+                    self.blocked_until_ns = ns+30_000_000_000
+                self._interrupt(ns, 'FRESHNESS:'+stream,
+                                begin=prior-30_000_000_000 if ns-prior > 5_000_000_000 else prior+threshold)
+                return True
+        return False
+
+    def observe(self, order, kind, payload, evidence=None, *, initialize=False,
+                exclusion_start_ns=None):
         """Accept native side rows or futures {'price': finite positive number}.
 
         Unknown extra payload fields (including LTQ/AMT) are never consumed.
         Caller must not reuse delivery generations across lost terminal messages.
+        A crossed immutable mask is applied before this observation and before
+        streaming drainage. Its original boundary may precede this timestamp.
         """
         if self.finalized:
             raise ValueError('Ledger is finalized')
@@ -122,6 +136,13 @@ class DisplayedLiquidityLedger:
             self._interrupt(max(ns, self.orders[0]), 'SOURCE_ORDER', 'REJECTED')
             return
         self.orders = order
+        if exclusion_start_ns is not None:
+            if type(exclusion_start_ns) is not int or not 0 < exclusion_start_ns <= ns:
+                raise ValueError('Original exclusion boundary required')
+            # Do not let a mask reset hide the existing gap backdating/quarantine.
+            if self.active:
+                self._check_freshness(ns)
+            self._interrupt(ns, 'ORIGINAL_MASK', 'REJECTED', begin=exclusion_start_ns)
         e = evidence if isinstance(evidence, dict) else {}
         checks = e.get('checks') if isinstance(e.get('checks'), dict) else {}
         valid = (e.get('status') == 'PASS' and isinstance(e.get('reference'), str) and
@@ -147,14 +168,8 @@ class DisplayedLiquidityLedger:
                 self.evidence.append(dict(at_ns=ns, status='UNKNOWN', reason='INITIALIZATION_UNKNOWN'))
                 return
             self._initialize(ns, e)
-        for stream, threshold in (('book', 1_500_000_000), ('price', 2_500_000_000)):
-            prior = self.last.get(stream, self.origin)
-            if ns-prior > threshold:
-                if ns-prior > 5_000_000_000:
-                    self.blocked_until_ns = ns+30_000_000_000
-                self._interrupt(ns, 'FRESHNESS:'+stream,
-                                begin=prior-30_000_000_000 if ns-prior > 5_000_000_000 else prior+threshold)
-                return
+        if self._check_freshness(ns):
+            return
         self.evidence.append(dict(at_ns=ns, status='QUALIFIED', reference=e['reference'],
                                   epoch=self.epoch, generations=list(self.generation)))
         try:
@@ -212,7 +227,11 @@ class DisplayedLiquidityLedger:
                     decision='WARMING_UP', qualification='OBSERVED', reasons=[], tests=[], inside=False,
                     persistence_ms=0, books=0, score=0, eligible=False, second_order=None, confirmation_ns=None,
                     confirmation_order=None, reference=None, responses={}, path_min=0, path_max=0))
-            a = next(a for a in reversed(self.attempts) if a['id'] == f'{self.epoch}:{z.zone_id}')
+            a = next((a for a in reversed(self.attempts) if a['id'] == f'{self.epoch}:{z.zone_id}'), None)
+            if a is None and getattr(self, '_streaming_retention', False):
+                continue  # Durable tombstone; this engine-visible ID cannot be reborn.
+            if a is None:
+                raise RuntimeError('Missing lifecycle record')
             if not self._live(a):
                 continue
             a.update(end_ns=ns, persistence_ms=z.persistence_ms, books=z.observed_books, score=z.score)
