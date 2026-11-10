@@ -363,7 +363,7 @@ class DPQSession:
                 control_decisions=dict(Counter(a['decision'] for a in self.controls)),
                 census_sha256=manifest['sha256'],response_magnitudes='SEALED_NOT_SERIALIZED')
             _validate_summary(summary)
-            data=json.dumps(summary,allow_nan=False).encode()
+            data=(json.dumps(summary,indent=2,allow_nan=False)+'\n').encode()
             self._budget()
             if sum(p.stat().st_size for p in self.root.rglob('*') if p.is_file())+len(data)+RESERVE>OUTPUT_BYTES:
                 raise ValueError('OUTPUT_BYTES')
@@ -463,7 +463,7 @@ def _validate_summary(s):
         elif isinstance(x,list):
             for v in x:walk(v)
     walk(s)
-    if len(json.dumps(s,allow_nan=False).encode())>8192:
+    if len((json.dumps(s,indent=2,allow_nan=False)+'\n').encode())>8192:
         raise ValueError('SUMMARY_BYTES')
 
 
@@ -524,7 +524,7 @@ def publish_matches(session_directories, directory):
     try:
         sessions=[DPQSession.read(p) for p in session_directories]
         result=match_sessions(sessions)
-        if len(json.dumps(result,allow_nan=False).encode())>1024*1024:
+        if len((json.dumps(result,indent=2,allow_nan=False)+'\n').encode())>1024*1024:
             raise ValueError('MATCH_OUTPUT_BYTES')
         atomic_dump(root/'matches.json',result)
         atomic_dump(root/'manifest.json',dict(profile=PROFILE,status='SEAL',

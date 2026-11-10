@@ -365,3 +365,14 @@ def test_real_warm_strong_zone_excludes_price_only_control(tmp_path):
     assert f.s.selection is None
     assert any(a['side']=='BID' and 'ZONE_PRESENT' in a['reasons'] for a in f.s.controls)
     f.s.finish()
+
+
+def test_summary_budget_uses_actual_atomic_writer_bytes():
+    from tools.research.dpq_controls import PROFILE, _validate_summary
+    s=dict(profile=PROFILE,day='2026-01-05',role='CONTROL',status='COMPLETE',
+        source_qualified=False,observations=0,selection=None,control_count=0,
+        control_decisions={str(i):0 for i in range(750)},census_sha256='a'*64,
+        response_magnitudes='SEALED_NOT_SERIALIZED')
+    assert len(json.dumps(s).encode())<8192
+    assert len((json.dumps(s,indent=2)+'\n').encode())>8192
+    with pytest.raises(ValueError,match='SUMMARY_BYTES'):_validate_summary(s)
