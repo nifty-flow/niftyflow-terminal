@@ -343,3 +343,62 @@ def test_source_input_change_during_single_pass_is_not_success(tmp_path,monkeypa
     with pytest.raises(ValueError,match='MANIFEST_HASH'):f.run()
     assert (f.run_path/'INCOMPLETE.json').exists()
     assert not (f.run_path/'RESULT.json').exists()
+
+
+@pytest.mark.parametrize('action',['execute','account'])
+@pytest.mark.parametrize('completed',['UNAVAILABLE','COMPLETE'])
+def test_incomplete_overrides_result_when_halt_publication_fails(tmp_path,monkeypatch,action,completed):
+    from unittest.mock import Mock
+    f=Fixture(tmp_path)
+    if completed=='COMPLETE':
+        f.sources()
+    else:
+        f.d['calendar']='CLOSED';f.repin()
+
+    def other_slot(s):
+        at=datetime.fromisoformat(s['day']).replace(tzinfo=daily.IST)
+        decision=dict(f.d,slot=s,calendar='CLOSED',
+            decided_at=(at-timedelta(days=1)).isoformat(),
+            execute_before=(at+timedelta(days=2)).isoformat())
+        path=tmp_path/f"decision-{s['slot']}.json";h=dump(path,decision)
+        return dict(manifest=f.mp,manifest_hash=f.mh,code_root=CODE,
+            registry=f.m['registry'],decision=path,decision_hash=h,
+            now=at+timedelta(hours=11),**s)
+
+    # Account has a genuinely complete roster, so the old guard reaches matching
+    # rather than merely failing on an unrelated missing slot.
+    if action=='account':
+        for s in f.m['slots'][1:]:
+            assert daily.execute(**other_slot(s))['status']=='UNAVAILABLE'
+    original_sync,original_dump=daily._sync_directory,daily.atomic_dump
+    def fail_final_sync(path):
+        if Path(path)==f.run_path and (Path(path)/'RESULT.json').exists():
+            raise OSError('synthetic final directory sync failure')
+        return original_sync(path)
+    def fail_halt(path,value):
+        if Path(path).name=='HALT.json':
+            raise OSError('synthetic HALT publication failure')
+        return original_dump(path,value)
+    with monkeypatch.context() as fault:
+        fault.setattr(daily,'_sync_directory',fail_final_sync)
+        fault.setattr(daily,'atomic_dump',fail_halt)
+        with pytest.raises(OSError,match='final directory sync failure'):f.run()
+    assert (f.run_path/'RESULT.json').exists()
+    assert (f.run_path/'INCOMPLETE.json').exists()
+    assert not (f.run_path.parent/'HALT.json').exists()
+    pointer=daily.read_json(f.run_path/'RESULT.json')
+    assert daily.read_json(f.run_path/pointer['path'])['status']==completed
+    preserved={p:daily.digest(p) for p in f.run_path.rglob('*') if p.is_file()}
+    matcher=Mock(wraps=daily.match_sessions)
+    monkeypatch.setattr(daily,'match_sessions',matcher)
+    if action=='execute':
+        with pytest.raises(ValueError,match='UNFINISHED_EXECUTION'):
+            daily.execute(**other_slot(f.m['slots'][1]))
+        assert not (f.run_path.parent/'02').exists()
+    else:
+        later=datetime.fromisoformat(f.m['slots'][-1]['day']).replace(tzinfo=daily.IST)+timedelta(days=2)
+        with pytest.raises(ValueError,match='INCOMPLETE_SLOT'):
+            daily.account(f.mp,f.mh,code_root=CODE,registry=f.m['registry'],now=later)
+        assert not (f.run_path.parent/'cohort').exists()
+    assert matcher.call_count==0
+    assert {p:daily.digest(p) for p in f.run_path.rglob('*') if p.is_file()}==preserved

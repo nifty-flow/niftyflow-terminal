@@ -308,8 +308,9 @@ def execute(manifest, manifest_hash, *, code_root, registry, day, role, slot,
     _sync_directory(root.parent)
     require(not (root/'HALT.json').exists(), 'COHORT_HALTED')
     # A crash can prevent HALT publication. Any unfinished earlier invocation
-    # still blocks enrollment; filesystem cleanup must never silently resume it.
-    require(not any(p.is_dir() and p.name.isdigit() and not (p/'RESULT.json').exists()
+    # still blocks enrollment, even if RESULT preceded a failed final sync.
+    require(not any(p.is_dir() and p.name.isdigit() and
+                    ((p/'INCOMPLETE.json').exists() or not (p/'RESULT.json').exists())
                     for p in root.iterdir()), 'UNFINISHED_EXECUTION')
     run = root / f'{slot:02d}'
     # Exclusive directory is the durable no-retry marker, even after a crash or
@@ -419,6 +420,7 @@ def account(manifest, manifest_hash, *, code_root, registry, now=None):
     rows, sessions = [], []
     for s in m['slots']:
         run = root / f"{s['slot']:02d}"
+        require(not (run/'INCOMPLETE.json').exists(), 'INCOMPLETE_SLOT')
         pointer = read_json(run/'RESULT.json')
         require(pointer['path'] == pointer['sha256']+'.json', 'CONTENT_ADDRESS')
         row = read_json(pinned(run, pointer), pointer['sha256'])
