@@ -91,6 +91,11 @@ def read_json(path, expected=None):
                       parse_constant=lambda _: require(False, 'NONFINITE_JSON'))
 
 
+def approval_hash(value):
+    require(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None,
+            'APPROVAL_HASH_REQUIRED')
+
+
 def publish(root, value):
     """Content-addressed metadata only; callers construct closed schemas."""
     raw = (json.dumps(value, indent=2, allow_nan=False) + '\n').encode()
@@ -113,6 +118,7 @@ def primary_rows(path):
 
 
 def protocol(path, expected, code_root):
+    approval_hash(expected)
     require(Path(code_root).resolve() == Path(__file__).resolve().parents[2], 'EXECUTING_CODE_ROOT')
     m = read_json(path, expected)
     require(m.get('version') == VERSION and m.get('status') == 'APPROVED_ACTIVE', 'INACTIVE_PROTOCOL')
@@ -143,6 +149,7 @@ def protocol(path, expected, code_root):
 
 
 def slot_decision(m, day, role, slot, decision_path, decision_hash, now):
+    approval_hash(decision_hash)
     require(1 <= slot <= 60, 'SLOT')
     s = m['slots'][slot-1]
     require((s['day'], s['role']) == (day, role), 'DATE_ROLE')
@@ -168,6 +175,8 @@ def source_bundle(path, expected, approval_path, approval_hash, m, slot, archive
     outputs and complete assessment coverage (including excluded/unknown intervals).
     No caller-supplied generic PASS, receipt status, or file footer substitutes for it.
     """
+    require(all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h) for h in (expected, approval_hash)),
+            'APPROVAL_HASH_REQUIRED')
     b = read_json(path, expected)
     a = read_json(approval_path, approval_hash)
     require(a['protocol_sha256'] == m['_hash'] and a['bundle_sha256'] == expected and
@@ -311,7 +320,10 @@ def execute(manifest, manifest_hash, *, code_root, registry, day, role, slot,
     stage = 'START'
     try:
         atomic_dump(run/'START.json', dict(version=VERSION, protocol_sha256=manifest_hash,
-            slot=slot, day=day, role=role, decision_sha256=decision_hash, started_at=now.isoformat()))
+            slot=slot, day=day, role=role, decision_sha256=decision_hash, started_at=now.isoformat(),
+            source_bundle_sha256=bundle_hash if isinstance(bundle_hash, str) and re.fullmatch('[0-9a-f]{64}', bundle_hash) else None,
+            source_approval_sha256=source_approval_hash if isinstance(source_approval_hash, str) and re.fullmatch('[0-9a-f]{64}', source_approval_hash) else None))
+        _sync_directory(run)
         available = d['calendar'] == 'OPEN' and d['ownership'] == 'CLEAR' and d['access'] == 'UNOPENED'
         if not available:
             result = dict(status='UNAVAILABLE', calendar=d['calendar'], ownership=d['ownership'], access=d['access'])

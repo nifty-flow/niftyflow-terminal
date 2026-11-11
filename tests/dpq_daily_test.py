@@ -146,6 +146,12 @@ def test_hash_software_and_document_changes(tmp_path):
     with pytest.raises(ValueError,match='INPUT_HASH'):f.run()
 
 
+def test_missing_slot_hash_cannot_skip_approval(tmp_path):
+    f=Fixture(tmp_path);f.dh=None
+    with pytest.raises(ValueError,match='APPROVAL_HASH_REQUIRED'):f.run()
+    assert not f.run_path.exists()
+
+
 @pytest.mark.parametrize('field,value,error',[
     ('calendar','UNRECOGNIZED','CALENDAR'),
     ('attestations',{},'MISSING_ATTESTATION'),
