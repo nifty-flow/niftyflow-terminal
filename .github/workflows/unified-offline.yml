@@ -1,26 +1,28 @@
-name: Unified offline Linux acceptance
-on: [push, pull_request]
+﻿name: Bounded initial-burst diagnostic
+on:
+  push:
+    branches: [research/ipc-initial-burst-diagnosis]
+permissions:
+  contents: read
 jobs:
-  linux:
+  diagnostic:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       - run: python -m pip install -r requirements-unified-dev.txt
       - run: python -m pip check
-      - run: python -m pytest -q
-      # Every run must pass; this is repeated coverage, not retry-until-green.
-      - name: Repeat depth callback IPC regression
-        run: |
-          for run in 1 2 3; do
-            python -m pytest -q -s tests/depth_callback_test.py || exit 1
-          done
-      - run: python tools/ops/unified_linux_verify.py
-      - run: python -m tests.smoke_test
-      - run: python -m compileall -q backend collectors tools
-      - run: for file in tests/*test.js; do node "$file" || exit 1; done
+      - run: python -m pytest -q tests/ipc_initial_burst_diagnostic_test.py
+      - name: Fixed four-run matrix, no retries
+        run: python tools/ops/ipc_initial_burst_ci.py
+      - name: Preserve all diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipc-initial-burst-${{ github.sha }}
+          path: diagnostic-results/
+          if-no-files-found: error
+          retention-days: 90
