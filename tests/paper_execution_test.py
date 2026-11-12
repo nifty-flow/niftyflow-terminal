@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
+import json
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -226,6 +227,7 @@ def test_position_busy_and_journal_reload(tmp_path):
     a = simulate_day([loaded], rows, selected_contract=selected)
     b = simulate_day(journal.load_observations('2026-10-12'), rows, selected_contract=selected)
     assert a == b
+    assert json.loads(json.dumps(a, allow_nan=False)) == a
     results = simulate_day([loaded, second], rows, selected_contract=selected)
     assert results[1]['status'] == 'SKIPPED_POSITION_BUSY'
 
