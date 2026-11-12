@@ -90,10 +90,16 @@ def _validate_quote(quote, contract, generation):
 
 def _result(observation, status, reason=None):
     return dict(schema_version='NIFTYFlow-OfflinePaperExecution-V1',
-        signal_id=observation['signal_id'], status=status, reason=reason,
+        signal_id=observation['signal_id'], signal_time_ms=observation['timestamp_ms'],
+        status=status, reason=reason,
         paper_only=True, frozen_plan=deepcopy(observation['paper_plan']),
+        execution_policy=dict(entry_window_ms=ENTRY_WINDOW_MS,
+            quote_gap_ms=QUOTE_GAP_MS, hold_ms=HOLD_MS,
+            entry_slippage_ticks=1, exit_slippage_ticks=2,
+            preclose_time_ist='15:24:57.500', hard_cutoff_ist='15:25:00.000'),
         entry_quote=None, exit_quote=None, last_verified_quote=None,
         entry_fill=None, exit_fill=None, contract_identity=None,
+        selected_contract=None, cost_policy=None,
         lot_size=None, structural_risk_points=None, structural_risk_ticks=None,
         gross_initial_risk_points=None, gross_initial_risk_ticks=None,
         net_initial_risk_inr=None, gross_points=None, gross_inr=None,
@@ -133,6 +139,8 @@ def simulate_day(observations, quotes, *, selected_contract, reviewed_cost_polic
             seen.add(sid)
             previous_signal = ts
             row = _result(observation, 'NO_ENTRY')
+            row['selected_contract'] = deepcopy(selected_contract)
+            row['cost_policy'] = deepcopy(reviewed_cost_policy)
             results.append(row)
             if blocked_for_day or ts < busy_until:
                 row.update(status='SKIPPED_POSITION_BUSY', reason='PRIOR_POSITION_UNRESOLVED' if blocked_for_day else 'PRIOR_POSITION_ACTIVE')
