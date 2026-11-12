@@ -1,6 +1,8 @@
 """Fictional paper observations only; no market archive or broker access."""
 from copy import deepcopy
 import json
+from unittest.mock import patch
+import pytest
 
 from backend.paper_plan_integration import PaperPlanIntegration, evaluate_signal
 from backend.paper_signal_journal import PaperSignalJournal
@@ -70,3 +72,31 @@ def test_truncated_and_malformed_observation_never_restores_plan(tmp_path):
                              'observation':{'signal_id':'forged','signal_context':[]}}) + '\n{')
     assert journal.load_observations(day) == observed
     assert journal.load_day(day) == [signal['paper_signal']]
+
+
+def test_failed_fsync_rolls_back_and_incomplete_tail_blocks_append(tmp_path):
+    _, signal, market = case()
+    plans = PaperPlanIntegration(bundle_file(tmp_path))
+    observed = []
+    evaluate_signal(SignalEngineV1(), market, identity(), plans, on_observation=observed.append)
+    journal = PaperSignalJournal(tmp_path / 'journal')
+    day = signal['session_date']
+    original_sync = __import__('os').fsync
+    calls = 0
+    def fail_first(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError('synthetic failed commit')
+        return original_sync(fd)
+    with patch('backend.paper_signal_journal.os.fsync', side_effect=fail_first):
+        with pytest.raises(OSError):
+            journal.append_observation(day, observed[0])
+    assert PaperSignalJournal(tmp_path / 'journal').load_observations(day) == []
+    assert journal.append_observation(day, observed[0]) is True
+    broken = PaperSignalJournal(tmp_path / 'broken')
+    broken.root.mkdir()
+    with broken._path(day).open('a', encoding='utf-8') as fp:
+        fp.write('{"type":"paper_observation_record"')
+    with pytest.raises(ValueError, match='incomplete tail'):
+        broken.append_observation(day, observed[0])

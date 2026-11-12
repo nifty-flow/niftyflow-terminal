@@ -148,10 +148,22 @@ class PaperSignalJournal:
             data = json.dumps({'type': 'paper_observation_record', 'session_date': day,
                                'observation': dict(observation)},
                               separators=(',', ':'), allow_nan=False) + '\n'
-            fd = os.open(str(self._path(day)), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            with os.fdopen(fd, 'a', encoding='utf-8') as fp:
-                fp.write(data)
-                fp.flush()
-                os.fsync(fp.fileno())
+            fd = os.open(str(self._path(day)), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, 'a+', encoding='utf-8') as fp:
+                start = os.fstat(fp.fileno()).st_size
+                if start:
+                    fp.seek(start - 1)
+                    if fp.read(1) != '\n':
+                        raise ValueError('paper journal has an incomplete tail')
+                try:
+                    fp.write(data)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                except Exception:
+                    # A failed fsync may leave readable but uncommitted bytes.
+                    # Restore the prior boundary before allowing a later append.
+                    os.ftruncate(fp.fileno(), start)
+                    os.fsync(fp.fileno())
+                    raise
             self._known[day].add(sid)
             return True

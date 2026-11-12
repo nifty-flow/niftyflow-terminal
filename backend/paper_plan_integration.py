@@ -84,6 +84,12 @@ class PaperPlanIntegration:
                     self._results.popitem(last=False)
                     self._observations.popitem(last=False)
 
+    def discard_unpersisted(self, signal_id):
+        """Hide a live observation when its journal write did not commit."""
+        with self._lock:
+            self._observations.pop(signal_id, None)
+            self._results.pop(signal_id, None)
+
     def on_signal(self, signal, snapshot, observed):
         with self._lock:
             return self._on_signal(signal, snapshot, observed)

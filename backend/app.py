@@ -654,6 +654,8 @@ def on_futures(response: dict[str, Any]) -> None:
                 paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])
         except Exception:
             logger.exception("Phase 8 paper observation journal write failed")
+            paper_plans.discard_unpersisted(signal_context["signal_id"])
+            paper_observations.clear()
         if paper_observations:
             schedule_broadcast(paper_observations[0])
     feature_engine.update_context(signal_v1=signal_context)
