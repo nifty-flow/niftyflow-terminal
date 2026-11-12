@@ -71,6 +71,19 @@ class PaperPlanIntegration:
             return deepcopy([o for o in self._observations.values()
                              if o['timestamp_ms'] <= int(as_of_ms)])
 
+    def restore_observations(self, rows):
+        """Retain journaled signal-time envelopes without recalculating plans."""
+        with self._lock:
+            for row in rows:
+                sid = row['signal_id']
+                if sid in self._observations:
+                    continue
+                self._observations[sid] = deepcopy(row)
+                self._results[sid] = deepcopy(row['paper_plan'])
+                if len(self._results) > 256:
+                    self._results.popitem(last=False)
+                    self._observations.popitem(last=False)
+
     def on_signal(self, signal, snapshot, observed):
         with self._lock:
             return self._on_signal(signal, snapshot, observed)

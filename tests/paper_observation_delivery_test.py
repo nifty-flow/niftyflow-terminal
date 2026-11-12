@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from backend.paper_plan_integration import PaperPlanIntegration, evaluate_signal
+from backend.paper_signal_journal import PaperSignalJournal
 from backend.replay_api import ReplayConnection
 from backend.replay_engine import ReplayConfig, ReplayEngineV1, ReplayRecord
 from backend.replay_jobs import ReplayPreparationManager, _clock_ms, _stable_id
@@ -28,8 +29,9 @@ def test_live_callback_bypasses_market_state_throttle_and_retains_original(tmp_p
     saved = deepcopy(original)
     ns = callback_harness()
     plans = PaperPlanIntegration(bundle_file(tmp_path))
+    journal = PaperSignalJournal(tmp_path / 'live-journal')
     ns.update(paper_plans=plans, evaluate_signal=evaluate_signal, local_journal_ready=True,
-        local_amt_needs_recovery=False, analyst_amt_trail=Mock(), paper_signal_journal=Mock(),
+        local_amt_needs_recovery=False, analyst_amt_trail=Mock(), paper_signal_journal=journal,
         combined_health_snapshot=lambda: {'type': 'health'},
         feature_engine=SimpleNamespace(snapshot=Mock(return_value=market), on_trade=Mock(),
             on_liquidity=Mock(), update_context=Mock()))
@@ -48,7 +50,10 @@ def test_live_callback_bypasses_market_state_throttle_and_retains_original(tmp_p
     observation = plans.signal_observations(market['timestamp_ms'])[0]
     assert observation['signal_context'] == saved
     assert observation['paper_plan']['signal_id'] == saved['signal_id']
-    assert ns['paper_signal_journal'].append.call_count == 1
+    assert journal._path(saved['session_date']).read_text().count('\n') == 1
+    restarted = PaperPlanIntegration()
+    restarted.restore_observations(PaperSignalJournal(tmp_path / 'live-journal').load_observations(saved['session_date']))
+    assert restarted.signal_observations(market['timestamp_ms']) == [observation]
     # Recovery endpoint used by reconnect bootstrap is independent of latest NO_TRADE.
     snapshot = asyncio.run(ns['api_paper_observations']())
     assert snapshot['observations'] == [observation]
