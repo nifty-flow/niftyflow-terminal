@@ -179,9 +179,10 @@ def test_actual_live_and_replay_call_sites(tmp_path, mode, metadata):
     assert plans.observations()[0]['signal_id'] == expected['signal_id']
     assert plans.observations()[0]['status'] == ('PROVISIONAL_PLAN' if metadata else 'NO_PLAN')
     if mode == 'live':
-        journal.append.assert_called_once_with(expected['session_date'], expected['paper_signal'])
+        journal.append_observation.assert_called_once()
+        assert journal.append_observation.call_args.args[1] == plans.signal_observations(ts)[0]
     retained = plans.observations()
     run()
     assert plans.observations() == retained
     assert feature.update_context.call_args.kwargs['signal_v1']['status'] == 'NO_TRADE'
-    if mode == 'live': assert journal.append.call_count == 1
+    if mode == 'live': assert journal.append_observation.call_count == 1

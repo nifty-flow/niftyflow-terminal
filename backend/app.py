@@ -284,6 +284,7 @@ try:
     session_day = datetime.now(IST).date().isoformat()
     restored = signal_engine.restore_paper_observations(
         session_day, paper_signal_journal.load_day(session_day))
+    paper_plans.restore_observations(paper_signal_journal.load_observations(session_day))
     logger.info("Phase 8 live paper journal restored: %d observations", restored)
 except Exception:
     local_journal_ready = False
@@ -355,6 +356,7 @@ def reset_local_state(reason: str) -> None:
         day = datetime.now(IST).date().isoformat()
         try:
             signal_engine.restore_paper_observations(day, paper_signal_journal.load_day(day))
+            paper_plans.restore_observations(paper_signal_journal.load_observations(day))
             local_journal_ready = True
         except Exception:
             local_journal_ready = False
@@ -641,13 +643,21 @@ def on_futures(response: dict[str, Any]) -> None:
     else:
         decision_state = feature_engine.snapshot(payload["ts"], record=False)
         observed = response.get('__local_futures_identity') if FEED_SOURCE == 'local' else None
+        paper_observations = []
         signal_context = evaluate_signal(signal_engine, decision_state, observed, paper_plans,
-                                         on_observation=schedule_broadcast)
+                                          on_observation=paper_observations.append)
     if signal_context.get("status") == "PAPER_SIGNAL":
         try:
-            paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])
+            if paper_observations:
+                paper_signal_journal.append_observation(signal_context["session_date"], paper_observations[0])
+            else:
+                paper_signal_journal.append(signal_context["session_date"], signal_context["paper_signal"])
         except Exception:
             logger.exception("Phase 8 paper observation journal write failed")
+            paper_plans.discard_unpersisted(signal_context["signal_id"])
+            paper_observations.clear()
+        if paper_observations:
+            schedule_broadcast(paper_observations[0])
     feature_engine.update_context(signal_v1=signal_context)
     publish_market_state()
     schedule_broadcast(payload)

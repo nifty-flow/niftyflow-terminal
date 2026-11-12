@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from backend.paper_plan_integration import PaperPlanIntegration, evaluate_signal
+from backend.paper_signal_journal import PaperSignalJournal
 from backend.replay_api import ReplayConnection
 from backend.replay_engine import ReplayConfig, ReplayEngineV1, ReplayRecord
 from backend.replay_jobs import ReplayPreparationManager, _clock_ms, _stable_id
@@ -28,8 +29,9 @@ def test_live_callback_bypasses_market_state_throttle_and_retains_original(tmp_p
     saved = deepcopy(original)
     ns = callback_harness()
     plans = PaperPlanIntegration(bundle_file(tmp_path))
+    journal = PaperSignalJournal(tmp_path / 'live-journal')
     ns.update(paper_plans=plans, evaluate_signal=evaluate_signal, local_journal_ready=True,
-        local_amt_needs_recovery=False, analyst_amt_trail=Mock(), paper_signal_journal=Mock(),
+        local_amt_needs_recovery=False, analyst_amt_trail=Mock(), paper_signal_journal=journal,
         combined_health_snapshot=lambda: {'type': 'health'},
         feature_engine=SimpleNamespace(snapshot=Mock(return_value=market), on_trade=Mock(),
             on_liquidity=Mock(), update_context=Mock()))
@@ -48,12 +50,39 @@ def test_live_callback_bypasses_market_state_throttle_and_retains_original(tmp_p
     observation = plans.signal_observations(market['timestamp_ms'])[0]
     assert observation['signal_context'] == saved
     assert observation['paper_plan']['signal_id'] == saved['signal_id']
-    assert ns['paper_signal_journal'].append.call_count == 1
+    assert journal._path(saved['session_date']).read_text().count('\n') == 1
+    restarted = PaperPlanIntegration()
+    restarted.restore_observations(PaperSignalJournal(tmp_path / 'live-journal').load_observations(saved['session_date']))
+    assert restarted.signal_observations(market['timestamp_ms']) == [observation]
     # Recovery endpoint used by reconnect bootstrap is independent of latest NO_TRADE.
     snapshot = asyncio.run(ns['api_paper_observations']())
     assert snapshot['observations'] == [observation]
     observation['signal_context']['paper_signal'].clear()
     assert plans.signal_observations(market['timestamp_ms'])[0]['signal_context'] == saved
+
+
+def test_failed_journal_write_does_not_publish_or_restore_plan(tmp_path):
+    from tests.depth_callback_test import callback_harness
+    _, _, market = case()
+    ns = callback_harness()
+    plans = PaperPlanIntegration(bundle_file(tmp_path))
+    journal = PaperSignalJournal(tmp_path / 'failed-journal')
+    journal.append_observation = Mock(side_effect=OSError('synthetic write failure'))
+    ns.update(paper_plans=plans, evaluate_signal=evaluate_signal, local_journal_ready=True,
+        logger=Mock(),
+        local_amt_needs_recovery=False, analyst_amt_trail=Mock(), paper_signal_journal=journal,
+        combined_health_snapshot=lambda: {'type': 'health'},
+        feature_engine=SimpleNamespace(snapshot=Mock(return_value=market), on_trade=Mock(),
+            on_liquidity=Mock(), update_context=Mock()))
+    tree = ast.parse(Path('backend/app.py').read_text(encoding='utf-8'))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'on_futures')
+    exec(compile(ast.Module(body=[function], type_ignores=[]), 'backend/app.py', 'exec'), ns)
+    ns['on_futures'](dict(ltp=market['futures'], ltq=1, volume=1,
+        __local_received_ts_ms=market['timestamp_ms'], __local_futures_identity=identity()))
+    assert journal.append_observation.call_count == 1
+    assert ns['broadcast_counts']['paper_observation'] == 0
+    assert plans.signal_observations(market['timestamp_ms']) == []
+    assert ns['feature_engine'].update_context.call_args.kwargs['signal_v1']['status'] == 'PAPER_SIGNAL'
 
 
 def test_live_ui_overflow_recovery_does_not_lose_retained_observation():
