@@ -12,7 +12,7 @@ from backend.paper_signal_journal import PaperSignalJournal
 from backend.signal_engine import SignalEngineV1
 from tests.paper_plan_integration_test import bundle_file, identity
 from tests.paper_plan_test import case, policy
-from tools.research.paper_execution import simulate_day
+from tools.research.paper_execution import _ordinary_deadline_quote_allowed, simulate_day
 
 
 def stamp(hour, minute, second=0, millis=0):
@@ -120,6 +120,40 @@ def test_ordinary_deadline_endpoint_is_inclusive(tmp_path):
     rows.append(quote(deadline + 1000, len(rows) + 1, selected=selected))
     result = simulate_day([observation], rows, selected_contract=selected)[0]
     assert result['status'] == 'TIME_EXIT' and result['boundary_ms'] == deadline + 1000
+
+
+def test_ordinary_deadline_cannot_use_preclose_boundary_quote(tmp_path):
+    observation, selected = sample(tmp_path)
+    signal_ts = stamp(15, 9, 56, 400)
+    observation['timestamp_ms'] = signal_ts
+    observation['signal_context']['timestamp_ms'] = signal_ts
+    observation['signal_context']['paper_signal']['observed_at_ms'] = signal_ts
+    observation['paper_plan']['timestamp_ms'] = signal_ts
+    entry_ts = signal_ts + 100
+    deadline = stamp(15, 24, 56, 500)
+    preclose = stamp(15, 24, 57, 500)
+    rows = path(entry_ts, deadline, selected)
+    rows.append(quote(stamp(15, 24, 55), len(rows) + 1, selected=selected))
+    rows.append(quote(preclose, len(rows) + 1, '22690.00', '22690.10', selected=selected))
+    result = simulate_day([observation], rows, selected_contract=selected)[0]
+    assert result['status'] == 'UNKNOWN_EXIT'
+    assert result['reason'] == 'DEADLINE_QUOTE_MISSING'
+    assert result['boundary_ms'] == deadline
+    assert result['exit_fill'] is None
+    assert result['gross_inr'] is None and result['gross_r'] is None
+    assert result['net_inr'] is None and result['net_r'] is None
+
+
+def test_ordinary_deadline_window_endpoint_is_inclusive_before_preclose():
+    deadline = stamp(12, 0)
+    endpoint = deadline + 2500
+    preclose = stamp(15, 24, 57, 500)
+    assert _ordinary_deadline_quote_allowed(endpoint, deadline, preclose)
+    assert not _ordinary_deadline_quote_allowed(endpoint + 1, deadline, preclose)
+    assert not _ordinary_deadline_quote_allowed(preclose, stamp(15, 24, 56, 500), preclose)
+    # A full trade still needs continuous intervening quotes. With a strict
+    # 2.5s gap mask, a first post-deadline quote at +2.5s cannot by itself
+    # establish an unbroken response path from a pre-deadline quote.
 
 
 def test_quote_at_hard_cutoff_cannot_exit(tmp_path):

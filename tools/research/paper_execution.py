@@ -36,6 +36,10 @@ def _clock(day, hour, minute, second=0, millisecond=0):
         millisecond * 1000), IST).timestamp() * 1000)
 
 
+def _ordinary_deadline_quote_allowed(quote_ms, deadline_ms, preclose_ms):
+    return deadline_ms <= quote_ms <= deadline_ms + QUOTE_GAP_MS and quote_ms < preclose_ms
+
+
 def _quote_ref(quote):
     return {key: quote[key] for key in ('timestamp_ms', 'source_ordinal',
         'security_id', 'exchange_segment', 'source_generation', 'best_bid',
@@ -237,7 +241,8 @@ def simulate_day(observations, quotes, *, selected_contract, reviewed_cost_polic
                 if not _validate_quote(current, contract, generation):
                     row.update(reason='SOURCE_OR_QUOTE_INVALID', boundary_ms=qt)
                     break
-                if qt > deadline_end or (preclose_first and qt == deadline_end):
+                if (not preclose_first and qt >= deadline and
+                    not _ordinary_deadline_quote_allowed(qt, deadline, preclose)):
                     row.update(reason='DEADLINE_QUOTE_MISSING', boundary_ms=deadline)
                     break
                 row['last_verified_quote'] = _quote_ref(current)
