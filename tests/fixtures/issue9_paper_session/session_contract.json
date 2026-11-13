@@ -1,0 +1,23 @@
+{
+  "contract": {
+    "effective_from": "2026-10-01",
+    "effective_to": "2026-10-27",
+    "exchange_segment": 2,
+    "exchange_tick_size": "0.1",
+    "expiry": "2026-10-27",
+    "instrument_type": "FUTIDX",
+    "lot_size": 65,
+    "provenance": {
+      "available_at_ms": 1790739000000,
+      "reference": "synthetic-reviewed-fixture:contract-1",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "schema_version": "NIFTYFlow-FuturesContract-V1",
+    "security_id": "999001",
+    "source_date": "2026-09-30",
+    "source_name": "NSE",
+    "underlying": "NIFTY"
+  },
+  "selection": "NEAREST_UNEXPIRED",
+  "status": "VERIFIED"
+}
