@@ -1,5 +1,6 @@
 """Saved synthetic journal and quote files only; no market archive access."""
 import json
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,6 +9,8 @@ import sys
 import pytest
 
 from tests.paper_plan_test import policy
+from backend.paper_signal_journal import PaperSignalJournal
+from tools.research import paper_session_runner
 from tools.research.paper_session_runner import run
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'issue9_paper_session'
@@ -51,6 +54,37 @@ def test_repeatable_saved_journal_report_and_unknown_net(tmp_path):
     assert first['input_references']['quotes']['sha256']
     with pytest.raises(FileExistsError):
         execute(root, tmp_path / 'a.json')
+
+
+def test_journal_swap_after_hash_uses_the_hashed_snapshot(tmp_path, monkeypatch):
+    root = inputs(tmp_path)
+    journal_path = root / 'journal' / f'{DAY}.jsonl'
+    original_bytes = journal_path.read_bytes()
+    records = [json.loads(line) for line in original_bytes.splitlines()]
+    replacement = records[1]['observation']
+    replacement_id = 'PAPER:replacement-valid-second'
+    replacement['signal_id'] = replacement_id
+    replacement['signal_context']['signal_id'] = replacement_id
+    replacement['signal_context']['paper_signal']['signal_id'] = replacement_id
+    replacement['paper_plan']['signal_id'] = replacement_id
+    replacement_bytes = b''.join((json.dumps(row, separators=(',', ':')) + '\n').encode()
+                                 for row in records)
+    assert len(replacement_bytes.splitlines()) == len(original_bytes.splitlines())
+    original_ids = [row['observation']['signal_id'] for row in
+                    (json.loads(line) for line in original_bytes.splitlines())]
+    original_reference = paper_session_runner._reference
+
+    def swap_after_reference(path, max_bytes):
+        value = original_reference(path, max_bytes)
+        if Path(path).resolve() == journal_path.resolve():
+            journal_path.write_bytes(replacement_bytes)
+        return value
+
+    monkeypatch.setattr(paper_session_runner, '_reference', swap_after_reference)
+    report, _ = execute(root, tmp_path / 'snapshot.json')
+    assert report['input_references']['journal']['sha256'] == hashlib.sha256(original_bytes).hexdigest()
+    assert [row['signal_id'] for row in report['results']] == original_ids
+    assert PaperSignalJournal(root / 'journal').load_observations(DAY)[1]['signal_id'] == replacement_id
 
 
 def test_optional_fictional_tariff_only_resolves_trade_net(tmp_path):

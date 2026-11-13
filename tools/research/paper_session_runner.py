@@ -67,7 +67,11 @@ def _journal(root, day):
             raise ValueError(f'JOURNAL_OBJECT_REQUIRED:{number}')
         if row.get('type') == 'paper_observation_record':
             complete += 1
-    loaded = journal.load_observations(day)
+    # The source path may change after the read. Validate and load the exact
+    # byte snapshot bound by ref.sha256 through the journal's existing loader.
+    with tempfile.TemporaryDirectory(prefix='paper-journal-snapshot-') as directory:
+        (Path(directory) / path.name).write_bytes(raw)
+        loaded = PaperSignalJournal(directory).load_observations(day)
     if complete != len(loaded) or not loaded:
         raise ValueError('JOURNAL_OBSERVATION_INCOMPLETE_OR_DUPLICATE')
     return loaded, ref
