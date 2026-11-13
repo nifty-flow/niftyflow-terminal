@@ -91,6 +91,29 @@ def test_pair_gap_stale_version_epoch_and_session():
     assert not s.ready and len(emitted) == before
 
 
+def test_stale_reset_logs_pre_reset_stream_ages(caplog):
+    s, emitted, resets, _ = subscriber()
+    ts = int(time.time()*1000)
+    handshake(s, ts)
+    warm(s, ts)
+    s.freshness['spot'] = ts-2600
+    with caplog.at_level('WARNING', logger='collectors.local_ipc'):
+        s.consume(event(5, 'futures', ts=ts+100), ts+100)
+    assert resets[-1] == 'stream_stale'
+    assert not s.ready and 'spot' not in s.freshness
+    records = [record.getMessage() for record in caplog.records if 'IPC stream stale reset:' in record.getMessage()]
+    assert len(records) == 1
+    diagnostic = json.loads(records[0].split('IPC stream stale reset: ', 1)[1])
+    assert diagnostic['stale_streams'] == ['spot']
+    assert diagnostic['depth_age_ms'] == diagnostic['futures_age_ms'] == 100
+    assert diagnostic['spot_age_ms'] == 2700
+    assert diagnostic['threshold_ms'] == 2500
+    assert diagnostic['trigger_stream'] == 'futures'
+    assert diagnostic['trigger_sequence'] == 5
+    assert diagnostic['trigger_age_ms'] == 0
+    assert diagnostic['utc_timestamp'].endswith('+00:00')
+
+
 def test_invalid_depth_and_futures_contract_mismatch():
     for payload in ({'side':'bid','rows':[]}, {'side':'bid','rows':[{'price':float('nan'),'quantity':1,'orders':1}]},
                     {'side':'ask','rows':[{'price':1,'quantity':0,'orders':1}]}):
@@ -214,12 +237,16 @@ assert app.state.health['last_futures_ms'] == ts
 assert app.state.health['last_spot_ms'] == ts
 assert app.state.orderbook.last_complete_ts == ts
 config = app.signal_engine.config
+app.event_history.append(dict(ui_payload=dict(type='event', event_id=1, display_history_id='live:1')))
 app.reset_local_state('test-gap')
+assert len(app.event_history) == 1
 assert app.signal_engine.config == config
 assert app.state.orderbook.normalized_book() is None
 assert app.state.health['last_futures_ms'] == 0
 assert app.state.trade.prev_volume is None
 assert app.feature_engine.snapshot(record=False)['signal_v1'].get('status') != 'PAPER_SIGNAL'
+app.reset_local_state('session')
+assert not app.event_history
 def broken_journal(day): raise ValueError('synthetic corrupt journal')
 app.paper_signal_journal.load_day = broken_journal
 app.reset_local_state('journal-fault')

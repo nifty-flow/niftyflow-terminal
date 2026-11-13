@@ -607,12 +607,12 @@ function drawHeatmap() {
       const y = top + plotH - clamp(yRatio,0,1)*plotH;
       const bubble = document.createElement('button');
       const cls = eventCss(e.classification);
-      bubble.className = `event-bubble ${cls} ${selected === e.event_id ? 'selected' : ''}`;
+      bubble.className = `event-bubble ${cls} ${selected === eventHistoryKey(e) ? 'selected' : ''}`;
       bubble.style.left = `${x}px`;
       bubble.style.top = `${clamp(y + (idx%3-1)*12, 15, plotH-5)}px`;
       bubble.textContent = eventShort(e.classification);
       bubble.title = `${eventLabel(e.classification)} · ${e.direction||''} ${price(e.price)}`;
-      bubble.onclick = (ev) => { ev.stopPropagation(); selectEvent(e.event_id); };
+      bubble.onclick = (ev) => { ev.stopPropagation(); selectEvent(eventHistoryKey(e)); };
       wrap.appendChild(bubble);
     });
 
@@ -952,8 +952,8 @@ function renderEvents() {
   }
   for (const e of events) {
     const div = document.createElement('div');
-    div.className = `event-row ${state.selectedEventId === e.event_id ? 'selected' : ''}`;
-    div.onclick = () => selectEvent(e.event_id);
+    div.className = `event-row ${state.selectedEventId === eventHistoryKey(e) ? 'selected' : ''}`;
+    div.onclick = () => selectEvent(eventHistoryKey(e));
     const li = e.liquidity || {}, ev = e.evidence || {}, p = e.price || {};
     const direction = (e.direction||'').toLowerCase();
     const score = e.classification === 'ABSORPTION_CANDIDATE' ? ev.absorption : e.classification === 'EXHAUSTION_CANDIDATE' ? ev.exhaustion : e.classification === 'CONTINUATION_CANDIDATE' ? ev.continuation : Math.max(ev.absorption||0, ev.exhaustion||0, ev.continuation||0);
@@ -974,7 +974,7 @@ function detailMeter(score, max, cls) {
 
 function renderDetail() {
   const box = document.getElementById('eventDetail');
-  const e = state.events.find(x => x.event_id === state.selectedEventId);
+  const e = state.events.find(x => eventHistoryKey(x) === state.selectedEventId);
   if (!e) {
     box.innerHTML = '<div class="detail-empty">Select an event to inspect the exact observable evidence that produced the live classification.</div>';
     return;
@@ -1018,12 +1018,16 @@ function selectEvent(id) {
   drawHeatmap();
 }
 
+function eventHistoryKey(e) {
+  return String(e.display_history_id ?? `${String(e.event_id)}|${String(e.ts)}`);
+}
+
 function addEvent(e) {
   if (!e || e.type !== 'event') return;
   state.events.unshift(e);
   const seen = new Set();
   state.events = state.events.filter(x => {
-    const k = `${String(x.event_id)}|${String(x.ts)}`;
+    const k = eventHistoryKey(x);
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
@@ -1040,10 +1044,11 @@ function handle(msg) {
     return;
   }
   if (msg.type === 'feed_reset') {
+    const newSession = msg.reason === 'session';
     for (const key of ['orderbook','trade','marketState','spot','liquidityZones','majorLiquidity',
-                       'latestLtp','prevLtp','selectedEventId']) state[key] = null;
-    state.events = [];
-    analyst.resetLiveFeed();
+                       'latestLtp','prevLtp']) state[key] = null;
+    if (newSession) { state.events = []; state.selectedEventId = null; }
+    analyst.resetLiveFeed(newSession);
     const spotEl = document.getElementById('spotLtp');
     if (spotEl) spotEl.textContent = price(null);
     renderTrade(); renderFeatureState(); renderMajorLiquidity(); renderSetupV1();
@@ -1080,8 +1085,16 @@ function handle(msg) {
     const spotEl = document.getElementById('spotLtp');
     if (spotEl) spotEl.textContent = price(msg.ltp);
   } else if (msg.type === 'event_snapshot') {
-    state.events = Array.isArray(msg.events) ? msg.events : [];
-    analyst.onEvents(state.events);
+    // The server's bounded snapshot is authoritative after reconnect.
+    state.events = [];
+    for (const event of (Array.isArray(msg.events) ? msg.events : []).slice().reverse()) {
+      if (!event || event.type !== 'event') continue;
+      state.events.unshift(event);
+      const key = eventHistoryKey(event);
+      state.events = state.events.filter((row, index) => index === 0 || eventHistoryKey(row) !== key);
+    }
+    state.events = state.events.slice(0,150);
+    analyst.onEvents(state.events, true, true);
     renderEvents();
     renderDetail();
     drawHeatmap();
@@ -1174,7 +1187,7 @@ setInterval(drawHeatmap, 1000);
 // REST bootstrap retains in-session 1m candles across page reloads; WS remains authoritative for new updates.
 fetch('/api/analyst/candles?limit=480',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.seedLiveBars(d)).catch(()=>{});
 fetch('/api/analyst/amt-levels?limit=2400',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.seedAmtLevels(d)).catch(()=>{});
-fetch('/api/events?limit=200',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.onEvents(d.events||[])).catch(()=>{});
+fetch('/api/events?limit=200',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.onEvents(d.events||[],false,true)).catch(()=>{});
 // Phase 10.3: enrich strong/developing liquidity visualization from the
 // existing capped, ranked zone snapshot. This is a display sample only.
 let analystZoneRequestInFlight=false;

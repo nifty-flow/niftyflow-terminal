@@ -137,6 +137,7 @@ event_history: deque[dict[str, Any]] = deque(
     maxlen=env_int("EVENT_HISTORY_SIZE", 100)
 )
 event_history_lock = threading.RLock()
+event_display_sequence = 0  # Presentation identity; never supplied to analytical engines.
 event_research_capture = EventResearchCapture(
     enabled=os.getenv('NIFTYFLOW_EVENT_RESEARCH_CAPTURE', '0') == '1')
 
@@ -361,7 +362,8 @@ def reset_local_state(reason: str) -> None:
         except Exception:
             local_journal_ready = False
             logger.exception("Local paper journal recovery failed; paper emission blocked")
-        event_history.clear()
+        if reason == 'session':
+            event_history.clear()
         analyst_amt_trail = AnalystLevelTrail(interval_ms=analyst_amt_trail.interval_ms,
                                              max_points=analyst_amt_trail.points.maxlen)
         for key in ("last_depth_ms", "last_futures_ms", "last_spot_ms"):
@@ -459,6 +461,7 @@ def volume_evidence(payload):
 
 
 def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
+    global event_display_sequence
     published_event = False
     batch_budget = [16]
     snapshots = {}
@@ -479,6 +482,9 @@ def handle_engine_outputs(outputs: list[dict[str, Any]]) -> None:
             result = {**result, 'research_evidence': evidence}
 
         with event_history_lock:
+            event_display_sequence += 1
+            ui_payload = {**ui_payload, 'display_history_id': f'live:{event_display_sequence}'}
+            result = {**result, 'ui_payload': ui_payload}
             event_history.append(result)
 
         # Only the compact UI payload is broadcast in the hot path. The full
@@ -1004,7 +1010,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     with event_history_lock:
         snapshot_events = [
             row.get("ui_payload", row)
-            for row in list(event_history)[-50:]
+            for row in event_history
         ]
 
     await websocket.send_text(

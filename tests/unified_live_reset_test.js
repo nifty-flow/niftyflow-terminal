@@ -18,7 +18,11 @@ for (const name of ['renderTrade','renderFeatureState','renderMajorLiquidity','r
 }
 vm.runInNewContext(handler + "\nhandle({type:'feed_reset',reason:'gap'});", context);
 assert.equal(cleared, 1); assert.equal(rendered, 9); assert.equal(spot.textContent, '-');
-assert.equal(state.events.length, 0); assert.equal(state.filter, 'ALL');
+assert.equal(state.events.length, 1); assert.equal(state.filter, 'ALL');
 for (const key of ['orderbook','trade','marketState','spot','liquidityZones','majorLiquidity',
-                   'latestLtp','prevLtp','selectedEventId']) assert.equal(state[key], null);
+                   'latestLtp','prevLtp']) assert.equal(state[key], null);
+assert.equal(state.selectedEventId, stale);
+vm.runInNewContext(handler + "\nhandle({type:'feed_reset',reason:'session'});", context);
+assert.equal(state.events.length, 0);
+assert.equal(state.selectedEventId, null);
 console.log('Unified live feed reset: PASS stale live values cleared');

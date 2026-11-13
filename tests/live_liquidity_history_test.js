@@ -48,9 +48,9 @@ assert.equal(c.follow,false,'A transport reset must not unpause the viewport');
 assert.equal(c.manualEnd,T+90000);
 assert.equal(c.marketState,null);
 assert.equal(c.currentBars[60000],null);
-assert.equal(c.events.size,0);
+assert.equal(c.events.size,1);
 assert.equal(c.setupHistory.size,0);
-assert.equal(c.selected,null);
+assert.equal(c.selected,'stale');
 console.log('Live historical observations survive IPC reset without current-state reuse: PASS');
 
 // A short reset must split even an identical ID at the identical price. Backend
@@ -127,6 +127,7 @@ assert.equal(bounded.restingHistory.length,3600);
 c.onTrade({ts:T+24*60*60*1000,ltp:22670});
 assert.equal(c.bookHistory.length,0);
 assert.equal(c.restingHistory.length,0);
+assert.equal(c.events.size,0);
 const replay=chart();replay.mode='replay';sample(replay,T);replay.clock=T;
 const retained=JSON.stringify(replay.restingHistory);
 replay.resetLiveFeed();

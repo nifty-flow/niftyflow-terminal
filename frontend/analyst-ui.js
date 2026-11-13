@@ -149,7 +149,7 @@
     const ts=finite(e.finalized_timestamp_ms ?? e.ts ?? e.timestamp_ms);
     const price=finite(e.event_price ?? e.price);
     if (!ts || price===null) return null; // Must be finalized/available, never use anchor as confirmation.
-    const id=String(e.engine_event_id ?? e.event_id ?? `${e.classification}:${ts}:${price}`);
+    const id=String(e.display_history_id ?? e.engine_event_id ?? e.event_id ?? `${e.classification}:${ts}:${price}`);
     return {...e,id,ts,price};
   };
   function normalizeBar(b,interval,availableAt){
@@ -158,7 +158,8 @@
     if (start===null||open===null||high===null||low===null||close===null) return null;
     const av=finite(b.available_ts_ms ?? b.closed_at_ms ?? availableAt ?? b.end_ts_ms);
     return {start_ts_ms:start,end_ts_ms:start+interval,open,high,low,close,
-      closed:b.closed===true,available_ts_ms:av,observations:finite(b.observations??b.packet_count),largest_gap_ms:finite(b.largest_gap_ms??b.largest_packet_gap_ms)};
+      closed:b.closed===true,available_ts_ms:av,observations:finite(b.observations??b.packet_count),largest_gap_ms:finite(b.largest_gap_ms??b.largest_packet_gap_ms),
+      generation:b.generation ?? null};
   }
   function visibleBars(bars,clock,interval){
     return (bars||[]).map(x=>normalizeBar(x,interval)).filter(b=>b&&b.closed&&b.available_ts_ms!==null&&b.available_ts_ms<=clock);
@@ -205,18 +206,20 @@
     // Correct per-family maxima: max A=15, E/C=10, NOT all /100.
     return 9+24*Math.pow(strengthFraction(e),1.55);
   }
-  function timeframeClusters(events,interval=60000){
-    if(interval!==300000)return clusterEvents(events,45000,2.0);
+  function timeframeClusters(events,interval=60000,generationAware=false){
+    if(interval!==300000)return clusterEvents(events,45000,2.0,generationAware);
     // 5M is a PRESENTATION aggregation, never a recomputation of event labels.
     // One leader per candle / class / aggressor. Show top two per 5M slot.
     const groups=new Map();
     for(const e of [...(events||[])].sort((a,b)=>a.ts-b.ts)){
       const dir=String(e.direction||e.flow_side||'UNKNOWN').toUpperCase();
       const bucket=barStart(e.ts,300000);
-      const key=[bucket,e.classification,dir].join('|');
+      const generation=generationAware && Number.isInteger(e._liveGeneration)?e._liveGeneration:null;
+      const key=[bucket,e.classification,dir,
+        generationAware?(generation===null?`unknown:${e.id}`:`generation:${generation}`):'replay'].join('|');
       let g=groups.get(key);
       if(!g){g={classification:e.classification,dir,startTs:e.ts,anchorPrice:e.price,
-        endTs:e.ts,last:e,leader:e,events:[],price:e.price,bucket};groups.set(key,g);}
+        endTs:e.ts,last:e,leader:e,events:[],price:e.price,bucket,generation};groups.set(key,g);}
       g.events.push(e);g.endTs=e.ts;g.last=e;
       if(strengthFraction(e)>strengthFraction(g.leader)||
         (strengthFraction(e)===strengthFraction(g.leader)&&e.ts>g.leader.ts))g.leader=e;
@@ -270,7 +273,7 @@
     if(current.length)segments.push(current);
     return segments;
   }
-  function priceResponse(e,bars,clock,thresholdPoints=1.0){
+  function priceResponse(e,bars,clock,thresholdPoints=1.0,requiredGeneration=null){
     // Later CLOSED 1m bar, known at the current frame. Strictly no lookahead.
     if(!e||!Number.isFinite(e.ts))return {status:'UNAVAILABLE'};
     const minStart=Math.ceil(e.ts/60000)*60000;
@@ -279,6 +282,7 @@
       b.available_ts_ms<=clock).sort((a,b)=>a.start_ts_ms-b.start_ts_ms);
     if(!future.length)return {status:'AWAITING_LATER_1M_CLOSE'};
     const bar=future[0];
+    if(requiredGeneration!==null && bar.generation!==requiredGeneration)return {status:'UNAVAILABLE_FEED_CONTINUITY'};
     if(bar.largest_gap_ms!==null && bar.largest_gap_ms>30000)return {status:'UNRELIABLE_LATER_BAR_GAP'};
     const delta=Number(bar.close)-e.price;
     if(!Number.isFinite(delta))return {status:'NO_VALID_PRICE'};
@@ -289,22 +293,24 @@
       delta,pointsInHypothesisDirection:directional,barTs:bar.start_ts_ms,barClose:Number(bar.close),barAvailableTs:bar.available_ts_ms,
       expectedDirection:expectsUp?'UP':'DOWN',thresholdPoints};
   }
-  function clusterEvents(events,windowMs=45000,priceTolerance=2.0){
+  function clusterEvents(events,windowMs=45000,priceTolerance=2.0,generationAware=false){
     // One display marker per nearby *same-class AND same-aggressor* cluster.
     // Never merge opposing pressure, even when markers overlap on screen.
     // Representative strength is the max constituent score, not a score sum.
     const groups=[];
     for(const e of [...(events||[])].sort((a,b)=>a.ts-b.ts)){
       const dir=String(e.direction||e.flow_side||'UNKNOWN').toUpperCase();
+      const generation=generationAware && Number.isInteger(e._liveGeneration)?e._liveGeneration:null;
       let g=null;
       for(let i=groups.length-1;i>=0;i--){
         const c=groups[i];
         if(e.ts-c.startTs>windowMs)break;
-        if(c.classification===e.classification&&c.dir===dir&&
+        if((!generationAware || (generation!==null && c.generation===generation)) &&
+           c.classification===e.classification&&c.dir===dir&&
            Math.abs(c.anchorPrice-e.price)<=priceTolerance){g=c;break;}
       }
       if(!g){g={classification:e.classification,dir,startTs:e.ts,anchorPrice:e.price,
-        endTs:e.ts,last:e,leader:e,events:[],price:e.price};groups.push(g);}
+        endTs:e.ts,last:e,leader:e,events:[],price:e.price,generation};groups.push(g);}
       g.events.push(e);g.endTs=e.ts;g.last=e;
       if(eventScore(e)>eventScore(g.leader))g.leader=e;
       g.price=g.leader.price;
@@ -485,6 +491,7 @@
       this.bookHistory=[];
       this.lastBookTs=0;
       this.liveGeneration=0;
+      this.liveGenerationStartTs=null;
       // Replay history is independent of the 160-frame playback transport.
       // Map is keyed by source observation timestamp; seeks never erase it.
       this.replaySamples=new Map();
@@ -741,6 +748,7 @@
       if(this.day && this.day!==d && this.mode==='live'){
         this.closedBars[60000].clear();this.closedBars[300000].clear();this.currentBars={60000:null,300000:null};
         this.bookHistory=[];this.lastBookTs=0;this.events.clear();this.selected=null;
+        this.liveGenerationStartTs=null;
         this.majorHistory=[];this.lastMajorCapture=0;this.restingHistory=[];this.lastRestingCapture=0;this.lastRankedCapture=0;
         this.setupHistory.clear();this.selectedLiquidity=null;
         this.amtTrail.clear();this.lastAmtCapture=0;this.heatCache.key=null;
@@ -765,15 +773,17 @@
       if(element.paperObservationMarkup!==html){element.innerHTML=html;element.paperObservationMarkup=html;}
       return Boolean(html);
     }
-    resetLiveFeed(){
+    resetLiveFeed(newSession=false){
       if(this.mode!=='live')return;
       // These arrays contain observed history, not current engine state. Keep
       // them through transport loss; IDs can restart in the recovered engine.
       this.liveGeneration=(this.liveGeneration||0)+1;
+      this.liveGenerationStartTs=null;
       this.marketState=null;this.currentBars={60000:null,300000:null};
       this.closedBars[60000].clear();this.closedBars[300000].clear();
       this.amtTrail.clear();this.lastAmtCapture=0;
-      this.events.clear();this.selected=null;this.setupHistory.clear();
+      if(newSession){this.events.clear();this.selected=null;}
+      this.setupHistory.clear();
       this.selectedLiquidity=null;this.lastDrawnMarkers=[];this.lastDrawnZones=[];this.lastDrawnGaps=[];
       this.lastMajorCapture=0;this.lastRestingCapture=0;this.lastRankedCapture=0;
       this.heatCache.key=null;
@@ -817,7 +827,9 @@
     }
     seedLiveBars(payload){
       if(!payload || payload.type!=='analyst_candles')return;
-      for(const b of payload.bars||[])mergeCandle(this.closedBars[60000],b,60000,b.end_ts_ms);
+      for(const b of payload.bars||[]){
+        if(!this.closedBars[60000].has(b.start_ts_ms))mergeCandle(this.closedBars[60000],b,60000,b.end_ts_ms);
+      }
       // Do not overwrite a newer developing current candle with an older HTTP response.
       const c=normalizeBar(payload.current_bar,60000,payload.last_input_ts_ms);
       if(c && (!this.currentBars[60000]||c.start_ts_ms>=this.currentBars[60000].start_ts_ms))this.currentBars[60000]=c;
@@ -831,6 +843,7 @@
       const ts=finite(m.timestamp_ms);
       if(!ts)return;
       this._checkDay(ts);
+      if(this.mode==='live' && this.liveGenerationStartTs===null)this.liveGenerationStartTs=ts;
       // Replay seek may be backward. Live accepts only advancing snapshots.
       if(this.mode==='live' && this.marketState && ts<Number(this.marketState.timestamp_ms||0))return;
       this.marketState=m;
@@ -841,7 +854,12 @@
       const lastObserved=finite(ex.timestamp_ms);
       this.clock=this.mode==='live' && lastObserved!==null && lastObserved>1e12
         ?Math.min(ts,lastObserved):ts;
-      if(ex.last_completed_bar)mergeCandle(this.closedBars[60000],ex.last_completed_bar,60000,ts);
+      if(ex.last_completed_bar){
+        const start=finite(ex.last_completed_bar.start_ts_ms);
+        const generation=this.mode==='live' && start!==null && start>=this.liveGenerationStartTs
+          ?this.liveGeneration:null;
+        mergeCandle(this.closedBars[60000],{...ex.last_completed_bar,generation},60000,ts);
+      }
       const current1=normalizeBar(ex.current_bar,60000,ts);
       if(current1 && (!this.currentBars[60000]||current1.start_ts_ms>=this.currentBars[60000].start_ts_ms))this.currentBars[60000]=current1;
       for(const b of amt.recent_completed_bars||[])mergeCandle(this.closedBars[300000],b,300000,ts);
@@ -900,13 +918,28 @@
       return [...this.amtTrail.values()].filter(p=>p.ts<=clock&&p.ts>=start-60000&&p.ts<=end)
         .sort((a,b)=>a.ts-b.ts);
     }
-    onEvents(rows,replace=false){
+    onEvents(rows,replace=false,historical=false){
+      const previous=replace?new Map(this.events):this.events;
       if(replace)this.events.clear();
-      for(const raw of rows||[]){const e=normalizeEvent(raw);if(e)this.events.set(e.id,e);}
+      for(const raw of rows||[]){
+        const e=normalizeEvent(raw);
+        if(!e)continue;
+        if(this.mode==='live'){
+          const known=previous.get(e.id);
+          e._liveGeneration=known ? known._liveGeneration : historical ? null : (this.liveGeneration||0);
+        }
+        this.events.set(e.id,e);
+      }
       if(this.events.size>1500){const xs=[...this.events.values()].sort((a,b)=>b.ts-a.ts).slice(0,1500);this.events=new Map(xs.map(e=>[e.id,e]));}
       this.renderJournal();if(this.selected)this.renderSelection();this.requestDraw();
     }
     onEvent(e){this.onEvents([e],false);}
+    eventPriceResponse(e,bars,clock){
+      if(this.mode!=='live')return priceResponse(e,bars,clock);
+      if(e?._liveGeneration===null || e?._liveGeneration===undefined ||
+         e._liveGeneration!==(this.liveGeneration||0))return {status:'UNAVAILABLE_FEED_CONTINUITY'};
+      return priceResponse(e,bars,clock,1.0,e._liveGeneration);
+    }
     setReplayLoaded({events,candles_1m,candles_5m,amt_levels}={}){
       this.paperObservations=new PaperObservationHistory();this.paperObservationClock=0;
       this.closedBars[60000].clear();this.closedBars[300000].clear();
@@ -1114,7 +1147,10 @@
       const events=this.visibleEvents().filter(e=>e.ts>=start&&e.ts<=end&&
         this.familyVisible[e.classification]!==false &&
         (this.directionFilter==='ALL'||String(e.direction||e.flow_side||'').toUpperCase()===this.directionFilter));
-      return timeframeClusters(events,this.interval);
+      return timeframeClusters(events,this.interval,this.mode==='live');
+    }
+    responseMarker(group,response,x,y){
+      return {x,y,radius:9,id:group.last.id,group,kind:'response',response};
     }
     renderJournal(){
       const events=this.visibleEvents().slice(-70).reverse();
@@ -1148,7 +1184,7 @@
       const type=TYPES[e.classification];
       const score=eventScore(e);
       const cluster=this.selectedCluster?.events?.some(x=>x.id===e.id)?this.selectedCluster:null;
-      const response=priceResponse(e,visibleBars([...this.closedBars[60000].values()],Number(this.clock||0),60000),Number(this.clock||0));
+      const response=this.eventPriceResponse(e,visibleBars([...this.closedBars[60000].values()],Number(this.clock||0),60000),Number(this.clock||0));
       const normalized=Math.round(strengthFraction(e)*100);
       const related=this.selectedEventLiquidity();
       const side=String(e.direction||'').toUpperCase();
@@ -1474,7 +1510,7 @@
           ctx.fillStyle='#f6f1e9';ctx.fillText(count>1?`×${count}`:`+${marker.suppressed}`,x+radius*.60,y-radius*.72);
         }
         if(this.show.confirmation){
-          const resp=priceResponse(g.last,responseBars,Number(this.clock||0));
+          const resp=this.eventPriceResponse(g.last,responseBars,Number(this.clock||0));
           if(resp.status==='FAVORABLE_PRICE_RESPONSE'||resp.status==='ADVERSE_PRICE_RESPONSE'){
             // The response marker is drawn at the LATER observed closing bar,
             // never at the earlier event nor before that close is available.
@@ -1483,7 +1519,7 @@
               const rcol=resp.status==='FAVORABLE_PRICE_RESPONSE'?'#81e5b4':'#ffb174';
               ctx.fillStyle='#09121d';ctx.strokeStyle=rcol;ctx.lineWidth=1.5;
               ctx.beginPath();ctx.moveTo(rx,ry-7);ctx.lineTo(rx+7,ry);ctx.lineTo(rx,ry+7);ctx.lineTo(rx-7,ry);ctx.closePath();ctx.fill();ctx.stroke();
-              this.lastDrawnMarkers.push({x:rx,y:ry,radius:9,id:e.id,group:g,kind:'response',response:resp});
+              this.lastDrawnMarkers.push(this.responseMarker(g,resp,rx,ry));
             }
           }
         }
