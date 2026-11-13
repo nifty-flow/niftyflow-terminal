@@ -1094,7 +1094,7 @@ function handle(msg) {
       state.events = state.events.filter((row, index) => index === 0 || eventHistoryKey(row) !== key);
     }
     state.events = state.events.slice(0,150);
-    analyst.onEvents(state.events, true);
+    analyst.onEvents(state.events, true, true);
     renderEvents();
     renderDetail();
     drawHeatmap();
@@ -1187,7 +1187,7 @@ setInterval(drawHeatmap, 1000);
 // REST bootstrap retains in-session 1m candles across page reloads; WS remains authoritative for new updates.
 fetch('/api/analyst/candles?limit=480',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.seedLiveBars(d)).catch(()=>{});
 fetch('/api/analyst/amt-levels?limit=2400',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.seedAmtLevels(d)).catch(()=>{});
-fetch('/api/events?limit=200',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.onEvents(d.events||[])).catch(()=>{});
+fetch('/api/events?limit=200',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>d&&analyst.onEvents(d.events||[],false,true)).catch(()=>{});
 // Phase 10.3: enrich strong/developing liquidity visualization from the
 // existing capped, ranked zone snapshot. This is a display sample only.
 let analystZoneRequestInFlight=false;
