@@ -149,7 +149,7 @@
     const ts=finite(e.finalized_timestamp_ms ?? e.ts ?? e.timestamp_ms);
     const price=finite(e.event_price ?? e.price);
     if (!ts || price===null) return null; // Must be finalized/available, never use anchor as confirmation.
-    const id=String(e.engine_event_id ?? e.event_id ?? `${e.classification}:${ts}:${price}`);
+    const id=String(e.display_history_id ?? e.engine_event_id ?? e.event_id ?? `${e.classification}:${ts}:${price}`);
     return {...e,id,ts,price};
   };
   function normalizeBar(b,interval,availableAt){
@@ -765,7 +765,7 @@
       if(element.paperObservationMarkup!==html){element.innerHTML=html;element.paperObservationMarkup=html;}
       return Boolean(html);
     }
-    resetLiveFeed(){
+    resetLiveFeed(newSession=false){
       if(this.mode!=='live')return;
       // These arrays contain observed history, not current engine state. Keep
       // them through transport loss; IDs can restart in the recovered engine.
@@ -773,7 +773,8 @@
       this.marketState=null;this.currentBars={60000:null,300000:null};
       this.closedBars[60000].clear();this.closedBars[300000].clear();
       this.amtTrail.clear();this.lastAmtCapture=0;
-      this.events.clear();this.selected=null;this.setupHistory.clear();
+      if(newSession){this.events.clear();this.selected=null;}
+      this.setupHistory.clear();
       this.selectedLiquidity=null;this.lastDrawnMarkers=[];this.lastDrawnZones=[];this.lastDrawnGaps=[];
       this.lastMajorCapture=0;this.lastRestingCapture=0;this.lastRankedCapture=0;
       this.heatCache.key=null;

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -404,7 +404,20 @@ class Subscriber:
         if self.session != day:
             self.session = day; self._reset('session')
         stream, payload = event['stream'], event['payload']
-        if self.ready and any(now_ms-self.freshness.get(s, 0) > self.max_lag_ms for s in ('depth', 'futures', 'spot')):
+        ages = {s: now_ms - self.freshness[s] if s in self.freshness else None
+                for s in ('depth', 'futures', 'spot')}
+        stale = [s for s, age in ages.items() if age is None or age > self.max_lag_ms]
+        if self.ready and stale:
+            diagnostic = dict(utc_timestamp=datetime.fromtimestamp(now_ms/1000, timezone.utc).isoformat(),
+                              reason='stream_stale', stale_streams=stale,
+                              depth_age_ms=ages['depth'], futures_age_ms=ages['futures'],
+                              spot_age_ms=ages['spot'], threshold_ms=self.max_lag_ms,
+                              trigger_stream=stream, trigger_sequence=event['sequence'],
+                              trigger_age_ms=now_ms-ts)
+            if 'dispatch_queue_residence_ms' in self.counters:
+                diagnostic['dispatch_queue_residence_ms'] = self.counters['dispatch_queue_residence_ms']
+            logging.getLogger(__name__).warning('IPC stream stale reset: %s',
+                                                json.dumps(diagnostic, sort_keys=True, separators=(',', ':')))
             self._reset('stream_stale')
         if stream == 'control':
             if not isinstance(payload, dict): raise ValueError('Invalid upstream health payload')

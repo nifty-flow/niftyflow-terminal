@@ -30,6 +30,7 @@ def callback_harness(source=None):
         setup_engine=SetupEngineV1(), signal_engine=SignalEngineV1(),
         liquidity_zone_lock=threading.RLock(), event_engine_lock=threading.RLock(),
         event_history_lock=threading.RLock(), event_history=deque(maxlen=100),
+        event_display_sequence=0,
         feature_publish_lock=threading.Lock(), last_feature_publish_monotonic=0,
         FEED_SOURCE='local', adapter=None)
     counts = Counter(); events = []
@@ -99,8 +100,12 @@ def test_expiry_batch_preserves_every_event_and_final_features():
         assert ns['feature_engine'].health()['stats']['events_received'] == 2000
     assert new['broadcast_counts']['market_state'] == 1
     assert old['broadcast_counts']['market_state'] == 2000
-    assert old['ui_events'] == new['ui_events']
-    assert list(old['event_history']) == list(new['event_history'])
+    def without_display_id(rows):
+        return [{k: v for k, v in row.items() if k != 'display_history_id'} for row in rows]
+    assert without_display_id(old['ui_events']) == without_display_id(new['ui_events'])
+    assert len({row['display_history_id'] for row in new['ui_events']}) == 2000
+    assert [row['ui_payload']['display_history_id'] for row in new['event_history']] == [
+        row['display_history_id'] for row in new['ui_events'][-100:]]
     assert old['feature_engine'].snapshot(ts+3000, record=False) == new['feature_engine'].snapshot(ts+3000, record=False)
 
 
