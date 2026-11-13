@@ -206,18 +206,20 @@
     // Correct per-family maxima: max A=15, E/C=10, NOT all /100.
     return 9+24*Math.pow(strengthFraction(e),1.55);
   }
-  function timeframeClusters(events,interval=60000){
-    if(interval!==300000)return clusterEvents(events,45000,2.0);
+  function timeframeClusters(events,interval=60000,generationAware=false){
+    if(interval!==300000)return clusterEvents(events,45000,2.0,generationAware);
     // 5M is a PRESENTATION aggregation, never a recomputation of event labels.
     // One leader per candle / class / aggressor. Show top two per 5M slot.
     const groups=new Map();
     for(const e of [...(events||[])].sort((a,b)=>a.ts-b.ts)){
       const dir=String(e.direction||e.flow_side||'UNKNOWN').toUpperCase();
       const bucket=barStart(e.ts,300000);
-      const key=[bucket,e.classification,dir].join('|');
+      const generation=generationAware && Number.isInteger(e._liveGeneration)?e._liveGeneration:null;
+      const key=[bucket,e.classification,dir,
+        generationAware?(generation===null?`unknown:${e.id}`:`generation:${generation}`):'replay'].join('|');
       let g=groups.get(key);
       if(!g){g={classification:e.classification,dir,startTs:e.ts,anchorPrice:e.price,
-        endTs:e.ts,last:e,leader:e,events:[],price:e.price,bucket};groups.set(key,g);}
+        endTs:e.ts,last:e,leader:e,events:[],price:e.price,bucket,generation};groups.set(key,g);}
       g.events.push(e);g.endTs=e.ts;g.last=e;
       if(strengthFraction(e)>strengthFraction(g.leader)||
         (strengthFraction(e)===strengthFraction(g.leader)&&e.ts>g.leader.ts))g.leader=e;
@@ -291,22 +293,24 @@
       delta,pointsInHypothesisDirection:directional,barTs:bar.start_ts_ms,barClose:Number(bar.close),barAvailableTs:bar.available_ts_ms,
       expectedDirection:expectsUp?'UP':'DOWN',thresholdPoints};
   }
-  function clusterEvents(events,windowMs=45000,priceTolerance=2.0){
+  function clusterEvents(events,windowMs=45000,priceTolerance=2.0,generationAware=false){
     // One display marker per nearby *same-class AND same-aggressor* cluster.
     // Never merge opposing pressure, even when markers overlap on screen.
     // Representative strength is the max constituent score, not a score sum.
     const groups=[];
     for(const e of [...(events||[])].sort((a,b)=>a.ts-b.ts)){
       const dir=String(e.direction||e.flow_side||'UNKNOWN').toUpperCase();
+      const generation=generationAware && Number.isInteger(e._liveGeneration)?e._liveGeneration:null;
       let g=null;
       for(let i=groups.length-1;i>=0;i--){
         const c=groups[i];
         if(e.ts-c.startTs>windowMs)break;
-        if(c.classification===e.classification&&c.dir===dir&&
+        if((!generationAware || (generation!==null && c.generation===generation)) &&
+           c.classification===e.classification&&c.dir===dir&&
            Math.abs(c.anchorPrice-e.price)<=priceTolerance){g=c;break;}
       }
       if(!g){g={classification:e.classification,dir,startTs:e.ts,anchorPrice:e.price,
-        endTs:e.ts,last:e,leader:e,events:[],price:e.price};groups.push(g);}
+        endTs:e.ts,last:e,leader:e,events:[],price:e.price,generation};groups.push(g);}
       g.events.push(e);g.endTs=e.ts;g.last=e;
       if(eventScore(e)>eventScore(g.leader))g.leader=e;
       g.price=g.leader.price;
@@ -1143,7 +1147,10 @@
       const events=this.visibleEvents().filter(e=>e.ts>=start&&e.ts<=end&&
         this.familyVisible[e.classification]!==false &&
         (this.directionFilter==='ALL'||String(e.direction||e.flow_side||'').toUpperCase()===this.directionFilter));
-      return timeframeClusters(events,this.interval);
+      return timeframeClusters(events,this.interval,this.mode==='live');
+    }
+    responseMarker(group,response,x,y){
+      return {x,y,radius:9,id:group.last.id,group,kind:'response',response};
     }
     renderJournal(){
       const events=this.visibleEvents().slice(-70).reverse();
@@ -1512,7 +1519,7 @@
               const rcol=resp.status==='FAVORABLE_PRICE_RESPONSE'?'#81e5b4':'#ffb174';
               ctx.fillStyle='#09121d';ctx.strokeStyle=rcol;ctx.lineWidth=1.5;
               ctx.beginPath();ctx.moveTo(rx,ry-7);ctx.lineTo(rx+7,ry);ctx.lineTo(rx,ry+7);ctx.lineTo(rx-7,ry);ctx.closePath();ctx.fill();ctx.stroke();
-              this.lastDrawnMarkers.push({x:rx,y:ry,radius:9,id:e.id,group:g,kind:'response',response:resp});
+              this.lastDrawnMarkers.push(this.responseMarker(g,resp,rx,ry));
             }
           }
         }
