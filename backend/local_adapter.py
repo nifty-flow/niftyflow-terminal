@@ -24,9 +24,10 @@ def normalize_futures(response):
 
 
 class LocalAdapter:
-    def __init__(self, on_depth, on_futures, on_spot, on_status, on_reset):
+    def __init__(self, on_depth, on_futures, on_spot, on_status, on_reset, on_options=None):
         self.on_depth, self.on_futures, self.on_spot = on_depth, on_futures, on_spot
         self.on_status = on_status
+        self.on_options = on_options
         self.collector_health = {}
         self.collector_health_ts_ms = None
         self.last_status = None
@@ -56,9 +57,12 @@ class LocalAdapter:
                 'security_id': event.get('security_id'),
                 'exchange_segment': event.get('exchange_segment'),
             }
+            row['__local_ipc_ref'] = {'epoch':event.get('epoch'),'sequence':event.get('sequence')}
             self.on_futures(row)
         elif stream == 'spot':
             self.on_spot({**payload, '__local_received_ts_ms': ts})
+        elif stream == 'option_chain' and self.on_options is not None:
+            self.on_options({**payload, '__local_received_ts_ms': ts})
 
     def start(self): self.subscriber.start()
     def stop(self): self.subscriber.stop()
@@ -70,5 +74,6 @@ def create_adapter(*, source, **callbacks):
     if source == 'dhan':
         from .dhan_adapter import DhanAdapter
         callbacks.pop('on_reset', None)
+        callbacks.pop('on_options', None)
         return DhanAdapter(**callbacks)
     raise ValueError('NIFTYFLOW_FEED_SOURCE must be local or dhan')

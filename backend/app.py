@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +16,7 @@ from zoneinfo import ZoneInfo
 from datetime import datetime
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse
 
 from .local_adapter import create_adapter
@@ -38,6 +40,7 @@ from .signal_engine import SignalEngineV1, SignalConfig
 from .paper_signal_journal import PaperSignalJournal
 from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
+from .manual_options_planner import ManualPlanner, synthetic_demo_market, preview as manual_plan_preview, reviewed_options_cost_policy, planner_policy_file
 from .analyst_level_trail import AnalystLevelTrail
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -278,8 +281,20 @@ signal_engine = SignalEngineV1(SignalConfig(
 paper_plans = PaperPlanIntegration(os.getenv('NIFTYFLOW_PAPER_EVIDENCE_PATH') or None)
 paper_signal_journal = PaperSignalJournal(
     Path(os.getenv("PAPER_SIGNAL_JOURNAL_ROOT", str(Path(os.getenv(
-        "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals")))
-)
+        "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals"))))
+manual_options = ManualPlanner(os.getenv('NIFTYFLOW_MANUAL_OPTIONS_ROOT') or
+    str(Path(os.getenv('NIFTY_DATA_ROOT', str(BASE_DIR.parent / 'data' / 'nifty'))) / 'manual_options'))
+manual_options_demo = os.getenv('NIFTYFLOW_MANUAL_OPTIONS_DEMO', '0') == '1'
+manual_market_lock = threading.RLock()
+manual_live_market = {'source': 'LIVE_UNVERIFIED', 'options': []}
+manual_previews = {}
+try:
+    manual_cost_policy = {**planner_policy_file(os.getenv('NIFTYFLOW_MANUAL_OPTIONS_POLICY')),
+                          **reviewed_options_cost_policy(os.getenv('NIFTYFLOW_MANUAL_OPTIONS_COST_POLICY'))}
+    manual_cost_policy_error = None
+except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+    manual_cost_policy = {}
+    manual_cost_policy_error = type(exc).__name__
 local_journal_ready = True
 try:
     session_day = datetime.now(IST).date().isoformat()
@@ -371,6 +386,15 @@ def reset_local_state(reason: str) -> None:
         state.health["spot_ltp"] = None
         state.health["local_reset_reason"] = reason
     schedule_broadcast({"type": "feed_reset", "reason": reason})
+    planner = globals().get('manual_options')
+    market_lock = globals().get('manual_market_lock')
+    market = globals().get('manual_live_market')
+    if planner is not None and market_lock is not None and market is not None:
+        with market_lock:
+            market.clear()
+            market.update(source='LIVE_INTERRUPTED', options=[])
+        # Monitoring cannot bridge this interruption; no historical fill is inferred.
+        planner.enqueue_future(None, 0, int(time.time()*1000), False)
 
 
 async def broadcast(payload: dict[str, Any]) -> None:
@@ -589,6 +613,20 @@ def on_futures(response: dict[str, Any]) -> None:
         state.health["last_futures_ms"] = response.get("__replay_timestamp_ms", int(time.time() * 1000)) if FEED_SOURCE == "local" else int(time.time() * 1000)
         state.health["last_error"] = None
 
+    planner = globals().get('manual_options')
+    market_lock = globals().get('manual_market_lock')
+    market = globals().get('manual_live_market')
+    if planner is not None and market_lock is not None and market is not None:
+        identity = response.get('__local_futures_identity') or {}
+        sid = str(identity.get('security_id') or '')
+        ts_manual = response.get('__replay_timestamp_ms')
+        price_manual = safe_float(response.get('LTP', response.get('ltp')))
+        if sid and ts_manual is not None and price_manual is not None:
+            with market_lock:
+                market['futures'] = {'price': price_manual, 'ts_ms': int(ts_manual),
+                                     'security_id': sid, 'source_ref': f'IPC:FUT:{ts_manual}'}
+            planner.enqueue_future(sid, price_manual, int(ts_manual), True, response.get('__local_ipc_ref'))
+
     payload = state.trade.apply(response)
     feature_engine.on_trade(payload)
     amt_context = amt_context_engine.on_trade(payload)
@@ -689,6 +727,11 @@ def on_spot(response: dict[str, Any]) -> None:
         if ltp is not None:
             state.health["spot_ltp"] = ltp
         state.health["last_error"] = None
+    market_lock = globals().get('manual_market_lock')
+    market = globals().get('manual_live_market')
+    if ltp is not None and market_lock is not None and market is not None:
+        with market_lock:
+            market['spot'] = {'price':ltp,'ts_ms':ts,'source_ref':f'IPC:SPOT:{ts}'}
 
     feature_engine.on_spot({"timestamp_ms": ts, "ltp": ltp})
     publish_market_state()
@@ -698,6 +741,17 @@ def on_spot(response: dict[str, Any]) -> None:
         "ltp": ltp,
     })
     schedule_broadcast(combined_health_snapshot())
+
+
+def on_options(payload: dict[str, Any]) -> None:
+    # Local IPC optional metadata/chain snapshot only. Its individual quote
+    # timestamps are absent, so the planner must keep live pricing blocked.
+    with manual_market_lock:
+        manual_live_market['options'] = payload.get('rows', [])
+        manual_live_market['chain_snapshot_id'] = f"IPC:CHAIN:{payload.get('__local_received_ts_ms')}"
+        manual_live_market['source'] = 'DHAN_CHAIN_SNAPSHOT_NOT_EXECUTABLE'
+        manual_live_market['provenance'] = payload.get('provenance')
+        manual_live_market['futures_contract'] = payload.get('futures_contract')
 
 
 def prepare_local_amt():
@@ -738,6 +792,7 @@ async def start_live_adapter():
             on_depth=on_depth,
             on_futures=on_futures,
             on_spot=on_spot,
+            on_options=on_options,
             on_status=on_feed_status,
             on_reset=reset_local_state,
         )
@@ -781,6 +836,7 @@ async def lifespan(app: FastAPI):
     global main_loop, adapter, broadcaster
 
     main_loop = asyncio.get_running_loop()
+    manual_options.start()
     broadcaster = BoundedBroadcaster(main_loop, broadcast, resync_ui_clients)
     is_open = market_is_open()
 
@@ -807,6 +863,7 @@ async def lifespan(app: FastAPI):
 
         if adapter:
             adapter.stop()
+        manual_options.stop()
         await broadcaster.stop()
 
         # Cleanly finalize any still-pending events for shutdown diagnostics. These
@@ -840,6 +897,79 @@ async def health() -> dict[str, Any]:
             "open" if state.health["market_open"] else "closed"
         )
     return combined_health_snapshot()
+
+
+def _manual_demo_clock():
+    day = datetime.now(IST).date()
+    return int(datetime.combine(day, dt_time(10, 0), IST).timestamp()*1000)
+
+
+@app.get('/api/manual-options/context')
+async def manual_options_context():
+    with manual_market_lock:
+        live = dict(manual_live_market)
+    return {'origin':'External manual setup — FYERS', 'demo_available':manual_options_demo,
+            'history_recovery_error':manual_options.recovery_error,
+            'demo_now_ms':_manual_demo_clock() if manual_options_demo else None,
+            'demo_contract':synthetic_demo_market(_manual_demo_clock())['futures_contract'] if manual_options_demo else None,
+            'live_contract':live.get('futures_contract'),
+            'live_source':live.get('source'),
+            'live_chain_rows':len(live.get('options') or []),
+            'live_quote_limitation':'Chain HTTP snapshots have no per-option quote timestamp; live executable estimates remain BLOCKED_DATA until a separately verified selected-option quote source exists.'}
+
+
+@app.post('/api/manual-options/preview')
+async def manual_options_preview(body: dict[str, Any]):
+    demo = body.get('demo') is True
+    if demo and not manual_options_demo: raise HTTPException(403, 'Synthetic demo mode is disabled')
+    if manual_options.recovery_error: raise HTTPException(503, 'Manual-plan recovery unresolved: '+manual_options.recovery_error)
+    if manual_cost_policy_error: raise HTTPException(503, 'Options cost policy invalid: '+manual_cost_policy_error)
+    now_ms = _manual_demo_clock() if demo else int(time.time()*1000)
+    with manual_market_lock: market = synthetic_demo_market(now_ms) if demo else dict(manual_live_market)
+    try:
+        row = await asyncio.to_thread(manual_plan_preview, body.get('setup') or {}, market, now_ms, manual_cost_policy)
+    except ValueError as exc: raise HTTPException(422, str(exc)) from None
+    token = uuid.uuid4().hex
+    with manual_market_lock:
+        if len(manual_previews) > 128: manual_previews.clear()
+        manual_previews[token] = (row, time.monotonic(), demo)
+    return {'preview_token': token, **row}
+
+
+@app.post('/api/manual-options/save')
+async def manual_options_save(body: dict[str, Any]):
+    token = body.get('preview_token')
+    with manual_market_lock: cached = manual_previews.pop(token, None)
+    if cached is None: raise HTTPException(409, 'Preview missing or already used; refresh it')
+    row, created, demo = cached
+    if time.monotonic()-created > (30 if demo else 3): raise HTTPException(409, 'Preview expired; refresh it')
+    if row['status'] != 'PREVIEW_READY': raise HTTPException(409, row['status'])
+    frozen = {**row, 'armed_ts_ms':row['submission_ts_ms'] if demo else int(time.time()*1000),
+              'saved_at_ms':int(time.time()*1000), 'demo':demo}
+    try: return await asyncio.to_thread(manual_options.save, frozen)
+    except (OSError, ValueError) as exc: raise HTTPException(409, f'Save failed: {type(exc).__name__}') from None
+
+
+@app.get('/api/manual-options/plans')
+async def manual_options_plans():
+    return {'plans':await asyncio.to_thread(manual_options.store.list)}
+
+
+@app.post('/api/manual-options/{plan_id}/cancel')
+async def manual_options_cancel(plan_id: str):
+    try: return await asyncio.to_thread(manual_options.cancel, plan_id, int(time.time()*1000))
+    except (KeyError, ValueError, FileNotFoundError): raise HTTPException(404, 'Plan not found') from None
+
+
+@app.post('/api/manual-options/demo/observe')
+async def manual_options_demo_observe(body: dict[str, Any]):
+    if not manual_options_demo: raise HTTPException(403, 'Synthetic demo mode is disabled')
+    try:
+        ts_ms = int(body['ts_ms']); price = float(body['futures_price'])
+        if not math.isfinite(price) or price <= 0: raise ValueError()
+        await asyncio.to_thread(manual_options.observe_future, '61471', price, ts_ms, True, None, True)
+    except (KeyError, TypeError, ValueError): raise HTTPException(422, 'Invalid synthetic observation') from None
+    return {'source':'SYNTHETIC_DEMO_NEVER_LIVE','plans':await asyncio.to_thread(manual_options.store.list)}
 
 
 @app.get("/api/events")
@@ -915,6 +1045,11 @@ async def api_amt_context() -> dict[str, Any]:
 @app.get('/analyst-ui.js')
 async def analyst_script() -> FileResponse:
     return FileResponse(BASE_DIR / 'frontend' / 'analyst-ui.js', media_type='application/javascript')
+
+
+@app.get('/manual-options.js')
+async def manual_options_script() -> FileResponse:
+    return FileResponse(BASE_DIR / 'frontend' / 'manual-options.js', media_type='application/javascript')
 
 
 @app.get('/analyst-ui.css')
