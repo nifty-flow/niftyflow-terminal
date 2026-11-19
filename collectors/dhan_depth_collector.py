@@ -1097,9 +1097,10 @@ def resolve_market_instruments():
     # request or callback I/O; incomplete option rows remain unavailable.
     global OPTION_CONTRACTS
     OPTION_CONTRACTS = resolve_manual_option_contracts(dataframe, INSTRUMENT_PROVENANCE) if globals().get('MANUAL_OPTIONS_IPC_ENABLED', False) else {}
-    global DESIRED_OPTION_FULL_IDS
-    with OPTION_FULL_SELECTION_LOCK:
-        DESIRED_OPTION_FULL_IDS = ()
+    if globals().get('OPTION_FULL_SELECTION_LOCK') is not None:
+        global DESIRED_OPTION_FULL_IDS
+        with OPTION_FULL_SELECTION_LOCK:
+            DESIRED_OPTION_FULL_IDS = ()
 
     logger.info(
         "Active instruments: %s",
@@ -3750,6 +3751,7 @@ def sync_option_full_subscriptions(feed, active_ids):
 
 def combined_market_collector():
     """One Live Market Feed WebSocket carrying both NIFTY futures and index."""
+    option_full_enabled = globals().get('MANUAL_OPTIONS_FULL_ENABLED', False)
     instruments = [
         (
             MarketFeed.NSE_FNO,
@@ -3781,7 +3783,7 @@ def combined_market_collector():
         market_feed = None
         active_option_ids = ()
         option_full_failed = False
-        option_generation = next(OPTION_FULL_GENERATIONS) if MANUAL_OPTIONS_FULL_ENABLED else None
+        option_generation = next(OPTION_FULL_GENERATIONS) if option_full_enabled else None
 
         try:
             logger.info("Starting combined NIFTY futures + spot/index Market Feed...")
@@ -3794,7 +3796,7 @@ def combined_market_collector():
 
             dhan_context = DhanContext(CLIENT_ID, token)
             market_feed = ResilientMarketFeed(dhan_context, instruments, "v2")
-            if MANUAL_OPTIONS_FULL_ENABLED:
+            if option_full_enabled:
                 # A distinct optional quote generation cannot bridge reconnects.
                 publish_local('option_quote', {'market':'NIFTY','quality':'BOUNDARY',
                     'source_generation':option_generation}, now_ist(),
@@ -3818,7 +3820,7 @@ def combined_market_collector():
                     force_close_feed(feed_key, market_feed)
                     break
 
-                if MANUAL_OPTIONS_FULL_ENABLED and not option_full_failed:
+                if option_full_enabled and not option_full_failed:
                     try:
                         previous_option_ids = active_option_ids
                         active_option_ids = sync_option_full_subscriptions(market_feed, active_option_ids)
@@ -3866,7 +3868,7 @@ def combined_market_collector():
                     if isinstance(response, dict) and "_wire_packet" in response:
                         source_ts_ms = source_timestamp(response["_wire_packet"])
                     option_sid = str(response.get('security_id') or '') if isinstance(response, dict) else ''
-                    if (MANUAL_OPTIONS_FULL_ENABLED and option_sid in OPTION_CONTRACTS and
+                    if (option_full_enabled and option_sid in OPTION_CONTRACTS and
                             str(response.get('exchange_segment')) == '2' and
                             response.get('type') == 'Full Data'):
                         with OPTION_FULL_SELECTION_LOCK:
