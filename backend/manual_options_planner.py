@@ -276,7 +276,10 @@ def preview(raw, market, now_ms, policy=None):
             result['status'] = 'BLOCKED_DATA'
         else:
             result['status'] = 'NO_SUITABLE_CONTRACT'
-        result['reasons'].append(result['status']); return result
+        result['reasons'].append(result['status'])
+        result['reasons'].extend(sorted({reason for candidate in result['candidates']
+                                         for reason in candidate['reasons']}))
+        return result
     eligible.sort(key=lambda c: (abs(abs(c['delta'])-policy['target_abs_delta']), (c['ask']-c['bid'])/c['ask'], abs(c['strike']-underlying), c['strike'], str(c['security_id'])))
     result['selected'] = eligible[0]
     result['status'] = 'PREVIEW_READY'
