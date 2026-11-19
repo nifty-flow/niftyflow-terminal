@@ -436,14 +436,14 @@ class Subscriber:
             self.counters['last_upstream_gate_ts_ms']=now_ms
             if self.ready or self.freshness: self._reset('upstream_timeout')
             return
-        if stream not in {'depth', 'futures', 'spot', 'equity_quote'} or not isinstance(payload, dict):
+        if stream not in {'depth', 'futures', 'spot', 'equity_quote', 'option_chain', 'option_quote'} or not isinstance(payload, dict):
             raise ValueError('Unknown IPC stream or payload')
         if ts < self.freshness.get(stream, 0):
             raise ValueError('Out-of-order IPC observation')
-        expected_segment = {'depth': 2, 'futures': 2, 'spot': 0, 'equity_quote': 1}[stream]
+        expected_segment = {'depth': 2, 'futures': 2, 'spot': 0, 'equity_quote': 1, 'option_chain': 0, 'option_quote': 2}[stream]
         if str(event.get('exchange_segment')) != str(expected_segment) or not str(event.get('security_id', '')).isdigit():
             raise ValueError('Invalid IPC instrument identity')
-        if stream != 'equity_quote':
+        if stream not in ('equity_quote', 'option_chain', 'option_quote'):
             identity = event['security_id']
             if stream in self.identities and self.identities[stream] != identity:
                 raise ValueError('IPC contract changed without reset')
@@ -468,6 +468,34 @@ class Subscriber:
             try: price = float(payload.get('LTP', payload.get('ltp')))
             except (ValueError, TypeError): raise ValueError('Invalid IPC price')
             if not math.isfinite(price) or price <= 0: raise ValueError('Invalid IPC price')
+        elif stream == 'option_chain':
+            rows = payload.get('rows')
+            if payload.get('market') != 'NIFTY' or not isinstance(rows, list) or len(rows) > 16:
+                raise ValueError('Invalid bounded option-chain IPC payload')
+            if any(not isinstance(row, dict) or not str(row.get('security_id') or '').isdigit()
+                   or row.get('type') not in ('CE','PE') for row in rows):
+                raise ValueError('Invalid option-chain IPC row')
+        elif stream == 'option_quote':
+            if (payload.get('market') != 'NIFTY' or payload.get('quality') not in ('BOUNDARY','VALID','INVALID')
+                    or not isinstance(payload.get('source_generation'), int)
+                    or payload['source_generation'] < 1 or event.get('source_ts_ms') is not None
+                    or payload.get('source_quote_ts_ms') is not None):
+                raise ValueError('Invalid optional Full quote provenance')
+            if payload['quality'] != 'BOUNDARY':
+                if (str(payload.get('security_id')) != str(event['security_id'])
+                        or not payload.get('metadata_ref')
+                        or payload.get('quote_time_kind') != 'COLLECTOR_PACKET_RECEIVE'):
+                    raise ValueError('Invalid option Full identity')
+                if payload['quality'] == 'VALID':
+                    try:
+                        bid, ask = float(payload['bid']), float(payload['ask'])
+                        bid_qty, ask_qty = int(payload['bid_qty']), int(payload['ask_qty'])
+                    except (ValueError, TypeError, KeyError):
+                        raise ValueError('Invalid option Full top-of-book') from None
+                    if (not math.isfinite(bid) or not math.isfinite(ask) or
+                            not 0 < bid < ask or min(bid_qty, ask_qty) <= 0 or
+                            payload.get('quote_receive_ts_ms') != ts):
+                        raise ValueError('Invalid option Full top-of-book')
         complete_pair = None
         if stream == 'depth':
             if payload['side'] == 'bid':
@@ -494,7 +522,7 @@ class Subscriber:
             elif stream in {'futures', 'spot'}:
                 if stream in self.bootstrap: self.counters['startup_replaced_'+stream]+=1
                 self.bootstrap[stream] = event
-            else: self.counters['startup_gated_equity']+=1
+            else: self.counters['startup_gated_equity' if stream=='equity_quote' else 'startup_gated_optional']+=1
             if (self.pending_depth_bid is not None or set(self.sides) != {'bid', 'ask'}
                     or set(self.bootstrap) != {'futures', 'spot'}): return
             if abs(self.sides['bid']['received_ts_ms']-self.sides['ask']['received_ts_ms']) > 1500:
@@ -541,7 +569,7 @@ class Subscriber:
                 event['_ipc_read_monotonic']=time.monotonic()
                 event['_ipc_read_wall_ms']=time.time()*1000
                 stream=event.get('stream')
-                if stream in ('control','depth','futures','spot','equity_quote'): self.counters['received_'+stream]+=1
+                if stream in ('control','depth','futures','spot','equity_quote','option_chain','option_quote'): self.counters['received_'+stream]+=1
                 try: queue.put_nowait(event)
                 except Full:
                     self.counters['processing_overflows']+=1
@@ -629,7 +657,7 @@ class Subscriber:
                             try: discarded=queue.get_nowait()
                             except Empty: break
                             stream=discarded.get('stream')
-                            if stream in ('depth','futures','spot','equity_quote'):
+                            if stream in ('depth','futures','spot','equity_quote','option_chain','option_quote'):
                                 self.counters['processing_discarded']+=1
                                 self.counters['processing_discarded_'+stream]+=1
                             else: self.counters['processing_discarded_control']+=1

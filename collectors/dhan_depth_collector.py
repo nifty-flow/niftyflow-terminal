@@ -31,6 +31,7 @@ if __package__:
     from .source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
     from .constituent_storage import write_mapping
     from .instrument_provenance import preserve_provenance, review_provenance
+    from .manual_option_full import desired_option_ids, full_option_payload
 else:
     from session_operations import Operations, session_for, parquet_evidence, FlushBarrier, report_status
     from unified_market import (EquityQuotes, EquityWriter, RetryPolicy, market_route, resolve_equities,
@@ -40,6 +41,7 @@ else:
     from source_receipt import SourceReceipt, TrackedBatch, daily_plan, DAILY_POLICY
     from constituent_storage import write_mapping
     from instrument_provenance import preserve_provenance, review_provenance
+    from manual_option_full import desired_option_ids, full_option_payload
 
 
 # ============================================================
@@ -73,15 +75,23 @@ RECEIVED_ROWS = {}
 IPC_PUBLISHER = None
 SOURCE_RECEIPT = None
 INSTRUMENT_PROVENANCE = None
+OPTION_CONTRACTS = {}
+MANUAL_FUTURES_CONTRACT = None
+MANUAL_OPTIONS_IPC_ENABLED = os.getenv('MANUAL_OPTIONS_IPC_ENABLED', '0') == '1'
+MANUAL_OPTIONS_FULL_ENABLED = os.getenv('MANUAL_OPTIONS_FULL_ENABLED', '0') == '1'
 UNIFIED_ACTIVE = UNIFIED_EQUITIES or os.getenv("UNIFIED_IPC_ENABLED", "0") == "1"
+OPTION_FULL_SELECTION_LOCK = threading.Lock()
+DESIRED_OPTION_FULL_IDS = ()
+OPTION_FULL_GENERATIONS = count(1)
 UNIFIED_RETRY = None
 SESSION_STOP_EVENT = threading.Event()
 
 
 def publish_local(stream, payload, received_at, security_id=None, segment=None, source_ts_ms=None):
     if IPC_PUBLISHER is not None:
-        IPC_PUBLISHER.publish(stream, payload, int(received_at.timestamp()*1000),
-                              security_id, segment, source_ts_ms)
+        return IPC_PUBLISHER.publish(stream, payload, int(received_at.timestamp()*1000),
+                                     security_id, segment, source_ts_ms)
+    return False
 
 
 def source_receipt_call(method, *args, **kwargs):
@@ -992,6 +1002,58 @@ def resolve_nearest_futures_security_id(
     return security_id
 
 
+def resolve_manual_option_contracts(dataframe, provenance):
+    """Conservative option metadata from the same retained daily master.
+
+    Incomplete columns or rows never acquire a verified lot/tick identity.
+    """
+    if not isinstance(provenance, dict) or provenance.get('status') != 'VERIFIED':
+        return {}
+    from decimal import Decimal, InvalidOperation
+    aliases = {
+        'id': ('SECURITY_ID', 'SEM_SMST_SECURITY_ID', 'SEM_SECURITY_ID'),
+        'exchange': ('EXCH_ID', 'SEM_EXM_EXCH_ID'),
+        'segment': ('SEGMENT', 'SEM_SEGMENT'),
+        'instrument': ('INSTRUMENT', 'SEM_INSTRUMENT_NAME'),
+        'underlying': ('UNDERLYING_SYMBOL',),
+        'symbol': ('SYMBOL_NAME', 'SM_SYMBOL_NAME'),
+        'expiry': ('SM_EXPIRY_DATE', 'SEM_EXPIRY_DATE'),
+        'tick': ('TICK_SIZE', 'SEM_TICK_SIZE'),
+        'lot': ('LOT_SIZE', 'SEM_LOT_UNITS', 'SEM_LOT_SIZE'),
+        'strike': ('STRIKE_PRICE', 'SEM_STRIKE_PRICE'),
+        'type': ('OPTION_TYPE', 'SEM_OPTION_TYPE'),
+    }
+    cols = {key: _first_existing_column(dataframe, names) for key, names in aliases.items()}
+    if not all(cols.values()): return {}
+    master_ref = provenance.get('master_path') or provenance.get('reference', {}).get('master_path')
+    if not master_ref: return {}
+    result = {}
+    for ordinal, row in enumerate(dataframe.itertuples(index=False, name=None), 2):
+        values = dict(zip(dataframe.columns, row))
+        if (str(values[cols['exchange']]).strip().upper() != 'NSE' or
+            str(values[cols['segment']]).strip().upper() != 'D' or
+            str(values[cols['instrument']]).strip().upper() != 'OPTIDX' or
+            str(values[cols['underlying']]).strip().upper() != 'NIFTY'):
+            continue
+        try:
+            sid = str(values[cols['id']]).strip().removesuffix('.0')
+            if not sid.isdigit(): continue
+            tick = Decimal(str(values[cols['tick']])) / 100  # Dhan master tick is paisa.
+            lot = Decimal(str(values[cols['lot']]))
+            strike = Decimal(str(values[cols['strike']]))
+            kind = str(values[cols['type']]).strip().upper()
+            expiry = pd.Timestamp(values[cols['expiry']]).date().isoformat()
+            if kind not in ('CE', 'PE') or tick <= 0 or lot <= 0 or lot != int(lot) or strike <= 0:
+                continue
+            result[sid] = dict(symbol=str(values[cols['symbol']]), segment=2, underlying='NIFTY', expiry=expiry,
+                strike=float(strike), type=kind, lot_size=int(lot), tick_size=float(tick),
+                metadata_ref=f'{master_ref}#security_id={sid}',
+                master_row_ordinal=ordinal)
+        except (ValueError, TypeError, InvalidOperation, OverflowError):
+            continue
+    return result
+
+
 def resolve_market_instruments():
     dataframe = load_instrument_master()
     global EQUITY_QUOTES
@@ -1021,6 +1083,24 @@ def resolve_market_instruments():
         str(config["index_security_id"]): market for market, config in MARKETS.items()
     }
     prepare_instrument_provenance(dataframe)
+    global MANUAL_FUTURES_CONTRACT
+    MANUAL_FUTURES_CONTRACT = None
+    if globals().get('MANUAL_OPTIONS_IPC_ENABLED', False) and INSTRUMENT_PROVENANCE.get('status') == 'VERIFIED':
+        checked = review_provenance(MARKET_DIRS['NIFTY']['root'], INSTRUMENT_PROVENANCE,
+            now_ist().date().isoformat(), str(MARKETS['NIFTY']['futures_security_id']))
+        if checked['status'] == 'VERIFIED':
+            contract = checked['contract']
+            MANUAL_FUTURES_CONTRACT = dict(underlying='NIFTY', segment=2,
+                security_id=str(contract['security_id']), expiry=str(contract['expiry'])[:10],
+                metadata_ref=INSTRUMENT_PROVENANCE['metadata_path'])
+    # Read the already downloaded master once at initialization. No extra
+    # request or callback I/O; incomplete option rows remain unavailable.
+    global OPTION_CONTRACTS
+    OPTION_CONTRACTS = resolve_manual_option_contracts(dataframe, INSTRUMENT_PROVENANCE) if globals().get('MANUAL_OPTIONS_IPC_ENABLED', False) else {}
+    if globals().get('OPTION_FULL_SELECTION_LOCK') is not None:
+        global DESIRED_OPTION_FULL_IDS
+        with OPTION_FULL_SELECTION_LOCK:
+            DESIRED_OPTION_FULL_IDS = ()
 
     logger.info(
         "Active instruments: %s",
@@ -3648,8 +3728,30 @@ def depth_collector(market):
 # ============================================================
 
 
+def set_option_full_selection(chain_rows):
+    """Chain thread requests a bounded shortlist; no socket work on that thread."""
+    if not globals().get('MANUAL_OPTIONS_FULL_ENABLED', False): return
+    selected = desired_option_ids(chain_rows, OPTION_CONTRACTS)
+    global DESIRED_OPTION_FULL_IDS
+    with OPTION_FULL_SELECTION_LOCK:
+        DESIRED_OPTION_FULL_IDS = selected
+
+
+def sync_option_full_subscriptions(feed, active_ids):
+    """Only the existing combined-feed owner touches its own SDK subscription."""
+    with OPTION_FULL_SELECTION_LOCK:
+        desired = DESIRED_OPTION_FULL_IDS
+    if desired == active_ids: return active_ids
+    removed = sorted(set(active_ids) - set(desired), key=int)
+    added = sorted(set(desired) - set(active_ids), key=int)
+    if removed: feed.unsubscribe_symbols([(MarketFeed.NSE_FNO, sid, MarketFeed.Full) for sid in removed])
+    if added: feed.subscribe_symbols([(MarketFeed.NSE_FNO, sid, MarketFeed.Full) for sid in added])
+    return desired
+
+
 def combined_market_collector():
     """One Live Market Feed WebSocket carrying both NIFTY futures and index."""
+    option_full_enabled = globals().get('MANUAL_OPTIONS_FULL_ENABLED', False)
     instruments = [
         (
             MarketFeed.NSE_FNO,
@@ -3679,6 +3781,9 @@ def combined_market_collector():
             continue
 
         market_feed = None
+        active_option_ids = ()
+        option_full_failed = False
+        option_generation = next(OPTION_FULL_GENERATIONS) if option_full_enabled else None
 
         try:
             logger.info("Starting combined NIFTY futures + spot/index Market Feed...")
@@ -3691,6 +3796,11 @@ def combined_market_collector():
 
             dhan_context = DhanContext(CLIENT_ID, token)
             market_feed = ResilientMarketFeed(dhan_context, instruments, "v2")
+            if option_full_enabled:
+                # A distinct optional quote generation cannot bridge reconnects.
+                publish_local('option_quote', {'market':'NIFTY','quality':'BOUNDARY',
+                    'source_generation':option_generation}, now_ist(),
+                    MARKETS['NIFTY']['futures_security_id'], 2)
             if globals().get('SOURCE_RECEIPT') is not None:
                 source_receipt_call('boundary', ('futures', 'spot'), 'generation_start', now_ist(), generation=True)
             logger.info("Combined Market WebSocket instruments: %s", instruments)
@@ -3709,6 +3819,25 @@ def combined_market_collector():
                     logger.info("Combined market feed token rotated; reconnecting.")
                     force_close_feed(feed_key, market_feed)
                     break
+
+                if option_full_enabled and not option_full_failed:
+                    try:
+                        previous_option_ids = active_option_ids
+                        active_option_ids = sync_option_full_subscriptions(market_feed, active_option_ids)
+                        for removed_id in set(previous_option_ids) - set(active_option_ids):
+                            publish_local('option_quote', dict(market='NIFTY',quality='INVALID',
+                                reason='UNSUBSCRIBED',security_id=removed_id,
+                                source_generation=option_generation,
+                                quote_time_kind='COLLECTOR_PACKET_RECEIVE',source_quote_ts_ms=None,
+                                metadata_ref=OPTION_CONTRACTS[removed_id]['metadata_ref']),
+                                now_ist(), removed_id, 2)
+                    except Exception as exc:
+                        option_full_failed = True
+                        active_option_ids = ()
+                        publish_local('option_quote', {'market':'NIFTY','quality':'BOUNDARY',
+                            'source_generation':option_generation}, now_ist(),
+                            MARKETS['NIFTY']['futures_security_id'], 2)
+                        logger.warning('Optional option Full subscription unavailable: %s', safe_error(exc))
 
                 response = market_feed.get_data()
                 if not UNIFIED_ACTIVE:
@@ -3738,6 +3867,18 @@ def combined_market_collector():
                 if UNIFIED_ACTIVE:
                     if isinstance(response, dict) and "_wire_packet" in response:
                         source_ts_ms = source_timestamp(response["_wire_packet"])
+                    option_sid = str(response.get('security_id') or '') if isinstance(response, dict) else ''
+                    if (option_full_enabled and option_sid in OPTION_CONTRACTS and
+                            str(response.get('exchange_segment')) == '2' and
+                            response.get('type') == 'Full Data'):
+                        with OPTION_FULL_SELECTION_LOCK:
+                            desired_now = DESIRED_OPTION_FULL_IDS
+                        if not option_full_failed and option_sid in active_option_ids and option_sid in desired_now:
+                            quote = full_option_payload(response, int(received_at.timestamp()*1000),
+                                                        OPTION_CONTRACTS[option_sid], option_generation)
+                            # LTT is last-trade time; the IPC source timestamp is deliberately absent.
+                            publish_local('option_quote', quote, received_at, option_sid, 2, None)
+                        continue
                     route = market_route(response, MARKETS["NIFTY"]["futures_security_id"],
                                          MARKETS["NIFTY"]["index_security_id"], EQUITY_QUOTES.mapping if EQUITY_QUOTES else {})
                     if route == "equity_quote":
@@ -3870,6 +4011,33 @@ def combined_market_collector():
 # ============================================================
 
 
+def manual_option_chain_payload(rows, received_at):
+    """Bounded metadata/chain transport, not an executable quote feed."""
+    if not rows: return dict(market='NIFTY', rows=[], chain_ts_ms=int(received_at.timestamp()*1000))
+    spot = rows[0].get('underlying_ltp')
+    ordered = sorted(rows, key=lambda r: abs((r.get('strike') or 0)-(spot or 0)))[:8]
+    packed = []
+    for row in ordered:
+        for side in ('ce','pe'):
+            sid = str(row.get(f'{side}_security_id') or '')
+            metadata = OPTION_CONTRACTS.get(sid, {})
+            if metadata and (metadata['expiry'] != str(row.get('expiry'))[:10] or
+                             metadata['strike'] != row.get('strike') or metadata['type'] != side.upper()):
+                metadata = {}
+            packed.append(dict(metadata, security_id=sid,
+                expiry=str(row.get('expiry'))[:10], strike=row.get('strike'), type=side.upper(),
+                bid=row.get(f'{side}_bid_price'), ask=row.get(f'{side}_ask_price'),
+                bid_qty=row.get(f'{side}_bid_qty'), ask_qty=row.get(f'{side}_ask_qty'),
+                delta=row.get(f'{side}_delta'), gamma=row.get(f'{side}_gamma'),
+                theta=row.get(f'{side}_theta'), vega=row.get(f'{side}_vega'),
+                iv=row.get(f'{side}_iv'), oi=row.get(f'{side}_oi'), volume=row.get(f'{side}_volume'),
+                chain_ts_ms=int(received_at.timestamp()*1000), quote_ts_ms=None))
+    return dict(market='NIFTY', rows=packed, chain_ts_ms=int(received_at.timestamp()*1000),
+                source='DHAN_OPTION_CHAIN_HTTP_SNAPSHOT',
+                provenance=INSTRUMENT_PROVENANCE,
+                futures_contract=MANUAL_FUTURES_CONTRACT)
+
+
 def option_collector():
     while not STOP_EVENT.is_set() and not SESSION_STOP_EVENT.is_set():
         if not SESSION_ACTIVE.wait(timeout=1.0):
@@ -3905,6 +4073,15 @@ def option_collector():
                         rows,
                         f"options_{market.lower()}",
                     )
+                    if market == 'NIFTY' and globals().get('MANUAL_OPTIONS_IPC_ENABLED', False):
+                        # Explicitly opt-in; a chain HTTP response has no per-option
+                        # exchange quote timestamp. Keep quote_ts_ms absent so the
+                        # planner cannot present it as a fresh executable quote.
+                        payload = manual_option_chain_payload(rows, received_at)
+                        publish_local('option_chain', payload, received_at,
+                                      MARKETS[market]['index_security_id'], 0)
+                        if globals().get('MANUAL_OPTIONS_FULL_ENABLED', False):
+                            set_option_full_selection(payload['rows'])
 
                     with STATE_LOCK:
                         STATE["last_options"] = received_at
@@ -4983,6 +5160,8 @@ def run_one_trading_session():
 
 def main():
     global OPERATIONS
+    if MANUAL_OPTIONS_FULL_ENABLED and not (MANUAL_OPTIONS_IPC_ENABLED and os.getenv('UNIFIED_IPC_ENABLED', '0') == '1'):
+        raise RuntimeError('Optional option Full requires the existing unified IPC and chain transport')
     if not acquire_single_instance_lock():
         return 1
 
