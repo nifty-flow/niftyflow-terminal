@@ -86,8 +86,10 @@ def test_save_time_rechecks_market_and_preserves_preview():
         if option['type']=='CE': option['bid']=option['ask']
     with pytest.raises(ValueError,match='Refresh preview'):
         validate_save_time(offered,crossed,T)
-    with pytest.raises(ValueError,match='BLOCKED_DATA'):
-        validate_save_time(offered,market,T+3001)
+    aged=deepcopy(market)
+    aged['futures']['ts_ms']=aged['spot']['ts_ms']=T+3001
+    with pytest.raises(ValueError,match='QUOTE_STALE_OR_UNTIMED'):
+        validate_save_time(offered,aged,T+3001)
     past_entry=deepcopy(market);past_entry['futures']['price']=24520
     with pytest.raises(ValueError,match='MISSED_ENTRY_REVIEW'):
         validate_save_time(offered,past_entry,T)
