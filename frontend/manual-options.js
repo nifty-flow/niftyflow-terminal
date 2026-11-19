@@ -3,6 +3,8 @@
   'use strict';
   const form=document.getElementById('manualOptionsForm');
   if(!form)return;
+  const panel=document.getElementById('manualOptionsPlanner');
+  document.getElementById('manualOptionsNav')?.addEventListener('click',()=>{panel.open=true;});
   const status=document.getElementById('manualOptionsStatus');
   const card=document.getElementById('manualOptionsCard');
   const history=document.getElementById('manualOptionsHistory');

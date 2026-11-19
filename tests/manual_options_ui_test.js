@@ -27,7 +27,7 @@ function page(){
     direction:Object.assign(elements.direction,{value:'LONG'}),max_hold_minutes:Object.assign(elements.max_hold_minutes,{value:'15'}),
     max_rupee_risk:Object.assign(elements.max_rupee_risk,{value:'10000'}),max_premium_allocation:Object.assign(elements.max_premium_allocation,{value:'15000'}),
     max_lots:Object.assign(elements.max_lots,{value:'1'}),expiry_policy:Object.assign(elements.expiry_policy,{value:'NEAREST'})});
-  const ids=['manualOptionsForm','manualOptionsStatus','manualOptionsCard','manualOptionsHistory','manualSave',
+  const ids=['manualOptionsPlanner','manualOptionsNav','manualOptionsForm','manualOptionsStatus','manualOptionsCard','manualOptionsHistory','manualSave',
     'manualCancel','manualHistory','manualDemoLabel','manualDemo','manualDemoObserve','manualDemoPrice','manualDemoAdvance'];
   const nodes=Object.fromEntries(ids.map(id=>[id,new Node('div')]));
   nodes.manualDemoLabel.hidden=true;nodes.manualDemoObserve.hidden=true;nodes.manualSave.disabled=true;
@@ -40,6 +40,8 @@ function page(){
 const wait=async(fn,label)=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,30));}throw Error('Timed out: '+label);};
 async function main(){
   const first=page();
+  await first.nodes.manualOptionsNav.fire('click');
+  assert.equal(first.nodes.manualOptionsPlanner.open,true);
   await wait(()=>first.nodes.manualDemoLabel.hidden===false && first.nodes.manualDemo.listeners.change,'demo context');
   first.nodes.manualDemo.checked=true;
   await first.nodes.manualDemo.fire('change',{target:first.nodes.manualDemo});

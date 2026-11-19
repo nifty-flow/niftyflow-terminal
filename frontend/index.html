@@ -245,6 +245,7 @@
     .zone-audit{display:flex;gap:10px;flex-wrap:wrap;padding:6px 9px;border-top:1px solid var(--soft);background:#090e14;color:#67737f;font-size:8px}.zone-audit span{white-space:nowrap}.zone-audit b{color:#8e9aa5;font-weight:700;margin-right:3px}.zone-audit em{color:#cbd4dc;font-style:normal;font-variant-numeric:tabular-nums}
     .manual-options{margin:12px 0;padding-bottom:14px}.manual-note,.manual-result{padding:10px 14px;color:#abb8c5;font-size:12px}.manual-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;padding:12px 14px}.manual-grid label,.manual-actions label{display:flex;flex-direction:column;gap:4px;color:#b4c1cd;font-size:11px}.manual-grid input,.manual-grid select,.manual-grid textarea,.manual-actions input{background:#0d141c;color:#e4edf5;border:1px solid #374554;border-radius:4px;padding:7px;max-width:100%;box-sizing:border-box}.manual-grid input:focus,.manual-grid select:focus,.manual-grid textarea:focus{outline:2px solid #58a6d8}.manual-wide{grid-column:1/-1}.manual-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:end;padding:4px 14px}.manual-actions button{background:#223748;color:#e6f2f9;border:1px solid #47657a;border-radius:4px;padding:8px 11px;cursor:pointer}.manual-actions button:disabled{opacity:.45;cursor:not-allowed}.manual-result article{border:1px solid #2e3d4c;border-radius:5px;padding:10px;margin:7px 0}.manual-result h3{margin:0 0 7px;font-size:14px;color:#e6eef6}.manual-result p{margin:5px 0}.manual-result ul{margin:6px 0 0;padding-left:18px}.manual-status{font-weight:bold;color:#e6bb73}.manual-options [hidden]{display:none!important}
     #manualOptionsStatus{padding:4px 14px;color:#e6bb73;font-size:12px;overflow-wrap:anywhere}.manual-grid #manualDemoLabel{flex-direction:row;align-items:center}.manual-grid #manualDemoLabel input{width:auto}
+    .manual-options>summary{cursor:pointer;padding:12px 14px;color:#dbe7f2;font-weight:750;font-size:12px}.manual-options>summary:focus{outline:2px solid #58a6d8}
 </style>
 <link rel="stylesheet" href="/analyst-ui.css?v=paperplan-v1" />
 </head>
@@ -272,7 +273,7 @@
     </div>
 
     <div class="statusbar">
-      <a href="#manualOptionsPlanner" class="status-chip" style="text-decoration:none;color:#b8c3cd;border-color:#2a3440">MANUAL FUTURES → OPTIONS</a>
+      <a href="#manualOptionsPlanner" id="manualOptionsNav" class="status-chip" style="text-decoration:none;color:#b8c3cd;border-color:#2a3440">MANUAL FUTURES → OPTIONS</a>
       <a href="/replay" class="status-chip" style="text-decoration:none;color:#b8c3cd;border-color:#2a3440">↻ REPLAY</a>
       <div class="status-chip"><span class="status-dot" id="engineDot"></span>ENGINE V1</div>
       <div class="status-chip" id="sessionChip"><span class="status-dot" id="sessionDot"></span><span id="sessionStatus">MARKET CLOSED</span></div>
@@ -282,8 +283,8 @@
   </header>
 
   <main>
-    <section class="card manual-options" id="manualOptionsPlanner" aria-label="Manual Futures to Options Planner">
-      <div class="card-head"><div class="card-title">Manual Futures → Options Planner</div><div class="card-meta">External manual setup — FYERS · paper planning only</div></div>
+    <details class="card manual-options" id="manualOptionsPlanner" aria-label="Manual Futures to Options Planner">
+      <summary>Manual Futures → Options Planner · External manual setup — FYERS · paper planning only</summary>
       <p class="manual-note">Translate your exact NIFTY futures setup. A plan is not a native signal, broker order, option fill or validated edge. IST times and illustrative risk defaults are shown below.</p>
       <div id="manualOptionsStatus" role="status" aria-live="polite">Loading planner context…</div>
       <form id="manualOptionsForm" class="manual-grid">
@@ -315,7 +316,7 @@
       <div id="manualOptionsCard" class="manual-result" aria-live="polite"></div>
       <div id="manualOptionsHistory" class="manual-result"></div>
       <div id="manualDemoObserve" class="manual-actions" hidden><label>Fictional futures price<input id="manualDemoPrice" type="number" step="0.01" /></label><button type="button" id="manualDemoAdvance">Observe synthetic price after save</button></div>
-    </section>
+    </details>
     <div id="liveAnalystMount"></div>
     <details id="legacyHeatmapDetails" class="nf-legacy-diagnostics">
       <summary>Legacy diagnostic heatmap + DOM (expand when needed)</summary>
