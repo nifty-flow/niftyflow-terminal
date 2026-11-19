@@ -10,7 +10,7 @@
   const card=document.getElementById('manualOptionsCard');
   const history=document.getElementById('manualOptionsHistory');
   const saveButton=document.getElementById('manualSave');
-  let token=null, selectedId=null, parentId=null, demoClock=null, demoSequence=0, lastMonitorAt=0, polling=false;
+  let token=null, selectedId=null, parentId=null, demoClock=null, demoSequence=0, lastMonitorAt=0, polling=false, cardView='preview';
   const el=(tag,value,cls)=>{const node=document.createElement(tag);if(value!=null)node.textContent=String(value);if(cls)node.className=cls;return node;};
   const line=(parent,value)=>parent.appendChild(el('p',value));
   const fmt=(v)=>v==null?'UNKNOWN':String(v);
@@ -69,7 +69,7 @@
     for(const item of rows.slice().reverse()){
       const row=item.original,box=el('article');
       const button=el('button',`${row.setup.setup_name||'Manual setup'} · ${item.state} · ${row.plan_id.slice(0,8)}`);
-      button.type='button';button.addEventListener('click',()=>{selectedId=row.plan_id;renderPreview(row);line(card,`Saved state: ${item.state}; events: ${item.events.length}. Entry observed is not an option purchase.`);});
+      button.type='button';button.addEventListener('click',()=>{selectedId=row.plan_id;cardView='saved';renderPreview(row);line(card,`Saved state: ${item.state}; events: ${item.events.length}. Entry observed is not an option purchase.`);});
       box.appendChild(button);
       const revise=el('button','Edit as new revision');revise.type='button';
       revise.addEventListener('click',()=>{
@@ -88,7 +88,7 @@
       for(const event of item.events)line(box,`${event.kind} · ${event.evidence.ts_ms?ist(event.evidence.ts_ms)+' IST':''} · ${event.evidence.reason||event.evidence.note||''}`);
       history.appendChild(box);
     }
-    if(selectedId){
+    if(selectedId && cardView==='saved'){
       const selected=rows.find(item=>item.original.plan_id===selectedId);
       if(selected){renderPreview(selected.original);line(card,`Saved state: ${selected.state}; events: ${selected.events.length}. Entry observed is not an option purchase.`);}
     }
@@ -108,12 +108,12 @@
   form.addEventListener('submit',async(event)=>{
     event.preventDefault();token=null;saveButton.disabled=true;setStatus('Generating paper preview…');
     try{const row=await api('/api/manual-options/preview','POST',{setup:setup(),demo:document.getElementById('manualDemo').checked});
-      token=row.preview_token;renderPreview(row);saveButton.disabled=row.status!=='PREVIEW_READY';setStatus(`${row.status} · ${row.source}`);
+      token=row.preview_token;cardView='preview';renderPreview(row);saveButton.disabled=row.status!=='PREVIEW_READY';setStatus(`${row.status} · ${row.source}`);
     }catch(error){card.replaceChildren();setStatus(`Preview unavailable: ${error.message}`);}
   });
   saveButton.addEventListener('click',async()=>{
     if(!token)return;saveButton.disabled=true;setStatus('Saving immutable external plan…');
-    try{const row=await api('/api/manual-options/save','POST',{preview_token:token});token=null;selectedId=row.plan_id;parentId=null;
+    try{const row=await api('/api/manual-options/save','POST',{preview_token:token});token=null;selectedId=row.plan_id;parentId=null;cardView='saved';
       setStatus(`SAVED_PENDING · ${row.plan_id} · no order or fill`);await refreshHistory();
       document.getElementById('manualDemoObserve').hidden=!row.demo;
     }catch(error){token=null;setStatus(`Save rejected; refresh preview required: ${error.message}`);}

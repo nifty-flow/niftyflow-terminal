@@ -99,6 +99,14 @@ async function main(){
   assert(saved,'saved plan and observation must reappear after reload');
   assert.match(JSON.stringify(saved),/External manual setup/);
   if(!base){
+    const savedButton=second.nodes.manualOptionsHistory.children.find(c=>c.tag==='article').children[0];
+    await savedButton.fire('click');
+    assert(JSON.stringify(second.nodes.manualOptionsCard).includes('Saved state:'));
+    await second.nodes.manualOptionsForm.fire('submit');
+    await wait(()=>second.nodes.manualOptionsStatus.textContent.startsWith('PREVIEW_READY'),'new preview');
+    await intervals.at(-1)();
+    await wait(()=>second.nodes.manualOptionsMonitorStatus.textContent.includes('current as of'),'preview refresh poll');
+    assert(!JSON.stringify(second.nodes.manualOptionsCard).includes('Saved state:'),'poll must preserve new preview');
     savedRows[0].state='FUTURES_TP1_OBSERVED';
     savedRows[0].events.push({kind:'FUTURES_TP1_OBSERVED',evidence:{ts_ms:demoNow+2000,note:'Observation only'}});
     second.nodes.manualOptionsPlanner.open=true;
