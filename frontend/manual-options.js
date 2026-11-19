@@ -21,7 +21,11 @@
   async function api(path,method='GET',body){
     const response=await fetch(path,{method,headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
     const data=await response.json();
-    if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:`HTTP ${response.status}`);
+    if(!response.ok){
+      const error=Error(typeof data.detail==='string'?data.detail:(data.detail?.message||`HTTP ${response.status}`));
+      error.refreshedPreview=data.detail?.refreshed_preview;
+      throw error;
+    }
     return data;
   }
   function setup(){return {
@@ -39,8 +43,8 @@
   function renderCandidate(parent,c,title){
     const box=el('article');box.appendChild(el('h3',`${title}: ${fmt(c.symbol)} · ${fmt(c.expiry)} · ${fmt(c.strike)} ${fmt(c.type)}`));
     line(box,`Contract ${fmt(c.security_id)} · lot ${fmt(c.lot_size)} · tick ₹${fmt(c.tick_size)} · metadata ${fmt(c.metadata_ref)}`);
-    line(box,`Bid ₹${fmt(c.bid)} / Ask ₹${fmt(c.ask)} · quote age ${fmt(c.quote_age_ms)} ms · quote timestamp ${fmt(c.quote_ts_ms)} · top quantity ${fmt(c.bid_qty)}/${fmt(c.ask_qty)}`);
-    line(box,`Delta ${fmt(c.delta)} · IV ${fmt(c.iv)} · gamma ${fmt(c.gamma)} · theta ${fmt(c.theta)} · vega ${fmt(c.vega)} · OI ${fmt(c.oi)}`);
+    line(box,`Bid ₹${fmt(c.bid)} / Ask ₹${fmt(c.ask)} · quote receive age ${fmt(c.quote_age_ms)} ms · collector receive time ${fmt(c.quote_ts_ms)} · source ${fmt(c.quote_source)} · generation ${fmt(c.source_generation)} · top quantity ${fmt(c.bid_qty)}/${fmt(c.ask_qty)}`);
+    line(box,`Delta ${fmt(c.delta)} · IV ${fmt(c.iv)} · gamma ${fmt(c.gamma)} · theta ${fmt(c.theta)} · vega ${fmt(c.vega)} · OI ${fmt(c.oi)} · chain model received ${fmt(c.chain_ts_ms)}`);
     if(c.entry_premium!=null){
       line(box,`Indicative premium now ₹${c.entry_premium} (current ask plus adverse entry slippage). Premium at the future futures trigger is UNKNOWN; no option fill is implied.`);
       line(box,`${c.lots} lot(s) · premium allocation/lot ₹${c.premium_per_lot} (total ₹${c.premium_allocation_total}). Maximum full-premium exposure/lot ₹${c.full_premium_risk_per_lot} (total ₹${c.risk_budget_total}). Sizing uses full-premium risk, not estimated stop-path loss.`);
@@ -116,7 +120,15 @@
     try{const row=await api('/api/manual-options/save','POST',{preview_token:token});token=null;selectedId=row.plan_id;parentId=null;cardView='saved';
       setStatus(`SAVED_PENDING · ${row.plan_id} · no order or fill`);await refreshHistory();
       document.getElementById('manualDemoObserve').hidden=!row.demo;
-    }catch(error){token=null;setStatus(`Save rejected; refresh preview required: ${error.message}`);}
+    }catch(error){
+      token=null;
+      if(error.refreshedPreview){
+        const fresh=error.refreshedPreview;
+        token=fresh.preview_token;cardView='preview';renderPreview(fresh);
+        saveButton.disabled=fresh.status!=='PREVIEW_READY';
+        setStatus(`${error.message}. ${fresh.status==='PREVIEW_READY'?'Review it, then click Save & Monitor again.':'Resolve the blocking evidence and generate a new preview.'} No plan was saved.`);
+      }else setStatus(`Save rejected; refresh preview required: ${error.message}`);
+    }
   });
   document.getElementById('manualCancel').addEventListener('click',async()=>{
     if(!selectedId){setStatus('Select a saved plan to cancel.');return;}

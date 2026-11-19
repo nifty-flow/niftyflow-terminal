@@ -9,6 +9,7 @@ const savedRows=[];
 const intervals=[];
 const onlineHandlers={};
 let historyUnavailable=false;
+let repriceAtSave=false, lastPreview=null;
 const demoNow=Date.parse('2026-11-19T10:00:00+05:30');
 function response(data){return {ok:true,async json(){return data;}};}
 async function fakeFetch(path,options={}){
@@ -24,11 +25,17 @@ async function fakeFetch(path,options={}){
       security_id:'900001',lot_size:50,tick_size:.05,metadata_ref:'SYNTHETIC',bid:148,ask:148.5,bid_qty:50,ask_qty:50,
       quote_ts_ms:demoNow,quote_age_ms:0,delta:.6,iv:14,entry_premium:148.55,lots:1,premium_per_lot:7427.5,
       full_premium_risk_per_lot:7427.5,scenarios:{sl:{low:120,high:135},tp1:{low:170,high:180}}};
-    return response({preview_token:'token',status:'PREVIEW_READY',source:'SYNTHETIC_DEMO_NEVER_LIVE',
+    lastPreview={preview_token:'token',status:'PREVIEW_READY',source:'SYNTHETIC_DEMO_NEVER_LIVE',
       submission_ts_ms:demoNow,setup:body.setup,selected,alternatives:[{...selected,symbol:'ALTERNATIVE'}],
-      candidates:[],reasons:[],assumptions:['fictional']});
+      candidates:[],reasons:[],assumptions:['fictional']};
+    return response(lastPreview);
   }
   if(path==='/api/manual-options/save'){
+    if(repriceAtSave){
+      repriceAtSave=false;
+      const refreshed={...lastPreview,preview_token:'fresh-token',selected:{...lastPreview.selected,ask:149,entry_premium:149.05}};
+      return {ok:false,status:409,async json(){return {detail:{message:'Review refreshed PREVIEW_READY preview',refreshed_preview:refreshed}};}};
+    }
     const row={plan_id:'a'.repeat(32),revision:1,status:'SAVED_PENDING',saved_at_ms:demoNow,demo:true,
       origin:'External manual setup — FYERS',submission_ts_ms:demoNow,
       setup:{direction:'LONG',futures_contract:{security_id:'61471',expiry:'2026-11-26'},
@@ -118,6 +125,20 @@ async function main(){
     historyUnavailable=false;
     await onlineHandlers.online();
     await wait(()=>second.nodes.manualOptionsMonitorStatus.textContent.includes('current as of'),'reconnect refresh');
+    const third=page();
+    await wait(()=>third.nodes.manualDemo.listeners.change,'third context');
+    third.nodes.manualDemo.checked=true;
+    await third.nodes.manualDemo.fire('change',{target:third.nodes.manualDemo});
+    await third.nodes.manualOptionsForm.fire('submit');
+    await wait(()=>third.nodes.manualSave.disabled===false,'third preview');
+    const count=savedRows.length;
+    repriceAtSave=true;
+    await third.nodes.manualSave.fire('click');
+    assert.equal(savedRows.length,count,'changed terms must not save without renewed click');
+    assert.equal(third.nodes.manualSave.disabled,false);
+    assert.match(third.nodes.manualOptionsStatus.textContent,/Review refreshed/);
+    await third.nodes.manualSave.fire('click');
+    assert.equal(savedRows.length,count+1);
   }
   process.stdout.write('PASS synthetic UI handlers: preview → alternatives/risk → save → observation → reload\n');
 }

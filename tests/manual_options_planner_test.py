@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from backend.manual_options_planner import IST, ManualPlanner, preview, validate_save_time, synthetic_demo_market, reviewed_options_cost_policy, planner_policy_file
+from backend.manual_options_planner import IST, ManualPlanner, SaveRefreshRequired, preview, validate_save_time, synthetic_demo_market, reviewed_options_cost_policy, planner_policy_file
 
 T = int(datetime(2026, 11, 19, 10, 0, tzinfo=IST).timestamp()*1000)
 
@@ -58,7 +58,8 @@ def test_contract_expiry_and_missed_entry():
 
 
 def test_quote_and_metadata_fail_closed():
-    for change in ({'quote_ts_ms':None},{'bid':150,'ask':149},{'delta':None},
+    for change in ({'quote_ts_ms':None},{'quote_source':None},{'chain_ts_ms':None},
+                   {'bid':150,'ask':149},{'delta':None},
                    {'metadata_ref':None},{'lot_size':None}):
         market=synthetic_demo_market(T)
         for option in market['options']:
@@ -72,33 +73,63 @@ def test_save_time_rechecks_market_and_preserves_preview():
     original=deepcopy(offered)
     checked=validate_save_time(offered,deepcopy(market),T)
     assert checked['status']=='PREVIEW_READY' and offered==original
+    renewed=synthetic_demo_market(T+1000)
+    accepted=validate_save_time(offered,renewed,T+1000)
+    assert accepted['checked_at_ms']==T+1000
+    assert accepted['selected']['quote_ts_ms']==T+1000
+    assert offered==original  # The original preview is never rewritten.
     moved=deepcopy(market);moved['futures']['price']=24511
-    with pytest.raises(ValueError,match='futures observation changed'):
+    with pytest.raises(SaveRefreshRequired,match='PREVIEW_READY') as changed:
         validate_save_time(offered,moved,T)
+    assert changed.value.refreshed_preview['market_refs']['futures']['price']==24511
     requoted=deepcopy(market)
     for option in requoted['options']:
         if option['security_id']==offered['selected']['security_id']:
             option['ask']+=option['tick_size']
-    with pytest.raises(ValueError,match='option quote, contract or selection changed'):
+    with pytest.raises(SaveRefreshRequired,match='PREVIEW_READY'):
         validate_save_time(offered,requoted,T)
+    reranked=deepcopy(market)
+    for option in reranked['options']:
+        if option['security_id']==offered['selected']['security_id']:
+            option['delta']=.69
+        elif option['type']=='CE' and option['strike']==24450:
+            option['delta']=.59
+    with pytest.raises(SaveRefreshRequired) as selection:
+        validate_save_time(offered,reranked,T)
+    assert selection.value.refreshed_preview['selected']['security_id']!=offered['selected']['security_id']
+    resized=deepcopy(market)
+    for option in resized['options']:
+        if option['type']=='CE':
+            option['bid']*=2;option['ask']*=2
+    with pytest.raises(SaveRefreshRequired) as budget:
+        validate_save_time(offered,resized,T)
+    assert budget.value.refreshed_preview['status'] in ('RISK_BUDGET_EXCEEDED','NO_SUITABLE_CONTRACT')
     crossed=deepcopy(market)
     for option in crossed['options']:
         if option['type']=='CE': option['bid']=option['ask']
-    with pytest.raises(ValueError,match='Refresh preview'):
+    with pytest.raises(SaveRefreshRequired,match='NO_SUITABLE_CONTRACT'):
         validate_save_time(offered,crossed,T)
     aged=deepcopy(market)
     aged['futures']['ts_ms']=aged['spot']['ts_ms']=T+3001
     with pytest.raises(ValueError,match='QUOTE_STALE_OR_UNTIMED'):
         validate_save_time(offered,aged,T+3001)
     past_entry=deepcopy(market);past_entry['futures']['price']=24520
-    with pytest.raises(ValueError,match='MISSED_ENTRY_REVIEW'):
+    with pytest.raises(SaveRefreshRequired,match='MISSED_ENTRY_REVIEW'):
         validate_save_time(offered,past_entry,T)
     wrong_contract=deepcopy(market);wrong_contract['futures_contract']['security_id']='00000'
-    with pytest.raises(ValueError,match='EXACT_FUTURES_CONTRACT_NOT_AUTHENTICATED'):
+    with pytest.raises(SaveRefreshRequired,match='EXACT_FUTURES_CONTRACT_NOT_AUTHENTICATED'):
         validate_save_time(offered,wrong_contract,T)
     wrong_price=deepcopy(market);wrong_price['futures']['security_id']='00000'
-    with pytest.raises(ValueError,match='FUTURES_PRICE_CONTRACT_IDENTITY_UNKNOWN_OR_MISMATCHED'):
+    with pytest.raises(SaveRefreshRequired,match='FUTURES_PRICE_CONTRACT_IDENTITY_UNKNOWN_OR_MISMATCHED'):
         validate_save_time(offered,wrong_price,T)
+    generation=deepcopy(market)
+    generation['futures']['source_generation']=2
+    with pytest.raises(ValueError,match='futures source generation changed'):
+        validate_save_time(offered,generation,T)
+    old_order=deepcopy(market)
+    old_order['spot']['ts_ms']=T-1
+    with pytest.raises(ValueError,match='spot observation order reversed'):
+        validate_save_time(offered,old_order,T)
 
 
 def test_spot_basis_costs_and_budget():

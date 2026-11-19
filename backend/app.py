@@ -40,7 +40,7 @@ from .signal_engine import SignalEngineV1, SignalConfig
 from .paper_signal_journal import PaperSignalJournal
 from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
-from .manual_options_planner import ManualPlanner, synthetic_demo_market, preview as manual_plan_preview, validate_save_time, reviewed_options_cost_policy, planner_policy_file
+from .manual_options_planner import ManualPlanner, SaveRefreshRequired, synthetic_demo_market, preview as manual_plan_preview, validate_save_time, reviewed_options_cost_policy, planner_policy_file
 from .analyst_level_trail import AnalystLevelTrail
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -287,6 +287,9 @@ manual_options = ManualPlanner(os.getenv('NIFTYFLOW_MANUAL_OPTIONS_ROOT') or
 manual_options_demo = os.getenv('NIFTYFLOW_MANUAL_OPTIONS_DEMO', '0') == '1'
 manual_market_lock = threading.RLock()
 manual_live_market = {'source': 'LIVE_UNVERIFIED', 'options': []}
+manual_option_quotes = {}
+manual_option_generation = None
+manual_market_generation = 0
 manual_previews = {}
 try:
     manual_cost_policy = {**planner_policy_file(os.getenv('NIFTYFLOW_MANUAL_OPTIONS_POLICY')),
@@ -391,8 +394,12 @@ def reset_local_state(reason: str) -> None:
     market = globals().get('manual_live_market')
     if planner is not None and market_lock is not None and market is not None:
         with market_lock:
+            globals()['manual_market_generation'] = globals().get('manual_market_generation', 0) + 1
             market.clear()
             market.update(source='LIVE_INTERRUPTED', options=[])
+            globals().get('manual_option_quotes', {}).clear()
+            globals()['manual_option_generation'] = None
+            globals().get('manual_previews', {}).clear()
         # Monitoring cannot bridge this interruption; no historical fill is inferred.
         planner.enqueue_future(None, 0, int(time.time()*1000), False)
 
@@ -624,7 +631,8 @@ def on_futures(response: dict[str, Any]) -> None:
         if sid and ts_manual is not None and price_manual is not None:
             with market_lock:
                 market['futures'] = {'price': price_manual, 'ts_ms': int(ts_manual),
-                                     'security_id': sid, 'source_ref': f'IPC:FUT:{ts_manual}'}
+                                     'security_id': sid, 'source_ref': f'IPC:FUT:{ts_manual}',
+                                     'source_generation':manual_market_generation}
             planner.enqueue_future(sid, price_manual, int(ts_manual), True, response.get('__local_ipc_ref'))
 
     payload = state.trade.apply(response)
@@ -731,7 +739,8 @@ def on_spot(response: dict[str, Any]) -> None:
     market = globals().get('manual_live_market')
     if ltp is not None and market_lock is not None and market is not None:
         with market_lock:
-            market['spot'] = {'price':ltp,'ts_ms':ts,'source_ref':f'IPC:SPOT:{ts}'}
+            market['spot'] = {'price':ltp,'ts_ms':ts,'source_ref':f'IPC:SPOT:{ts}',
+                              'source_generation':manual_market_generation}
 
     feature_engine.on_spot({"timestamp_ms": ts, "ltp": ltp})
     publish_market_state()
@@ -744,12 +753,59 @@ def on_spot(response: dict[str, Any]) -> None:
 
 
 def on_options(payload: dict[str, Any]) -> None:
-    # Local IPC optional metadata/chain snapshot only. Its individual quote
-    # timestamps are absent, so the planner must keep live pricing blocked.
+    # Only an individual Full packet's receive time may refresh a quote.
+    # Chain HTTP receipt time supplies model age, never quote age.
+    global manual_option_generation
     with manual_market_lock:
-        manual_live_market['options'] = payload.get('rows', [])
+        if payload.get('__local_stream') == 'option_quote':
+            generation = payload.get('source_generation')
+            if payload.get('quality') == 'BOUNDARY':
+                manual_option_generation = generation
+                manual_option_quotes.clear()
+                manual_live_market['options'] = [dict(row, quote_ts_ms=None, quote_source=None)
+                                                 for row in manual_live_market.get('options', [])]
+                manual_live_market['source'] = 'DHAN_CHAIN_OPTION_FULL_AWAITING_PACKET'
+                return
+            if manual_option_generation is None:
+                # A late terminal may miss the startup boundary while IPC bootstraps.
+                # Its first packet starts a fresh optional quote generation.
+                manual_option_generation = generation
+            elif generation != manual_option_generation:
+                return  # Missing generation boundary; no cross-reconnect quote.
+            sid = str(payload.get('security_id'))
+            rows = manual_live_market.get('options', [])
+            matching = [row for row in rows if str(row.get('security_id')) == sid and
+                        row.get('metadata_ref') == payload.get('metadata_ref')]
+            if payload.get('quality') != 'VALID':
+                manual_option_quotes.pop(sid, None)
+                manual_live_market['options'] = [dict(row, bid=None, ask=None, quote_ts_ms=None,
+                                                     quote_source=None) if row in matching else row for row in rows]
+                return
+            if not matching: return
+            quote = dict(bid=payload['bid'], ask=payload['ask'], bid_qty=payload['bid_qty'],
+                         ask_qty=payload['ask_qty'], quote_ts_ms=payload['__local_received_ts_ms'],
+                         quote_source='DHAN_FULL_PACKET_RECEIVE', quote_time_kind='COLLECTOR_PACKET_RECEIVE',
+                         source_generation=generation, source_ref=payload.get('__local_ipc_ref'))
+            manual_option_quotes[sid] = {'metadata_ref':payload['metadata_ref'],
+                                         'ipc_epoch':(payload.get('__local_ipc_ref') or {}).get('epoch'),
+                                         'quote':quote}
+            manual_live_market['options'] = [dict(row, **quote) if row in matching else row for row in rows]
+            manual_live_market['source'] = 'DHAN_CHAIN_PLUS_OPTION_FULL_RECEIVE'
+            return
+        if payload.get('__local_stream') != 'option_chain': return
+        epoch = (payload.get('__local_ipc_ref') or {}).get('epoch')
+        rows = []
+        for original in payload.get('rows', []):
+            row = dict(original)
+            cached = manual_option_quotes.get(str(row.get('security_id')))
+            if (cached and epoch is not None and cached['ipc_epoch'] == epoch and
+                    cached['metadata_ref'] == row.get('metadata_ref')):
+                row.update(cached['quote'])
+            rows.append(row)
+        manual_live_market['options'] = rows
         manual_live_market['chain_snapshot_id'] = f"IPC:CHAIN:{payload.get('__local_received_ts_ms')}"
-        manual_live_market['source'] = 'DHAN_CHAIN_SNAPSHOT_NOT_EXECUTABLE'
+        manual_live_market['source'] = ('DHAN_CHAIN_PLUS_OPTION_FULL_RECEIVE' if any(row.get('quote_ts_ms') for row in rows)
+                                        else 'DHAN_CHAIN_SNAPSHOT_NOT_EXECUTABLE')
         manual_live_market['provenance'] = payload.get('provenance')
         manual_live_market['futures_contract'] = payload.get('futures_contract')
 
@@ -915,7 +971,7 @@ async def manual_options_context():
             'live_contract':live.get('futures_contract'),
             'live_source':live.get('source'),
             'live_chain_rows':len(live.get('options') or []),
-            'live_quote_limitation':'Chain HTTP snapshots have no per-option quote timestamp; live executable estimates remain BLOCKED_DATA until a separately verified selected-option quote source exists.'}
+            'live_quote_limitation':'Chain HTTP time is not an option quote time. Optional selected-option Full packets use collector receive time, not exchange quote time; live estimates require fresh validated packets, current chain model inputs and unchanged generation.'}
 
 
 @app.post('/api/manual-options/preview')
@@ -929,11 +985,16 @@ async def manual_options_preview(body: dict[str, Any]):
     try:
         row = await asyncio.to_thread(manual_plan_preview, body.get('setup') or {}, market, now_ms, manual_cost_policy)
     except ValueError as exc: raise HTTPException(422, str(exc)) from None
+    token = _remember_manual_preview(row, demo)
+    return {'preview_token': token, **row}
+
+
+def _remember_manual_preview(row, demo):
     token = uuid.uuid4().hex
     with manual_market_lock:
         if len(manual_previews) > 128: manual_previews.clear()
         manual_previews[token] = (row, time.monotonic(), demo)
-    return {'preview_token': token, **row}
+    return token
 
 
 @app.post('/api/manual-options/save')
@@ -949,6 +1010,11 @@ async def manual_options_save(body: dict[str, Any]):
         market = synthetic_demo_market(now_ms) if demo else dict(manual_live_market)
     try:
         save_evidence = await asyncio.to_thread(validate_save_time, row, market, now_ms, manual_cost_policy)
+    except SaveRefreshRequired as exc:
+        refreshed = exc.refreshed_preview
+        new_token = _remember_manual_preview(refreshed, demo)
+        raise HTTPException(409, {'message':str(exc),
+                                  'refreshed_preview':{'preview_token':new_token, **refreshed}}) from None
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     frozen = {**row, 'save_time_evidence':save_evidence,

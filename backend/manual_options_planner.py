@@ -140,7 +140,8 @@ def _scenario(option, spot, future, level, hold_minutes, policy):
 
 
 DEFAULT_POLICY = {'version': POLICY, 'max_option_quote_age_ms': 3000,
-                  'max_underlying_age_ms': 2500, 'max_spread_pct': 0.05,
+                  'max_underlying_age_ms': 2500, 'max_chain_model_age_ms': 30000,
+                  'max_spread_pct': 0.05,
                   'min_abs_delta': .50, 'max_abs_delta': .70,
                   'target_abs_delta': .60,
                   'max_atm_steps': 3, 'min_bid_qty': 1, 'min_ask_qty': 1,
@@ -222,7 +223,7 @@ def preview(raw, market, now_ms, policy=None):
     step = min((b-a for a,b in zip(strikes,strikes[1:])), default=50)
     eligible = []
     for o in sorted(pool, key=lambda x: (float(x.get('strike') or 0), str(x.get('security_id')))):
-        candidate = {k: o.get(k) for k in ('symbol','security_id','segment','underlying','expiry','strike','type','bid','ask','bid_qty','ask_qty','delta','iv','gamma','theta','vega','oi','volume','lot_size','tick_size','quote_ts_ms','metadata_ref')}
+        candidate = {k: o.get(k) for k in ('symbol','security_id','segment','underlying','expiry','strike','type','bid','ask','bid_qty','ask_qty','delta','iv','gamma','theta','vega','oi','volume','lot_size','tick_size','quote_ts_ms','quote_source','quote_time_kind','source_generation','source_ref','chain_ts_ms','metadata_ref')}
         candidate['quote_age_ms'] = now_ms-o['quote_ts_ms'] if isinstance(o.get('quote_ts_ms'),int) else None
         reasons = []
         try:
@@ -237,6 +238,17 @@ def preview(raw, market, now_ms, policy=None):
             if (ask-bid)/ask > policy['max_spread_pct']: reasons.append('SPREAD_TOO_WIDE')
             if int(o.get('bid_qty') or 0) < policy['min_bid_qty'] or int(o.get('ask_qty') or 0) < policy['min_ask_qty']: reasons.append('INSUFFICIENT_TOP_QUANTITY')
             if not isinstance(o.get('quote_ts_ms'), int) or not 0 <= now_ms-o['quote_ts_ms'] <= policy['max_option_quote_age_ms']: reasons.append('QUOTE_STALE_OR_UNTIMED')
+            if o.get('quote_source') not in ('DHAN_FULL_PACKET_RECEIVE', 'SYNTHETIC_DEMO'):
+                reasons.append('OPTION_QUOTE_SOURCE_UNVERIFIED')
+            if o.get('quote_source') == 'DHAN_FULL_PACKET_RECEIVE' and (
+                    o.get('quote_time_kind') != 'COLLECTOR_PACKET_RECEIVE' or
+                    not isinstance(o.get('source_generation'), int) or
+                    not isinstance(o.get('source_ref'), dict) or
+                    not o['source_ref'].get('epoch') or
+                    not isinstance(o['source_ref'].get('sequence'), int)):
+                reasons.append('OPTION_QUOTE_LINEAGE_UNVERIFIED')
+            if not isinstance(o.get('chain_ts_ms'), int) or not 0 <= now_ms-o['chain_ts_ms'] <= policy['max_chain_model_age_ms']:
+                reasons.append('CHAIN_MODEL_STALE_OR_UNTIMED')
             delta, iv = _number(abs(float(o.get('delta'))), 'delta'), _number(o.get('iv'), 'iv')
             if not policy['min_abs_delta'] <= delta <= policy['max_abs_delta']: reasons.append('DELTA_OUTSIDE_HYPOTHESIS_RANGE')
             if atm is None or abs(o['strike']-atm) > policy['max_atm_steps']*step: reasons.append('OUTSIDE_ATM_BAND')
@@ -271,7 +283,10 @@ def preview(raw, market, now_ms, policy=None):
     if not eligible:
         if any('RISK_BUDGET_EXCEEDED' in c['reasons'] for c in result['candidates']):
             result['status'] = 'RISK_BUDGET_EXCEEDED'
-        elif any(set(c['reasons']) & {'QUOTE_STALE_OR_UNTIMED','REQUIRED_QUOTE_GREEKS_OR_METADATA_MISSING','CONTRACT_METADATA_UNVERIFIED'}
+        elif any(set(c['reasons']) & {'QUOTE_STALE_OR_UNTIMED','OPTION_QUOTE_SOURCE_UNVERIFIED',
+                                    'OPTION_QUOTE_LINEAGE_UNVERIFIED',
+                                    'CHAIN_MODEL_STALE_OR_UNTIMED',
+                                    'REQUIRED_QUOTE_GREEKS_OR_METADATA_MISSING','CONTRACT_METADATA_UNVERIFIED'}
                  for c in result['candidates']):
             result['status'] = 'BLOCKED_DATA'
         else:
@@ -288,29 +303,44 @@ def preview(raw, market, now_ms, policy=None):
     return result
 
 
-def validate_save_time(preview_row, market, now_ms, policy=None):
-    """Recheck an offered preview against a new, independently timestamped snapshot.
+class SaveRefreshRequired(ValueError):
+    """Show new terms or a newly blocked state; never silently arm either."""
+    def __init__(self, refreshed_preview):
+        reasons = ', '.join(refreshed_preview.get('reasons', []))
+        super().__init__(f"Save rejected; review refreshed {refreshed_preview['status']} preview: {reasons}")
+        self.refreshed_preview = refreshed_preview
 
-    A changed quote or underlying needs a new preview so the displayed sizing
-    and scenario estimates cannot be silently armed from older evidence.
-    """
+
+def validate_save_time(preview_row, market, now_ms, policy=None):
+    """Allow newer equivalent evidence; require consent for changed terms."""
     current = preview(preview_row['setup'], market, now_ms, policy)
     if current['status'] != 'PREVIEW_READY':
-        raise ValueError(f"Refresh preview before saving: {current['status']} ({', '.join(current['reasons'])})")
-    old = preview_row['selected']
-    new = current['selected']
-    keys = ('security_id', 'expiry', 'strike', 'type', 'bid', 'ask',
-            'bid_qty', 'ask_qty', 'quote_ts_ms', 'metadata_ref', 'lot_size',
-            'tick_size', 'delta', 'iv')
-    if any(old.get(key) != new.get(key) for key in keys):
-        raise ValueError('Refresh preview before saving: option quote, contract or selection changed')
+        raise SaveRefreshRequired(current)
+    if preview_row.get('source') != current.get('source'):
+        raise ValueError('Refresh preview before saving: market source changed')
     for stream in ('futures', 'spot'):
         before = (preview_row.get('market_refs') or {}).get(stream) or {}
         after = (current.get('market_refs') or {}).get(stream) or {}
-        if before != after:
-            raise ValueError(f'Refresh preview before saving: {stream} observation changed')
+        if after.get('ts_ms', -1) < before.get('ts_ms', -1):
+            raise ValueError(f'Refresh preview before saving: {stream} observation order reversed')
+        if before.get('source_generation') != after.get('source_generation'):
+            raise ValueError(f'Refresh preview before saving: {stream} source generation changed')
+    old = preview_row['selected']
+    new = current['selected']
+    if new.get('quote_ts_ms', -1) < old.get('quote_ts_ms', -1):
+        raise ValueError('Refresh preview before saving: option quote observation order reversed')
+    if old.get('source_generation') != new.get('source_generation'):
+        raise ValueError('Refresh preview before saving: option source generation changed')
     if preview_row.get('policy') != current.get('policy'):
         raise ValueError('Refresh preview before saving: pricing or cost policy changed')
+    economic = lambda candidate: {key:value for key,value in candidate.items()
+                                   if key not in ('quote_ts_ms','quote_age_ms','chain_ts_ms','source_ref')}
+    old_refs = preview_row.get('market_refs') or {}
+    new_refs = current.get('market_refs') or {}
+    if (economic(old) != economic(new) or
+        any((old_refs.get(stream) or {}).get('price') != (new_refs.get(stream) or {}).get('price')
+            for stream in ('futures','spot'))):
+        raise SaveRefreshRequired(current)
     return {'checked_at_ms': now_ms, 'status': current['status'],
             'market_refs': current['market_refs'], 'selected': current['selected'],
             'source': current['source']}
@@ -494,13 +524,15 @@ def synthetic_demo_market(now_ms):
         options.append(dict(symbol=f'NIFTY-DEMO-{expiry}-{strike}-CE',security_id=sid,segment=2,underlying='NIFTY',
             expiry=expiry,strike=strike,type='CE',lot_size=50,tick_size=.05,
             metadata_ref='SYNTHETIC_FIXTURE_ONLY',bid=bid,ask=ask,bid_qty=100,ask_qty=100,
-            delta=delta,gamma=.001,theta=-10,vega=12,iv=14.0,oi=100000,volume=10000,quote_ts_ms=now_ms))
+            delta=delta,gamma=.001,theta=-10,vega=12,iv=14.0,oi=100000,volume=10000,
+            quote_ts_ms=now_ms,quote_source='SYNTHETIC_DEMO',chain_ts_ms=now_ms))
     for strike, delta, bid, ask, sid in ((24500,-.57,138.0,138.5,'900002'),
                                          (24550,-.64,170.0,170.5,'900004')):
         options.append(dict(symbol=f'NIFTY-DEMO-{expiry}-{strike}-PE',security_id=sid,segment=2,underlying='NIFTY',
             expiry=expiry,strike=strike,type='PE',lot_size=50,tick_size=.05,
             metadata_ref='SYNTHETIC_FIXTURE_ONLY',bid=bid,ask=ask,bid_qty=100,ask_qty=100,
-            delta=delta,gamma=.001,theta=-10,vega=12,iv=14.0,oi=100000,volume=10000,quote_ts_ms=now_ms))
+            delta=delta,gamma=.001,theta=-10,vega=12,iv=14.0,oi=100000,volume=10000,
+            quote_ts_ms=now_ms,quote_source='SYNTHETIC_DEMO',chain_ts_ms=now_ms))
     return {'source':'SYNTHETIC_DEMO_NEVER_LIVE','futures_contract':base,
             'futures':{'price':24510.0,'ts_ms':now_ms,'security_id':'61471','source_ref':'DEMO:FUT:1'},
             'spot':{'price':24505.0,'ts_ms':now_ms,'source_ref':'DEMO:SPOT:1'},

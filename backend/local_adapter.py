@@ -62,7 +62,13 @@ class LocalAdapter:
         elif stream == 'spot':
             self.on_spot({**payload, '__local_received_ts_ms': ts})
         elif stream == 'option_chain' and self.on_options is not None:
-            self.on_options({**payload, '__local_received_ts_ms': ts})
+            self.on_options({**payload, '__local_received_ts_ms': ts,
+                             '__local_stream':'option_chain',
+                             '__local_ipc_ref':{'epoch':event.get('epoch'),'sequence':event.get('sequence')}})
+        elif stream == 'option_quote' and self.on_options is not None:
+            self.on_options({**payload, '__local_received_ts_ms': ts,
+                             '__local_stream':'option_quote',
+                             '__local_ipc_ref':{'epoch':event.get('epoch'),'sequence':event.get('sequence')}})
 
     def start(self): self.subscriber.start()
     def stop(self): self.subscriber.stop()
