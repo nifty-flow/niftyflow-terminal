@@ -4,7 +4,37 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
-const base=process.env.MANUAL_OPTIONS_TEST_URL||'http://127.0.0.1:8877';
+const base=process.env.MANUAL_OPTIONS_TEST_URL;
+const savedRows=[];
+const demoNow=Date.parse('2026-11-19T10:00:00+05:30');
+function response(data){return {ok:true,async json(){return data;}};}
+async function fakeFetch(path,options={}){
+  if(path==='/api/manual-options/context')return response({demo_available:true,demo_now_ms:demoNow,
+    demo_contract:{underlying:'NIFTY',segment:2,security_id:'61471',expiry:'2026-11-26'},
+    live_source:'UNAVAILABLE',live_chain_rows:0,live_quote_limitation:'No live quote'});
+  if(path==='/api/manual-options/plans')return response({plans:savedRows});
+  if(path==='/api/manual-options/preview'){
+    const body=JSON.parse(options.body),selected={symbol:'NIFTY-DEMO-CE',expiry:'2026-11-26',strike:24500,type:'CE',
+      security_id:'900001',lot_size:50,tick_size:.05,metadata_ref:'SYNTHETIC',bid:148,ask:148.5,bid_qty:50,ask_qty:50,
+      quote_ts_ms:demoNow,quote_age_ms:0,delta:.6,iv:14,entry_premium:148.55,lots:1,premium_per_lot:7427.5,
+      full_premium_risk_per_lot:7427.5,scenarios:{sl:{low:120,high:135},tp1:{low:170,high:180}}};
+    return response({preview_token:'token',status:'PREVIEW_READY',source:'SYNTHETIC_DEMO_NEVER_LIVE',
+      submission_ts_ms:demoNow,setup:body.setup,selected,alternatives:[{...selected,symbol:'ALTERNATIVE'}],
+      candidates:[],reasons:[],assumptions:['fictional']});
+  }
+  if(path==='/api/manual-options/save'){
+    const row={plan_id:'a'.repeat(32),revision:1,status:'SAVED_PENDING',saved_at_ms:demoNow,demo:true,
+      origin:'External manual setup — FYERS',submission_ts_ms:demoNow,
+      setup:{direction:'LONG',futures_contract:{security_id:'61471',expiry:'2026-11-26'},
+        external_contract:{symbol:'NIFTY-DEMO-FUT',expiry:'2026-11-26'},entry:24520,sl:24480,tp1:24580}};
+    savedRows.push({original:row,events:[],state:'SAVED_PENDING'});return response(row);
+  }
+  if(path==='/api/manual-options/demo/observe'){
+    savedRows[0].state='ENTRY_TRIGGER_OBSERVED';savedRows[0].events.push({kind:'ENTRY_TRIGGER_OBSERVED',
+      evidence:{ts_ms:demoNow+1000,note:'Observation only'}});return response({plans:savedRows});
+  }
+  throw Error('Unexpected API path '+path);
+}
 const html=fs.readFileSync('frontend/index.html','utf8');
 for(const id of ['manualOptionsPlanner','manualOptionsForm','manualSave','manualCancel','manualHistory','manualDemoAdvance'])
   assert(html.includes(`id="${id}"`));
@@ -34,7 +64,7 @@ function page(){
   nodes.manualOptionsForm.elements={namedItem(name){return elements[name]||null;}};
   const document={getElementById(id){return nodes[id]||null;},createElement(tag){return new Node(tag);}};
   vm.runInNewContext(fs.readFileSync('frontend/manual-options.js','utf8'),
-    {document,fetch:(path,opts)=>fetch(new URL(path,base),opts),Date,Intl,JSON,Object,String,Error});
+    {document,fetch:(path,opts)=>base?fetch(new URL(path,base),opts):fakeFetch(path,opts),Date,Intl,JSON,Object,String,Error});
   return {nodes,elements};
 }
 const wait=async(fn,label)=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,30));}throw Error('Timed out: '+label);};
