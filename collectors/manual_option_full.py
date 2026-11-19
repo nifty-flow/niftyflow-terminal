@@ -5,8 +5,26 @@ The raw v2 Full header and first five-level depth row are checked before IPC.
 """
 import math
 import struct
+from decimal import Decimal
 
 MAX_OPTION_FULL = 16
+
+
+def _wire_tick_price(price, tick):
+    """Accept only a tick whose float32 wire encoding explains the raw price.
+
+    A half float32 ULP covers decimal tick rounding on the wire. The quarter-
+    tick ceiling fails closed when float32 precision cannot distinguish ticks.
+    """
+    count = round(price / tick)
+    grid = float(Decimal(str(tick)) * count)
+    bits = struct.unpack('<I', struct.pack('<f', price))[0]
+    previous = struct.unpack('<f', struct.pack('<I', bits - 1))[0]
+    following = struct.unpack('<f', struct.pack('<I', bits + 1))[0]
+    wire_half_ulp = max(price - previous, following - price) / 2
+    if wire_half_ulp >= tick / 4 or abs(price - grid) > wire_half_ulp + 1e-12:
+        return None
+    return grid
 
 
 def desired_option_ids(rows, contracts):
@@ -48,7 +66,11 @@ def full_option_payload(response, received_ms, metadata, generation):
             or not math.isfinite(bid) or not math.isfinite(ask)
             or bid <= 0 or ask <= bid or bid_qty <= 0 or ask_qty <= 0):
         return {**base, 'reason':'INVALID_TOP_OF_BOOK'}
-    if abs(bid/tick-round(bid/tick)) > 1e-4 or abs(ask/tick-round(ask/tick)) > 1e-4:
+    normalized_bid = _wire_tick_price(bid, tick)
+    normalized_ask = _wire_tick_price(ask, tick)
+    if normalized_bid is None or normalized_ask is None:
         return {**base, 'reason':'OFF_TICK_TOP_OF_BOOK'}
-    return {**base, 'quality':'VALID', 'bid':round(bid, 4), 'ask':round(ask, 4),
+    if normalized_ask <= normalized_bid:
+        return {**base, 'reason':'INVALID_TOP_OF_BOOK'}
+    return {**base, 'quality':'VALID', 'bid':normalized_bid, 'ask':normalized_ask,
             'bid_qty':bid_qty, 'ask_qty':ask_qty, 'quote_receive_ts_ms':received_ms}
