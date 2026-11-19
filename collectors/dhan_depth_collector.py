@@ -1078,7 +1078,7 @@ def resolve_market_instruments():
     prepare_instrument_provenance(dataframe)
     global MANUAL_FUTURES_CONTRACT
     MANUAL_FUTURES_CONTRACT = None
-    if MANUAL_OPTIONS_IPC_ENABLED and INSTRUMENT_PROVENANCE.get('status') == 'VERIFIED':
+    if globals().get('MANUAL_OPTIONS_IPC_ENABLED', False) and INSTRUMENT_PROVENANCE.get('status') == 'VERIFIED':
         checked = review_provenance(MARKET_DIRS['NIFTY']['root'], INSTRUMENT_PROVENANCE,
             now_ist().date().isoformat(), str(MARKETS['NIFTY']['futures_security_id']))
         if checked['status'] == 'VERIFIED':
@@ -1089,7 +1089,7 @@ def resolve_market_instruments():
     # Read the already downloaded master once at initialization. No extra
     # request or callback I/O; incomplete option rows remain unavailable.
     global OPTION_CONTRACTS
-    OPTION_CONTRACTS = resolve_manual_option_contracts(dataframe, INSTRUMENT_PROVENANCE) if MANUAL_OPTIONS_IPC_ENABLED else {}
+    OPTION_CONTRACTS = resolve_manual_option_contracts(dataframe, INSTRUMENT_PROVENANCE) if globals().get('MANUAL_OPTIONS_IPC_ENABLED', False) else {}
 
     logger.info(
         "Active instruments: %s",
@@ -4001,7 +4001,7 @@ def option_collector():
                         rows,
                         f"options_{market.lower()}",
                     )
-                    if market == 'NIFTY' and MANUAL_OPTIONS_IPC_ENABLED:
+                    if market == 'NIFTY' and globals().get('MANUAL_OPTIONS_IPC_ENABLED', False):
                         # Explicitly opt-in; a chain HTTP response has no per-option
                         # exchange quote timestamp. Keep quote_ts_ms absent so the
                         # planner cannot present it as a fresh executable quote.
