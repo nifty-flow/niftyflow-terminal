@@ -30,4 +30,12 @@ Originals and subsequent events live under `NIFTYFLOW_MANUAL_OPTIONS_ROOT` (defa
 
 ## Limits
 
+## Save boundary and monitoring
+
+Save & Monitor rechecks the exact contract, validity, futures entry and stop conditions, fresh futures/spot and option quotes, spread, metadata, ranking and sizing. A changed underlying or selected quote, stale/missing quote, crossed market or newly passed entry requires a fresh preview. The immutable original retains the original preview and a distinct `save_time_evidence` snapshot. The open planner polls saved lifecycle records every five seconds and labels failed or disconnected monitoring STALE. Reconnect fetches fresh state. The card labels the ask-based figure **Indicative premium now**; premium at the later futures trigger is unknown. It separates estimated stop-path loss, premium allocation and maximum full-premium exposure. Sizing uses full-premium risk.
+
+## Selected-option quote capability
+
+The installed Dhan SDK decodes `MarketFeed.Quote` as LTP/LTT/volume without bid/ask. `MarketFeed.Full` decodes five bid/ask levels, but the existing unified acquisition owner subscribes Full only for NIFTY futures and Ticker for the index. It does not subscribe to selected NIFTY option Full packets. LTT is a last-trade timestamp, not a quote timestamp. The periodic option-chain HTTP receipt time cannot be substituted for an individual option quote timestamp. A separately reviewed source-only extension would need a bounded selected-option Full subscription **inside the existing owner**, authenticated daily option contract metadata, packet receive time, source generation/ordering, bid/ask and sizes, and continuity over the existing IPC. Subscription capacity and source behavior must be verified before activation. Until then live estimates remain `BLOCKED_DATA`; the fictional demo is the only end-to-end pricing path.
+
 The live quote and contract path requires separate source validation before live paper options estimates. Source freshness, spread, and the model stress values above are illustrative defaults, not validated strategy thresholds. Existing Issue #35 and DPQ qualification gates are unchanged. A demo preview demonstrates software behavior only.

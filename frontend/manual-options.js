@@ -6,10 +6,11 @@
   const panel=document.getElementById('manualOptionsPlanner');
   document.getElementById('manualOptionsNav')?.addEventListener('click',()=>{panel.open=true;});
   const status=document.getElementById('manualOptionsStatus');
+  const monitorStatus=document.getElementById('manualOptionsMonitorStatus');
   const card=document.getElementById('manualOptionsCard');
   const history=document.getElementById('manualOptionsHistory');
   const saveButton=document.getElementById('manualSave');
-  let token=null, selectedId=null, parentId=null, demoClock=null, demoSequence=0;
+  let token=null, selectedId=null, parentId=null, demoClock=null, demoSequence=0, lastMonitorAt=0, polling=false;
   const el=(tag,value,cls)=>{const node=document.createElement(tag);if(value!=null)node.textContent=String(value);if(cls)node.className=cls;return node;};
   const line=(parent,value)=>parent.appendChild(el('p',value));
   const fmt=(v)=>v==null?'UNKNOWN':String(v);
@@ -41,8 +42,9 @@
     line(box,`Bid ₹${fmt(c.bid)} / Ask ₹${fmt(c.ask)} · quote age ${fmt(c.quote_age_ms)} ms · quote timestamp ${fmt(c.quote_ts_ms)} · top quantity ${fmt(c.bid_qty)}/${fmt(c.ask_qty)}`);
     line(box,`Delta ${fmt(c.delta)} · IV ${fmt(c.iv)} · gamma ${fmt(c.gamma)} · theta ${fmt(c.theta)} · vega ${fmt(c.vega)} · OI ${fmt(c.oi)}`);
     if(c.entry_premium!=null){
-      line(box,`Indicative buy ₹${c.entry_premium}; ${c.lots} lot(s); premium allocation/lot ₹${c.premium_per_lot} (total ₹${c.premium_allocation_total}); conservative full-premium risk/lot ₹${c.full_premium_risk_per_lot} (total ₹${c.risk_budget_total})`);
-      line(box,`Stop-path gross loss/lot ₹${c.stop_path_loss_per_lot_gross}; TP1 gross reward/lot ₹${c.tp1_reward_per_lot_gross}; TP2 gross reward/lot ${fmt(c.tp2_reward_per_lot_gross)}; gross TP1 R ${fmt(c.gross_r_tp1)}; net TP1 reward/R ${fmt(c.tp1_reward_per_lot_net)}/${fmt(c.net_r_tp1)}`);
+      line(box,`Indicative premium now ₹${c.entry_premium} (current ask plus adverse entry slippage). Premium at the future futures trigger is UNKNOWN; no option fill is implied.`);
+      line(box,`${c.lots} lot(s) · premium allocation/lot ₹${c.premium_per_lot} (total ₹${c.premium_allocation_total}). Maximum full-premium exposure/lot ₹${c.full_premium_risk_per_lot} (total ₹${c.risk_budget_total}). Sizing uses full-premium risk, not estimated stop-path loss.`);
+      line(box,`Estimated stop-path gross loss/lot ₹${c.stop_path_loss_per_lot_gross}; TP1 gross reward/lot ₹${c.tp1_reward_per_lot_gross}; TP2 gross reward/lot ${fmt(c.tp2_reward_per_lot_gross)}; gross TP1 R ${fmt(c.gross_r_tp1)}; net TP1 reward/R ${fmt(c.tp1_reward_per_lot_net)}/${fmt(c.net_r_tp1)}`);
       for(const [name,range] of Object.entries(c.scenarios||{}))line(box,`${name.toUpperCase()} estimated liquidation premium range ₹${range.low}–₹${range.high}; not a guaranteed exit`);
     }
     if(c.reasons?.length)line(box,`Rejected: ${c.reasons.join(', ')}`);
@@ -86,8 +88,22 @@
       for(const event of item.events)line(box,`${event.kind} · ${event.evidence.ts_ms?ist(event.evidence.ts_ms)+' IST':''} · ${event.evidence.reason||event.evidence.note||''}`);
       history.appendChild(box);
     }
+    if(selectedId){
+      const selected=rows.find(item=>item.original.plan_id===selectedId);
+      if(selected){renderPreview(selected.original);line(card,`Saved state: ${selected.state}; events: ${selected.events.length}. Entry observed is not an option purchase.`);}
+    }
   }
-  async function refreshHistory(){const data=await api('/api/manual-options/plans');renderHistory(data.plans||[]);}
+  async function refreshHistory(){
+    const data=await api('/api/manual-options/plans');renderHistory(data.plans||[]);
+    lastMonitorAt=Date.now();monitorStatus.textContent=`Saved-plan monitoring current as of ${ist(lastMonitorAt)} IST · observations only, no fills`;
+  }
+  async function pollHistory(){
+    if(polling)return;
+    polling=true;
+    try{await refreshHistory();}
+    catch(error){monitorStatus.textContent=`Saved-plan monitoring STALE: ${error.message}. Reconnect and refresh before relying on lifecycle state.`;}
+    finally{polling=false;}
+  }
   form.addEventListener('input',()=>{token=null;saveButton.disabled=true;});
   form.addEventListener('submit',async(event)=>{
     event.preventDefault();token=null;saveButton.disabled=true;setStatus('Generating paper preview…');
@@ -100,14 +116,14 @@
     try{const row=await api('/api/manual-options/save','POST',{preview_token:token});token=null;selectedId=row.plan_id;parentId=null;
       setStatus(`SAVED_PENDING · ${row.plan_id} · no order or fill`);await refreshHistory();
       document.getElementById('manualDemoObserve').hidden=!row.demo;
-    }catch(error){setStatus(`Save failed: ${error.message}`);}
+    }catch(error){token=null;setStatus(`Save rejected; refresh preview required: ${error.message}`);}
   });
   document.getElementById('manualCancel').addEventListener('click',async()=>{
     if(!selectedId){setStatus('Select a saved plan to cancel.');return;}
     try{await api(`/api/manual-options/${selectedId}/cancel`,'POST',{});setStatus('CANCELLED · '+selectedId);await refreshHistory();}
     catch(error){setStatus(`Cancel failed: ${error.message}`);}
   });
-  document.getElementById('manualHistory').addEventListener('click',()=>refreshHistory().catch(e=>setStatus(e.message)));
+  document.getElementById('manualHistory').addEventListener('click',pollHistory);
   document.getElementById('manualDemoAdvance').addEventListener('click',async()=>{
     if(!selectedId)return;demoSequence++;
     try{await api('/api/manual-options/demo/observe','POST',{futures_price:document.getElementById('manualDemoPrice').value,ts_ms:demoClock+demoSequence*1000});
@@ -132,6 +148,15 @@
     }
     if(!formValue('setup_at'))form.elements.namedItem('setup_at').value=ist(Date.now());
     if(!formValue('valid_until'))form.elements.namedItem('valid_until').value=ist(Date.now()+30*60000);
-    return refreshHistory();
+    return pollHistory();
   }).catch(error=>setStatus(`Planner context unavailable: ${error.message}`));
+  setInterval(()=>{
+    if(lastMonitorAt && Date.now()-lastMonitorAt>10000)
+      monitorStatus.textContent='Saved-plan monitoring STALE: no recent successful update. Refresh before relying on lifecycle state.';
+    if(panel.open)pollHistory();
+  },5000);
+  if(typeof window!=='undefined'){
+    window.addEventListener('online',pollHistory);
+    window.addEventListener('offline',()=>{monitorStatus.textContent='Saved-plan monitoring STALE: browser disconnected.';});
+  }
 })();

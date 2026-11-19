@@ -6,13 +6,19 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const base=process.env.MANUAL_OPTIONS_TEST_URL;
 const savedRows=[];
+const intervals=[];
+const onlineHandlers={};
+let historyUnavailable=false;
 const demoNow=Date.parse('2026-11-19T10:00:00+05:30');
 function response(data){return {ok:true,async json(){return data;}};}
 async function fakeFetch(path,options={}){
   if(path==='/api/manual-options/context')return response({demo_available:true,demo_now_ms:demoNow,
     demo_contract:{underlying:'NIFTY',segment:2,security_id:'61471',expiry:'2026-11-26'},
     live_source:'UNAVAILABLE',live_chain_rows:0,live_quote_limitation:'No live quote'});
-  if(path==='/api/manual-options/plans')return response({plans:savedRows});
+  if(path==='/api/manual-options/plans'){
+    if(historyUnavailable)throw Error('network disconnected');
+    return response({plans:savedRows});
+  }
   if(path==='/api/manual-options/preview'){
     const body=JSON.parse(options.body),selected={symbol:'NIFTY-DEMO-CE',expiry:'2026-11-26',strike:24500,type:'CE',
       security_id:'900001',lot_size:50,tick_size:.05,metadata_ref:'SYNTHETIC',bid:148,ask:148.5,bid_qty:50,ask_qty:50,
@@ -57,14 +63,16 @@ function page(){
     direction:Object.assign(elements.direction,{value:'LONG'}),max_hold_minutes:Object.assign(elements.max_hold_minutes,{value:'15'}),
     max_rupee_risk:Object.assign(elements.max_rupee_risk,{value:'10000'}),max_premium_allocation:Object.assign(elements.max_premium_allocation,{value:'15000'}),
     max_lots:Object.assign(elements.max_lots,{value:'1'}),expiry_policy:Object.assign(elements.expiry_policy,{value:'NEAREST'})});
-  const ids=['manualOptionsPlanner','manualOptionsNav','manualOptionsForm','manualOptionsStatus','manualOptionsCard','manualOptionsHistory','manualSave',
+  const ids=['manualOptionsPlanner','manualOptionsNav','manualOptionsForm','manualOptionsStatus','manualOptionsMonitorStatus','manualOptionsCard','manualOptionsHistory','manualSave',
     'manualCancel','manualHistory','manualDemoLabel','manualDemo','manualDemoObserve','manualDemoPrice','manualDemoAdvance'];
   const nodes=Object.fromEntries(ids.map(id=>[id,new Node('div')]));
   nodes.manualDemoLabel.hidden=true;nodes.manualDemoObserve.hidden=true;nodes.manualSave.disabled=true;
   nodes.manualOptionsForm.elements={namedItem(name){return elements[name]||null;}};
   const document={getElementById(id){return nodes[id]||null;},createElement(tag){return new Node(tag);}};
   vm.runInNewContext(fs.readFileSync('frontend/manual-options.js','utf8'),
-    {document,fetch:(path,opts)=>base?fetch(new URL(path,base),opts):fakeFetch(path,opts),Date,Intl,JSON,Object,String,Error});
+    {document,fetch:(path,opts)=>base?fetch(new URL(path,base),opts):fakeFetch(path,opts),Date,Intl,JSON,Object,String,Error,
+      setInterval:(fn,ms)=>{assert.equal(ms,5000);intervals.push(fn);},
+      window:{addEventListener:(kind,fn)=>{onlineHandlers[kind]=fn;}}});
   return {nodes,elements};
 }
 const wait=async(fn,label)=>{for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,30));}throw Error('Timed out: '+label);};
@@ -90,6 +98,19 @@ async function main(){
   const saved=second.nodes.manualOptionsHistory.children.find(c=>c.children?.some(x=>x.textContent?.includes('ENTRY_TRIGGER_OBSERVED')));
   assert(saved,'saved plan and observation must reappear after reload');
   assert.match(JSON.stringify(saved),/External manual setup/);
+  if(!base){
+    savedRows[0].state='FUTURES_TP1_OBSERVED';
+    savedRows[0].events.push({kind:'FUTURES_TP1_OBSERVED',evidence:{ts_ms:demoNow+2000,note:'Observation only'}});
+    second.nodes.manualOptionsPlanner.open=true;
+    await intervals.at(-1)();
+    await wait(()=>JSON.stringify(second.nodes.manualOptionsHistory).includes('FUTURES_TP1_OBSERVED'),'automatic polling update');
+    historyUnavailable=true;
+    await intervals.at(-1)();
+    await wait(()=>second.nodes.manualOptionsMonitorStatus.textContent.includes('STALE'),'stale monitoring');
+    historyUnavailable=false;
+    await onlineHandlers.online();
+    await wait(()=>second.nodes.manualOptionsMonitorStatus.textContent.includes('current as of'),'reconnect refresh');
+  }
   process.stdout.write('PASS synthetic UI handlers: preview → alternatives/risk → save → observation → reload\n');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

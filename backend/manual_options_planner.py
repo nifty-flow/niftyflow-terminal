@@ -194,6 +194,8 @@ def preview(raw, market, now_ms, policy=None):
            for k in ('underlying', 'segment', 'security_id', 'expiry')):
         result['reasons'].append('EXACT_FUTURES_CONTRACT_NOT_AUTHENTICATED'); return result
     fut, spot = market.get('futures') or {}, market.get('spot') or {}
+    if str(fut.get('security_id') or '') != setup['futures_contract']['security_id']:
+        result['reasons'].append('FUTURES_PRICE_CONTRACT_IDENTITY_UNKNOWN_OR_MISMATCHED'); return result
     if (not fut.get('price') or not spot.get('price') or
         not isinstance(fut.get('ts_ms'), int) or not isinstance(spot.get('ts_ms'), int) or
         not 0 <= now_ms - fut['ts_ms'] <= policy['max_underlying_age_ms'] or
@@ -281,6 +283,34 @@ def preview(raw, market, now_ms, policy=None):
     result['alternatives'] = eligible[1:4]
     result['assumptions'] = ['External manual setup; no native signal or fill', 'Quote-anchored Black-Scholes change; constant spot/futures basis with stress', 'IV and basis stress are illustrative paper hypotheses', 'Full premium plus known costs used as conservative sizing risk', 'TP2 is a planning objective; one lot exits in full at TP1']
     return result
+
+
+def validate_save_time(preview_row, market, now_ms, policy=None):
+    """Recheck an offered preview against a new, independently timestamped snapshot.
+
+    A changed quote or underlying needs a new preview so the displayed sizing
+    and scenario estimates cannot be silently armed from older evidence.
+    """
+    current = preview(preview_row['setup'], market, now_ms, policy)
+    if current['status'] != 'PREVIEW_READY':
+        raise ValueError(f"Refresh preview before saving: {current['status']} ({', '.join(current['reasons'])})")
+    old = preview_row['selected']
+    new = current['selected']
+    keys = ('security_id', 'expiry', 'strike', 'type', 'bid', 'ask',
+            'bid_qty', 'ask_qty', 'quote_ts_ms', 'metadata_ref', 'lot_size',
+            'tick_size', 'delta', 'iv')
+    if any(old.get(key) != new.get(key) for key in keys):
+        raise ValueError('Refresh preview before saving: option quote, contract or selection changed')
+    for stream in ('futures', 'spot'):
+        before = (preview_row.get('market_refs') or {}).get(stream) or {}
+        after = (current.get('market_refs') or {}).get(stream) or {}
+        if before != after:
+            raise ValueError(f'Refresh preview before saving: {stream} observation changed')
+    if preview_row.get('policy') != current.get('policy'):
+        raise ValueError('Refresh preview before saving: pricing or cost policy changed')
+    return {'checked_at_ms': now_ms, 'status': current['status'],
+            'market_refs': current['market_refs'], 'selected': current['selected'],
+            'source': current['source']}
 
 
 class ManualPlanStore:
@@ -469,6 +499,6 @@ def synthetic_demo_market(now_ms):
             metadata_ref='SYNTHETIC_FIXTURE_ONLY',bid=bid,ask=ask,bid_qty=100,ask_qty=100,
             delta=delta,gamma=.001,theta=-10,vega=12,iv=14.0,oi=100000,volume=10000,quote_ts_ms=now_ms))
     return {'source':'SYNTHETIC_DEMO_NEVER_LIVE','futures_contract':base,
-            'futures':{'price':24510.0,'ts_ms':now_ms,'source_ref':'DEMO:FUT:1'},
+            'futures':{'price':24510.0,'ts_ms':now_ms,'security_id':'61471','source_ref':'DEMO:FUT:1'},
             'spot':{'price':24505.0,'ts_ms':now_ms,'source_ref':'DEMO:SPOT:1'},
             'options':options,'chain_snapshot_id':'DEMO:CHAIN:1'}

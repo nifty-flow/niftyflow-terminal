@@ -40,7 +40,7 @@ from .signal_engine import SignalEngineV1, SignalConfig
 from .paper_signal_journal import PaperSignalJournal
 from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
-from .manual_options_planner import ManualPlanner, synthetic_demo_market, preview as manual_plan_preview, reviewed_options_cost_policy, planner_policy_file
+from .manual_options_planner import ManualPlanner, synthetic_demo_market, preview as manual_plan_preview, validate_save_time, reviewed_options_cost_policy, planner_policy_file
 from .analyst_level_trail import AnalystLevelTrail
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -944,8 +944,15 @@ async def manual_options_save(body: dict[str, Any]):
     row, created, demo = cached
     if time.monotonic()-created > (30 if demo else 3): raise HTTPException(409, 'Preview expired; refresh it')
     if row['status'] != 'PREVIEW_READY': raise HTTPException(409, row['status'])
-    frozen = {**row, 'armed_ts_ms':row['submission_ts_ms'] if demo else int(time.time()*1000),
-              'saved_at_ms':int(time.time()*1000), 'demo':demo}
+    now_ms = _manual_demo_clock() if demo else int(time.time()*1000)
+    with manual_market_lock:
+        market = synthetic_demo_market(now_ms) if demo else dict(manual_live_market)
+    try:
+        save_evidence = await asyncio.to_thread(validate_save_time, row, market, now_ms, manual_cost_policy)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    frozen = {**row, 'save_time_evidence':save_evidence,
+              'armed_ts_ms':now_ms, 'saved_at_ms':int(time.time()*1000), 'demo':demo}
     try: return await asyncio.to_thread(manual_options.save, frozen)
     except (OSError, ValueError) as exc: raise HTTPException(409, f'Save failed: {type(exc).__name__}') from None
 

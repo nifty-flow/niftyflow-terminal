@@ -64,3 +64,31 @@ def test_synthetic_http_preview_save_monitor_reload(tmp_path,monkeypatch):
     assert client.get('/api/manual-options/plans').json()['plans'][0]['state']=='ENTRY_TRIGGER_OBSERVED'
     assert appmod.ManualPlanner(tmp_path/'manual').store.get(sid)['original']['selected']==row['selected']
     assert client.get('/manual-options.js').status_code==200
+
+
+def test_save_rejects_changed_market_and_retains_no_original(tmp_path, monkeypatch):
+    monkeypatch.setenv('NIFTYFLOW_FEED_SOURCE','local')
+    monkeypatch.setenv('NIFTYFLOW_MANUAL_OPTIONS_DEMO','1')
+    monkeypatch.setenv('NIFTYFLOW_MANUAL_OPTIONS_ROOT',str(tmp_path/'manual'))
+    monkeypatch.setenv('NIFTY_DATA_ROOT',str(tmp_path/'nifty'))
+    monkeypatch.setenv('PAPER_SIGNAL_JOURNAL_ROOT',str(tmp_path/'paper'))
+    sys.modules.pop('backend.app',None)
+    appmod=importlib.import_module('backend.app')
+    client=TestClient(appmod.app)
+    context=client.get('/api/manual-options/context').json()
+    now=context['demo_now_ms']; day=datetime.fromtimestamp(now/1000,appmod.IST)
+    setup=dict(futures_contract=context['demo_contract'],
+        external_contract={'underlying':'NIFTY','instrument':'FUTIDX','symbol':'NIFTY-DEMO-FUT','expiry':context['demo_contract']['expiry']},
+        direction='LONG',entry=24520,sl=24480,tp1=24580,
+        setup_at=day.isoformat(),valid_until=(day+timedelta(minutes=45)).isoformat(),max_hold_minutes=15,
+        max_rupee_risk=10000,max_premium_allocation=15000,max_lots=1,expiry_policy='NEAREST')
+    result=client.post('/api/manual-options/preview',json={'demo':True,'setup':setup}).json()
+    original_market=appmod.synthetic_demo_market
+    def changed_market(ts):
+        market=original_market(ts)
+        market['futures']['price']=24520
+        return market
+    monkeypatch.setattr(appmod,'synthetic_demo_market',changed_market)
+    save=client.post('/api/manual-options/save',json={'preview_token':result['preview_token']})
+    assert save.status_code==409 and 'MISSED_ENTRY_REVIEW' in save.text
+    assert client.get('/api/manual-options/plans').json()['plans']==[]
