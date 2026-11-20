@@ -443,7 +443,10 @@ class UnifiedFeatureEngineV1:
                 if incoming_ts is not None and (old_ts is None or incoming_ts >= old_ts):
                     self._signal_v1 = dict(signal_v1)
             if amt_absorption_v1 is not None:
-                self._amt_absorption_v1 = dict(amt_absorption_v1)
+                incoming_ts = _integer(amt_absorption_v1.get('timestamp_ms'))
+                old_ts = _integer(self._amt_absorption_v1.get('timestamp_ms'))
+                if incoming_ts is not None and (old_ts is None or incoming_ts >= old_ts):
+                    self._amt_absorption_v1 = dict(amt_absorption_v1)
             if major_liquidity is not None:
                 incoming_ts = _integer(major_liquidity.get("timestamp_ms"))
                 last_ts = _integer(self._major_liquidity.get("timestamp_ms"))

@@ -25,7 +25,7 @@ from .replay_engine import (
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.11-AMTAbsorptionStrategyV1-Analyst-Trail-V1-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1-VolumeLineageV1-PreviousSessionLineageV1"
+CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.12-AMTAbsorptionStrategyV1-Analyst-Trail-V1-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1-VolumeLineageV1-PreviousSessionLineageV1"
 
 
 def _json_pack(payload: Mapping[str, Any]) -> bytes:

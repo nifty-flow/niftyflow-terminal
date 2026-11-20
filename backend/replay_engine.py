@@ -1153,6 +1153,7 @@ class ReplayEngineV1:
             "event_research_capture": self.event_research_capture.health(),
             "liquidity_zone_engine": self.zone_engine.health(),
             "major_liquidity_engine": self.major_liquidity_engine.health(),
+            "amt_absorption_strategy": dict(self.amt_absorption_strategy.stats),
             "events": {
                 "total": len(self._event_records),
                 "classification_counts": class_counts,

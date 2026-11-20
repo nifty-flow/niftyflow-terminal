@@ -1207,6 +1207,10 @@
       const strategy=m.amt_absorption_v1||{}, plans=Array.isArray(strategy.plans)?strategy.plans:[];
       const latest=plans.at(-1), opt=latest?.options_plan||{};
       const sf=(label,value)=>`<div><span>${safeText(label)}</span><b>${safeText(value??'Unavailable')}</b></div>`;
+      const historyHtml=plans.slice(0,-1).reverse().map(p=>{const o=p.options_plan||{};
+        return `<details><summary>${safeText(p.setup_type)} · ${safeText(p.direction)} · ${safeText(timeText(p.timestamp_ms))}</summary>
+        <div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[p.entry_reference_price,p.stop_loss,p.target_1,p.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',p.gross_reward_risk_1)}${sf('Rationale',p.explanation)}${sf('Option',`${o.option_type||'—'} ${o.strike||'—'} ${o.expiry||'—'}`)}${sf('Option status',o.status)}${sf('Option limitation',(o.reasons||[]).join(', ')||'—')}</div></details>`;
+      }).join('');
       const strategyHtml=`<div class="nf-setup-details">AMT + absorption V1: ${safeText(strategy.regime||'UNKNOWN')} · ${safeText(strategy.absorption_status||'INSUFFICIENT_EVIDENCE')} · ${safeText(strategy.reason||'')}</div>
         <div class="nf-paper-facts">${sf('VAH / POC / VAL',[amt.vah,amt.vpoc,amt.val].map(formatPrice).join(' / '))}${sf('IB high / low',[amt.ib_high,amt.ib_low].map(formatPrice).join(' / '))}${sf('Auction evidence',(strategy.evidence||[]).join(', '))}</div>
         ${latest?`<details open><summary>${safeText(latest.setup_type)} · ${safeText(latest.direction)} · ${safeText(timeText(latest.timestamp_ms))}</summary>
@@ -1217,7 +1221,7 @@
         :`<div class="nf-setup-details">${safeText((setup.blocking_reasons||[]).slice(0,2).join(', ')||'No completed qualifying pattern')}</div>`;
       this.mount.querySelector('.nf-context-current').innerHTML=`<div><span>5M auction</span><b>${safeText(amt.auction_state||'—')}</b></div><div><span>Major regions</span><b>${safeText(major.major_candidate_count??'—')}</b></div><div><span>Setup</span><b>${safeText(setup.status||'—')}</b></div><div><span>Paper decision</span><b>${safeText(signal.status||'NO_TRADE')}</b></div>${details}`;
       this.presentPaperObservations(this.mount.querySelector('.nf-context-paper'));
-      this.mount.querySelector('.nf-context-current').innerHTML += strategyHtml;
+      this.mount.querySelector('.nf-context-current').innerHTML += strategyHtml+historyHtml;
     }
     requestDraw(){this.dirty=true;if(this.raf)return;
       const cb=()=>{this.raf=null;if(!this.dirty)return;const now=typeof performance!=='undefined'?performance.now():Date.now();if(now-this.lastDraw<140){this.raf=setTimeout(cb,140);return;}this.lastDraw=now;this.dirty=false;this.draw();};

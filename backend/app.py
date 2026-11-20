@@ -729,13 +729,8 @@ def on_futures(response: dict[str, Any]) -> None:
         else:
             strategy_market = None
         strategy_context = strategy.on_market_state(
-            feature_engine.snapshot(payload['ts'], record=False), strategy_market)
-        if strategy_context.get('new_plan'):
-            try:
-                amt_absorption_journal.append(strategy_context['new_plan'])
-            except Exception:
-                logger.exception('AMT absorption plan journal write failed')
-                strategy_context['reason'] = 'PLAN_JOURNAL_WRITE_FAILED'
+            feature_engine.snapshot(payload['ts'], record=False), strategy_market,
+            persist=amt_absorption_journal.append)
         feature_engine.update_context(amt_absorption_v1=strategy_context)
     publish_market_state()
     schedule_broadcast(payload)

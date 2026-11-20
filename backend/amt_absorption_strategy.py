@@ -28,8 +28,8 @@ class StrategyConfig:
     tick_size: float = .05
     boundary_proximity_points: float = 8.0
     minimum_response_points: float = 2.0
-    maximum_event_age_ms: int = 90_000
-    maximum_confirmation_bars: int = 2
+    maximum_event_age_ms: int = 240_000
+    maximum_confirmation_bars: int = 3
     stop_buffer_points: float = 1.0
     maximum_rupee_risk: float = 10_000.0
     maximum_capital: float = 50_000.0
@@ -74,7 +74,8 @@ def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: i
     """Quote-gated one-lot paper intent; no fill or premium P&L inference."""
     side = 'CE' if plan['direction'] == 'LONG' else 'PE'
     out = {'futures_plan_id': plan['plan_id'], 'status': 'NOT_EXECUTABLE', 'option_type': side,
-           'paper_only': True, 'reasons': [], 'execution_status': 'NOT_ENTERED', 'realized_pnl': None}
+           'paper_only': True, 'reasons': [], 'execution_status': 'NOT_ENTERED', 'realized_pnl': None,
+           'risk_limit_kind': 'CONSERVATIVE_FULL_PREMIUM_EXPOSURE_LIMIT'}
     if not market or not market.get('options'):
         out['reasons'] = ['OPTION_CHAIN_UNAVAILABLE_AT_SIGNAL_TIME']; return out
     spot = number((market.get('spot') or {}).get('price'))
@@ -105,7 +106,12 @@ def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: i
             reasons.append('SPREAD_TOO_WIDE')
         if not isinstance(qts, int) or not 0 <= ts-qts <= DEFAULT_POLICY['max_option_quote_age_ms']:
             reasons.append('QUOTE_STALE_OR_UNTIMED')
-        if r.get('quote_source') != 'DHAN_FULL_PACKET_RECEIVE' or r.get('quote_time_kind') != 'COLLECTOR_PACKET_RECEIVE' or not isinstance(r.get('source_ref'), dict):
+        source_ref = r.get('source_ref')
+        if (r.get('quote_source') != 'DHAN_FULL_PACKET_RECEIVE' or
+            r.get('quote_time_kind') != 'COLLECTOR_PACKET_RECEIVE' or
+            not isinstance(r.get('source_generation'), int) or
+            not isinstance(source_ref, dict) or not source_ref.get('epoch') or
+            not isinstance(source_ref.get('sequence'), int)):
             reasons.append('QUOTE_LINEAGE_UNVERIFIED')
         cts = r.get('chain_ts_ms')
         if not isinstance(cts, int) or not 0 <= ts-cts <= DEFAULT_POLICY['max_chain_model_age_ms']:
@@ -148,6 +154,10 @@ class StrategyEngineV1:
         self.plans = []
         self.seen_bars = set()
         self.completed_events = set()
+        self.completed_bars = []
+        self.accepted = {}
+        self.stats = {'absorption_candidates': 0, 'confirmed_responses': 0,
+                      'no_plan_reasons': {}, 'plans_by_setup': {}}
 
     def restore(self, day, plans):
         """Restore frozen original levels; never recompute from later context."""
@@ -155,20 +165,132 @@ class StrategyEngineV1:
         self.plans = [dict(p) for p in plans if p.get('session_date') == day]
         self.completed_events = {p.get('absorption_evidence',{}).get('event_id') for p in self.plans}
 
-    def on_market_state(self, state: Mapping[str, Any], market=None):
+    def _reject(self, result, reason):
+        result['reason'] = reason
+        counts = self.stats['no_plan_reasons']
+        counts[reason] = counts.get(reason, 0) + 1
+        return result
+
+    def _remember_bar(self, bar, amt, ts):
+        end = bar.get('end_ts_ms')
+        if (not isinstance(end, int) or end > ts or not bar.get('closed') or
+            end in self.seen_bars or number(bar.get('close')) is None):
+            return False
+        self.seen_bars.add(end)
+        observed_bar=dict(bar)
+        observed_bar['_profile_snapshot']={k:number(amt.get(k)) for k in
+            ('val','vah','vpoc','previous_val','previous_vah','previous_vpoc')}
+        self.completed_bars.append(observed_bar)
+        self.completed_bars = self.completed_bars[-16:]
+        if len(self.completed_bars) >= 2:
+            a, b = self.completed_bars[-2:]
+            for sign, names in ((1, ('vah', 'previous_vah', 'ib_high')),
+                                (-1, ('val', 'previous_val', 'ib_low'))):
+                for name in names:
+                    if name.startswith('previous_') and amt.get('previous_session_usable') is not True:
+                        continue
+                    level = number(amt.get(name))
+                    if level is not None and all(sign*(number(x['close'])-level) > 0 for x in (a,b)):
+                        self.accepted[(sign,name)] = {'level':level, 'at':end}
+        return True
+
+    @staticmethod
+    def _profile(amt, name):
+        prior = name.startswith('previous_')
+        if prior and amt.get('previous_session_usable') is not True:
+            return None
+        lo = number(amt.get('previous_val' if prior else 'val'))
+        hi = number(amt.get('previous_vah' if prior else 'vah'))
+        poc = number(amt.get('previous_vpoc' if prior else 'vpoc'))
+        return {'val':lo,'vah':hi,'poc':poc,'source':'PREVIOUS' if prior else 'DEVELOPING'} if None not in (lo,hi,poc) else None
+
+    def _candidates(self, amt, state, price, sign, regime, event_ts):
+        """Choose only levels eligible for a particular directional setup."""
+        c = self.config
+        options = []
+        # A previously accepted upper/lower boundary can be defended on retest.
+        for name in (('vah','previous_vah','ib_high') if sign == 1 else
+                     ('val','previous_val','ib_low')):
+            accepted = self.accepted.get((sign,name))
+            if accepted and accepted['at'] < event_ts and abs(price-accepted['level']) <= c.boundary_proximity_points:
+                options.append((0, abs(price-accepted['level']), {'name':name,'level':accepted['level'],
+                    'intent':'BREAKOUT_ACCEPTANCE_RETEST','accepted_at':accepted['at']}))
+        zone = state.get('nearest_bid_zone' if sign==1 else 'nearest_ask_zone') or {}
+        zp = number(zone.get('price'))
+        zone_fresh=(state.get('data_quality') or {}).get('source_status',{}).get('liquidity')=='FRESH'
+        if zone_fresh and zone.get('state') in ('STRONG','DEVELOPING') and zp is not None:
+            anchors = [v for (s,_),v in self.accepted.items() if s==sign and v['at'] < event_ts]
+            if anchors and any(sign*(zp-a['level']) >= -c.boundary_proximity_points for a in anchors) and abs(price-zp) <= c.boundary_proximity_points:
+                options.append((0, abs(price-zp), {'name':'LIQUIDITY_ZONE','level':zp,
+                    'intent':'BREAKOUT_ACCEPTANCE_RETEST','accepted_at':max(a['at'] for a in anchors),
+                    'zone_id':zone.get('zone_id')}))
+        # Failed auction requires a completed outside close, never a wick alone.
+        for name in (('val','previous_val') if sign==1 else ('vah','previous_vah')):
+            if name.startswith('previous_') and amt.get('previous_session_usable') is not True:
+                continue
+            source='PREVIOUS' if name.startswith('previous_') else 'DEVELOPING'
+            prefix='previous_' if source=='PREVIOUS' else ''
+            for breach in reversed(self.completed_bars[-3:]):
+                if breach['end_ts_ms'] > event_ts: continue
+                snapshot=breach['_profile_snapshot']
+                level=snapshot.get(name)
+                profile={'val':snapshot.get(prefix+'val'),'vah':snapshot.get(prefix+'vah'),
+                         'poc':snapshot.get(prefix+'vpoc'),'source':source}
+                if None in (level,*profile.values()) or abs(price-level)>c.boundary_proximity_points:
+                    continue
+                if sign*(number(breach['close'])-level)>=0: continue
+                before=[b for b in self.completed_bars if b['end_ts_ms']<breach['end_ts_ms']]
+                if (before and before[-1]['_profile_snapshot'].get(name)==level and
+                    sign*(number(before[-1]['close'])-level)<0):
+                    continue
+                after=[b for b in self.completed_bars if breach['end_ts_ms']<b['end_ts_ms']<=event_ts]
+                if any(sign*(number(b['close'])-level)<0 for b in after):
+                    continue  # a second outside close is sustained acceptance
+                options.append((1,abs(price-level),{'name':name,'level':level,
+                    'intent':'FAILED_AUCTION','profile':profile,'breach_bar':dict(breach)}))
+                break
+            current_profile=self._profile(amt,name)
+            level=number(amt.get(name))
+            if (current_profile and level is not None and sign*(price-level)<0 and
+                abs(price-level)<=c.boundary_proximity_points and
+                not (len(self.completed_bars)>=2 and all(sign*(number(b['close'])-level)<0 for b in self.completed_bars[-2:])) and
+                not any(x[2]['intent']=='FAILED_AUCTION' and x[2]['name']==name for x in options)):
+                options.append((1,abs(price-level),{'name':name,'level':level,
+                    'intent':'FAILED_AUCTION','profile':current_profile,'breach_bar':None}))
+        if regime == 'BALANCED':
+            for name in (('val','previous_val') if sign==1 else ('vah','previous_vah')):
+                if name.startswith('previous_') and amt.get('previous_session_usable') is not True: continue
+                level = number(amt.get(name))
+                if level is not None and abs(price-level) <= c.boundary_proximity_points:
+                    options.append((2,abs(price-level),{'name':name,'level':level,
+                        'intent':'VALUE_EDGE_REJECTION','profile':self._profile(amt,name)}))
+        if regime == ('BULLISH_TREND' if sign==1 else 'BEARISH_TREND'):
+            for name, level in [('vpoc',number(amt.get('vpoc'))),
+                                ('LIQUIDITY_ZONE',zp if zone_fresh else None)]:
+                if level is not None and abs(price-level) <= c.boundary_proximity_points and sign*(price-level) >= -c.boundary_proximity_points:
+                    options.append((3,abs(price-level),{'name':name,'level':level,
+                        'intent':'TREND_PULLBACK_ABSORPTION'}))
+        return min(options,key=lambda x:(x[0],x[1]))[2] if options else None
+
+    def on_market_state(self, state: Mapping[str, Any], market=None, *, persist=None):
         ts = int(state['timestamp_ms'])
         day = datetime.fromtimestamp(ts/1000, IST).date().isoformat()
-        if ts <= self.last_ts:
-            return {'timestamp_ms':ts, 'regime':'UNKNOWN', 'absorption_status':'INSUFFICIENT_EVIDENCE',
-                    'plans':[], 'reason':'OUT_OF_ORDER'}
+        if ts < self.last_ts:
+            return {'timestamp_ms':ts, 'session_date':self.day, 'regime':'UNKNOWN',
+                    'absorption_status':'INSUFFICIENT_EVIDENCE','plans':list(self.plans),
+                    'reason':'OUT_OF_ORDER'}
         if day != self.day:
             self.day, self.pending, self.plans, self.seen_bars = day, None, [], set()
             self.completed_events.clear()
+            self.completed_bars.clear()
+            self.accepted.clear()
         self.last_ts = ts
         amt, execution = state.get('amt_5m') or {}, state.get('execution_1m') or {}
+        if isinstance(amt.get('timestamp_ms'),int) and amt['timestamp_ms'] > ts:
+            amt = {}
         regime = classify_regime(amt)
         result = {'timestamp_ms':ts, 'session_date':day, **regime, 'absorption_status':'INSUFFICIENT_EVIDENCE',
-                  'plans':self.plans, 'reason':None}
+                  'plans':list(self.plans), 'reason':None}
         if regime['regime'] == 'UNKNOWN':
             result['reason']='AUCTION_UNKNOWN'; return result
         event = state.get('absorption') or {}
@@ -176,33 +298,86 @@ class StrategyEngineV1:
         if price is None:
             result['reason']='FUTURES_PRICE_MISSING'; return result
         bar = execution.get('last_completed_bar') or {}
+        new_bar = self._remember_bar(bar, amt, ts)
         # Event Engine already tests classified aggression against limited progress.
         if (event.get('evidence_status') == 'CANDIDATE' and event.get('direction') in ('BUY','SELL')
             and event.get('event_id') is not None
             and event.get('event_id') not in self.completed_events
             and event.get('event_id') != (self.pending or {}).get('event_id')):
-            sign = 1 if event['direction'] == 'SELL' else -1
-            level = self._level(amt, state, price, sign)
-            if level and abs(price-level[1]) <= self.config.boundary_proximity_points:
-                self.pending = {'event_id':event.get('event_id'), 'event_ts':event.get('available_at_ms'),
-                                'sign':sign, 'level':level, 'event':dict(event), 'test_price':price,
-                                'test_bar_end':bar.get('end_ts_ms')}
+            event_ts = event.get('available_at_ms')
+            if not isinstance(event_ts,int) or isinstance(event_ts,bool) or not 0 < event_ts <= ts or ts-event_ts > self.config.maximum_event_age_ms:
+                result['reason']='INVALID_OR_STALE_ABSORPTION_TIMESTAMP'
+            else:
+                sign = 1 if event['direction'] == 'SELL' else -1
+                self.completed_events.add(event['event_id'])
+                self.stats['absorption_candidates'] += 1
+                raw_event = state.get('latest_event') or {}
+                if raw_event.get('event_id') != event['event_id']:
+                    raw_event = {}
+                anchor = number(raw_event.get('event_price'))
+                test_price = anchor if anchor is not None else price
+                level = self._candidates(amt,state,test_price,sign,regime['regime'],event_ts)
+                if level is not None:
+                    breach = level.get('breach_bar')
+                    extreme = number(breach.get('low' if sign==1 else 'high')) if breach else None
+                    observed = [v for v in (price,test_price,extreme,
+                        number(raw_event.get('price_1s_ltp')),number(raw_event.get('price_2s_ltp'))) if v is not None]
+                    self.pending = {'event_id':event['event_id'], 'event_ts':event_ts,
+                        'sign':sign,'level':level,'event':dict(event),'test_price':test_price,
+                        'extreme':min(observed) if sign==1 else max(observed),
+                        'bar_count':0,'breach_bar_end':breach.get('end_ts_ms') if breach else None,
+                        'return_bar_end':None,'return_close':None}
+                else:
+                    self._reject(result,'NO_ELIGIBLE_AUCTION_LEVEL')
         p = self.pending
         if not p:
-            result['reason']='NO_LOCATED_ABSORPTION_CANDIDATE'; return result
+            result['reason']=result['reason'] or 'NO_LOCATED_ABSORPTION_CANDIDATE'; return result
         result['absorption_status']='ABSORPTION_CANDIDATE'
+        sign = p['sign']; level = p['level']['level']
+        p['extreme'] = min(p['extreme'],price) if sign==1 else max(p['extreme'],price)
         if ts-p['event_ts'] > self.config.maximum_event_age_ms:
-            self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'; result['reason']='NO_TIMELY_PRICE_RESPONSE'; return result
-        if p['sign']*(price-p['level'][1]) < -self.config.boundary_proximity_points:
-            self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'; result['reason']='DEFENDED_LEVEL_FAILED'; return result
+            self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'; return self._reject(result,'NO_TIMELY_PRICE_RESPONSE')
+        if sign*(price-level) < -self.config.boundary_proximity_points:
+            self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'; return self._reject(result,'DEFENDED_LEVEL_FAILED')
         end = bar.get('end_ts_ms')
-        if not end or not bar.get('closed') or end in self.seen_bars or end < p['event_ts'] or end > ts:
+        if not new_bar or not end or end <= p['event_ts']:
             return result
-        self.seen_bars.add(end)
         close, high, low = (number(bar.get(k)) for k in ('close','high','low'))
-        if None in (close,high,low) or p['sign']*(close-p['test_price']) < self.config.minimum_response_points:
+        p['bar_count'] += 1
+        if None in (close,high,low):
+            self.completed_events.add(p['event_id']); self.pending=None
+            return self._reject(result,'DEFENDED_SWING_EXTREME_UNAVAILABLE')
+        p['extreme'] = min(p['extreme'],low) if sign==1 else max(p['extreme'],high)
+        if p['bar_count'] > self.config.maximum_confirmation_bars:
+            self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'
+            return self._reject(result,'CONFIRMATION_BAR_LIMIT_EXCEEDED')
+        if p['level']['intent'] == 'FAILED_AUCTION':
+            profile = p['level']['profile']
+            inside = profile['val'] <= close <= profile['vah']
+            outside = sign*(close-level) < 0
+            if p['breach_bar_end'] is None:
+                if outside:
+                    p['breach_bar_end'] = end
+                return result
+            if p['return_bar_end'] is None:
+                if outside:
+                    self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'
+                    return self._reject(result,'SUSTAINED_OUTSIDE_ACCEPTANCE')
+                if inside and end > p['breach_bar_end']:
+                    p['return_bar_end'],p['return_close'] = end,close
+                return result
+            if end <= p['return_bar_end']:
+                return result
+            if not inside:
+                self.completed_events.add(p['event_id']); self.pending=None; result['absorption_status']='ABSORPTION_FAILED'
+                return self._reject(result,'RETURN_INSIDE_FAILED')
+            response_ref = p['return_close']
+        else:
+            response_ref = p['test_price']
+        if sign*(close-response_ref) < self.config.minimum_response_points:
             return result
         result['absorption_status']='ABSORPTION_CONFIRMED'
+        self.stats['confirmed_responses'] += 1
         self.completed_events.add(p['event_id'])
         plan, reason = self._plan(amt, p, regime['regime'], bar, ts, day, state)
         if plan:
@@ -210,47 +385,53 @@ class StrategyEngineV1:
                 self.pending=None
                 return result
             plan['options_plan'] = option_plan(plan, market, ts, self.config)
+            if persist is not None:
+                try:
+                    if persist(plan) is not True:
+                        self.pending=None
+                        return self._reject(result,'PLAN_JOURNAL_NOT_COMMITTED')
+                except Exception:
+                    self.pending=None
+                    return self._reject(result,'PLAN_JOURNAL_WRITE_FAILED')
             self.plans.append(plan)
+            result['plans']=list(self.plans)
             result['new_plan'] = plan
+            by_setup=self.stats['plans_by_setup']
+            by_setup[plan['setup_type']]=by_setup.get(plan['setup_type'],0)+1
         else:
-            result['reason']=reason
+            self._reject(result,reason)
         self.pending=None
         return result
 
-    def _level(self, amt, state, price, sign):
-        keys = ('val','previous_val','ib_low','vpoc') if sign == 1 else ('vah','previous_vah','ib_high','vpoc')
-        levels = [(k,number(amt.get(k))) for k in keys]
-        zone = state.get('nearest_bid_zone' if sign == 1 else 'nearest_ask_zone') or {}
-        if zone.get('state') in ('STRONG','DEVELOPING'):
-            levels.append(('LIQUIDITY_ZONE',number(zone.get('price'))))
-        levels = [(k,v) for k,v in levels if v is not None]
-        return min(levels,key=lambda x:abs(price-x[1])) if levels else None
-
     def _plan(self, amt, p, regime, bar, ts, day, state):
-        sign = p['sign']; level_name, level = p['level']
-        entry = number(bar['close']); low, high = number(bar['low']), number(bar['high'])
-        stop = min(low,p['test_price'],level)-self.config.stop_buffer_points if sign == 1 else max(high,p['test_price'],level)+self.config.stop_buffer_points
-        if sign*(entry-stop) <= self.config.tick_size:
+        sign = p['sign']; selected=p['level']; level_name=selected['name']; level=selected['level']
+        setup=selected['intent']
+        entry = number(bar.get('close')); extreme=number(p.get('extreme'))
+        if entry is None or extreme is None:
+            return None,'DEFENDED_SWING_EXTREME_UNAVAILABLE'
+        stop = extreme-self.config.stop_buffer_points if sign == 1 else extreme+self.config.stop_buffer_points
+        if sign*(entry-stop) <= self.config.tick_size or sign*(entry-extreme) <= 0:
             return None,'INVALID_STOP_GEOMETRY'
         poc, vah, val = (number(amt.get(k)) for k in ('vpoc','vah','val'))
         prev_high, prev_low = number(amt.get('previous_high')),number(amt.get('previous_low'))
-        # Failed auction needs a completed breach and return inside value.
-        failed = ((min(low,p['test_price']) < level < entry if sign == 1 else
-                   max(high,p['test_price']) > level > entry) and
-                  level_name in ('val','vah','previous_val','previous_vah'))
-        accepted = (state.get('execution_1m') or {}).get('acceptance') or {}
-        acceptance = accepted.get('type') == ('TWO_1M_CLOSES_ABOVE_DEVELOPING_VAH' if sign == 1 else 'TWO_1M_CLOSES_BELOW_DEVELOPING_VAL')
-        if failed:
-            setup='FAILED_AUCTION'; targets=[poc]
-        elif regime == 'BALANCED' and level_name in ('val','vah','previous_val','previous_vah'):
-            setup='VALUE_EDGE_REJECTION'; targets=[poc, vah if sign==1 else val]
-        elif acceptance and level_name in ('vah','val','ib_high','ib_low','previous_vah','previous_val'):
-            setup='BREAKOUT_ACCEPTANCE_RETEST'
+        if setup == 'FAILED_AUCTION':
+            if not (p.get('breach_bar_end') and p.get('return_bar_end') and
+                    p['breach_bar_end'] < p['return_bar_end'] < bar['end_ts_ms']):
+                return None,'FAILED_AUCTION_SEQUENCE_INCOMPLETE'
+            targets=[selected['profile']['poc']]
+        elif setup == 'VALUE_EDGE_REJECTION':
+            if regime != 'BALANCED': return None,'BALANCED_REGIME_LOST'
+            profile=selected.get('profile') or {}
+            targets=[profile.get('poc'),profile.get('vah' if sign==1 else 'val')]
+        elif setup == 'BREAKOUT_ACCEPTANCE_RETEST':
+            if not selected.get('accepted_at') or selected['accepted_at'] >= p['event_ts']:
+                return None,'BREAKOUT_ACCEPTANCE_NOT_PRIOR_TO_RETEST'
             ib_hi, ib_lo=number(amt.get('ib_high')),number(amt.get('ib_low'))
             extension=(ib_hi+(ib_hi-ib_lo) if sign==1 else ib_lo-(ib_hi-ib_lo)) if ib_hi is not None and ib_lo is not None else None
             targets=[prev_high if sign==1 else prev_low, extension,number(amt.get('session_high' if sign==1 else 'session_low'))]
-        elif regime == ('BULLISH_TREND' if sign==1 else 'BEARISH_TREND'):
-            setup='TREND_PULLBACK_ABSORPTION'
+        elif setup == 'TREND_PULLBACK_ABSORPTION':
+            if regime != ('BULLISH_TREND' if sign==1 else 'BEARISH_TREND'):
+                return None,'TREND_REGIME_LOST'
             bars=amt.get('recent_completed_bars') or []
             targets=[number(b.get('high' if sign==1 else 'low')) for b in bars[:-1]]
             targets += [prev_high if sign==1 else prev_low]
@@ -268,6 +449,11 @@ class StrategyEngineV1:
               'gross_reward_risk_1':round(abs(targets[0]-entry)/risk,3),
               'gross_reward_risk_2':round(abs(targets[1]-entry)/risk,3) if len(targets)>1 else None,
               'absorption_evidence':p['event'],'auction_references':{'defended':{level_name:level},
+                  'accepted_at_ms':selected.get('accepted_at'),
+                  'breach_bar_end_ms':p.get('breach_bar_end'),
+                  'return_bar_end_ms':p.get('return_bar_end'),
+                  'defended_swing_extreme':extreme,
+                  'profile_at_retest':selected.get('profile'),
                   'vah':vah,'val':val,'poc':poc,'ib_high':amt.get('ib_high'),'ib_low':amt.get('ib_low')},
               'invalidation':f'Futures crosses {round(stop,4)} or defended {level_name} fails before entry',
               'status':'PAPER_PLAN','data_quality':{'amt_coverage':amt.get('session_coverage'),

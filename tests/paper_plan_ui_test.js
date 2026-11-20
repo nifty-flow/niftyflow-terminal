@@ -97,6 +97,17 @@ c.onPaperObservations(observation('PAPER:clock',Date.now()+60000));
 assert.ok(c.paperObservationHtml().includes('PAPER:clock'));
 
 const replay=chart('replay');
+replay.marketState={amt_absorption_v1:{regime:'BALANCED',plans:[
+  {timestamp_ms:T,setup_type:'VALUE_EDGE_REJECTION',direction:'LONG',entry_reference_price:22410,
+    stop_loss:22400,target_1:22450,target_2:22500,gross_reward_risk_1:4,
+    explanation:'first observed plan',options_plan:{option_type:'CE',status:'NOT_EXECUTABLE',reasons:['OPTION_CHAIN_UNAVAILABLE_AT_SIGNAL_TIME']}},
+  {timestamp_ms:T+60000,setup_type:'FAILED_AUCTION',direction:'SHORT',entry_reference_price:22510,
+    stop_loss:22520,target_1:22450,target_2:null,gross_reward_risk_1:6,
+    explanation:'second observed plan',options_plan:{option_type:'PE',status:'NOT_EXECUTABLE',reasons:['QUOTE_STALE_OR_UNTIMED']}}]}};
+replay.renderContext();
+const strategyHtml=replay.mount.querySelector('.nf-context-current').innerHTML;
+for(const value of ['22410.00','22510.00','OPTION_CHAIN_UNAVAILABLE_AT_SIGNAL_TIME','QUOTE_STALE_OR_UNTIMED'])
+  assert.ok(strategyHtml.includes(value),value);
 const frame=(ts,rows=[])=>({ts,market_state:{signal_v1:{status:'NO_TRADE'}},paper_observations:rows});
 replay.setReplayFrame(frame(T+2000,[saved,rejected]));
 assert.equal(replay.paperObservations.items.size,2);
