@@ -45,6 +45,7 @@ from .setup_engine import SetupEngineV1
 from .signal_engine import SignalEngineV1
 from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
+from .amt_absorption_strategy import StrategyEngineV1
 from .event_engine import NormalizedBook, NIFTYFlowEventEngineV1
 from .feature_engine import UnifiedFeatureEngineV1
 from .liquidity_zone_engine import LiquidityZoneEngineV1
@@ -716,6 +717,7 @@ class ReplayEngineV1:
         self.major_liquidity_engine = MajorLiquidityZoneEngineV1()
         self.setup_engine = SetupEngineV1()
         self.signal_engine = SignalEngineV1()
+        self.amt_absorption_strategy = StrategyEngineV1()
         self.paper_plans = paper_plans if paper_plans is not None else PaperPlanIntegration(paper_evidence_path)
         self.latest_paper_observation = None
         self.event_research_capture = EventResearchCapture(enabled=capture_event_research)
@@ -1007,6 +1009,9 @@ class ReplayEngineV1:
         self.latest_paper_observation = None
         signal_context = evaluate_signal(self.signal_engine, decision_state, observed, self.paper_plans,
             on_observation=lambda observation: setattr(self, 'latest_paper_observation', observation))
+        strategy_context = self.amt_absorption_strategy.on_market_state(
+            self.feature_engine.snapshot(timestamp_ms, record=False))
+        self.feature_engine.update_context(amt_absorption_v1=strategy_context)
         self.feature_engine.update_context(signal_v1=signal_context)
 
     def _process_spot(self, packet: Mapping[str, Any], timestamp_ms: int) -> None:

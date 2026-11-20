@@ -1204,12 +1204,20 @@
     }
     renderContext(){
       const m=this.marketState||{},amt=m.amt_5m||{},major=m.major_liquidity||{},setup=m.setup_v1||{},signal=m.signal_v1||{};
+      const strategy=m.amt_absorption_v1||{}, plans=Array.isArray(strategy.plans)?strategy.plans:[];
+      const latest=plans.at(-1), opt=latest?.options_plan||{};
+      const sf=(label,value)=>`<div><span>${safeText(label)}</span><b>${safeText(value??'Unavailable')}</b></div>`;
+      const strategyHtml=`<div class="nf-setup-details">AMT + absorption V1: ${safeText(strategy.regime||'UNKNOWN')} · ${safeText(strategy.absorption_status||'INSUFFICIENT_EVIDENCE')} · ${safeText(strategy.reason||'')}</div>
+        <div class="nf-paper-facts">${sf('VAH / POC / VAL',[amt.vah,amt.vpoc,amt.val].map(formatPrice).join(' / '))}${sf('IB high / low',[amt.ib_high,amt.ib_low].map(formatPrice).join(' / '))}${sf('Auction evidence',(strategy.evidence||[]).join(', '))}</div>
+        ${latest?`<details open><summary>${safeText(latest.setup_type)} · ${safeText(latest.direction)} · ${safeText(timeText(latest.timestamp_ms))}</summary>
+        <div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[latest.entry_reference_price,latest.stop_loss,latest.target_1,latest.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',latest.gross_reward_risk_1)}${sf('Rationale',latest.explanation)}${sf('Option',`${opt.option_type||'—'} ${opt.strike||'—'} ${opt.expiry||'—'}`)}${sf('Option status',opt.status)}${sf('Premium / capital',`${opt.planned_entry_premium??'—'} / ₹${opt.capital_required??'—'}`)}${sf('Greeks / IV',`${opt.delta??'—'} / ${opt.gamma??'—'} / ${opt.theta??'—'} / ${opt.iv??'—'}`)}${sf('Spread / quote age',`${opt.spread_pct??'—'} / ${opt.quote_age_ms??'—'} ms`)}${sf('Paper execution',opt.execution_status||'NOT_ENTERED')}${sf('Rejection',(opt.reasons||[]).join(', ')||'—')}</div></details>`:''}`;
       const sc=setup.setup||{};
       const details=(setup.status==='WATCH'||setup.status==='SETUP_CANDIDATE')
         ?`<div class="nf-setup-details">${safeText(sc.setup_family||setup.setup_family||'Pattern candidate')} · trigger ${formatPrice(sc.trigger_level)} · invalidation ${formatPrice(sc.risk_context?.invalidation_price??sc.risk_context?.invalidation_level)} · ${safeText((setup.blocking_reasons||[]).slice(0,3).join(', ')||'Evidence gates passed')}</div>`
         :`<div class="nf-setup-details">${safeText((setup.blocking_reasons||[]).slice(0,2).join(', ')||'No completed qualifying pattern')}</div>`;
       this.mount.querySelector('.nf-context-current').innerHTML=`<div><span>5M auction</span><b>${safeText(amt.auction_state||'—')}</b></div><div><span>Major regions</span><b>${safeText(major.major_candidate_count??'—')}</b></div><div><span>Setup</span><b>${safeText(setup.status||'—')}</b></div><div><span>Paper decision</span><b>${safeText(signal.status||'NO_TRADE')}</b></div>${details}`;
       this.presentPaperObservations(this.mount.querySelector('.nf-context-paper'));
+      this.mount.querySelector('.nf-context-current').innerHTML += strategyHtml;
     }
     requestDraw(){this.dirty=true;if(this.raf)return;
       const cb=()=>{this.raf=null;if(!this.dirty)return;const now=typeof performance!=='undefined'?performance.now():Date.now();if(now-this.lastDraw<140){this.raf=setTimeout(cb,140);return;}this.lastDraw=now;this.dirty=false;this.draw();};
@@ -1553,6 +1561,16 @@
         }
       }
       const ltp=finite(this.marketState?.futures);
+      for(const p of this.marketState?.amt_absorption_v1?.plans||[]){
+        if(p.timestamp_ms>Number(this.clock||0)||p.timestamp_ms<start||p.timestamp_ms>end)continue;
+        const xx=xAt(p.timestamp_ms);ctx.fillStyle=p.direction==='LONG'?'#50d3a5':'#ff737c';
+        ctx.fillText(p.direction==='LONG'?'▲':'▼',xx-5,yAt(p.entry_reference_price)-10);
+        for(const [label,price,color] of [['ENTRY',p.entry_reference_price,'#50d3a5'],['SL',p.stop_loss,'#ff737c'],['TP1',p.target_1,'#72aaff'],['TP2',p.target_2,'#72aaff']]){
+          if(!Number.isFinite(price)||price<min||price>max)continue;
+          const yy=yAt(price);ctx.strokeStyle=color;ctx.setLineDash([3,3]);ctx.beginPath();ctx.moveTo(xx,yy);ctx.lineTo(Math.min(left+pw,xx+100),yy);ctx.stroke();ctx.setLineDash([]);
+          ctx.fillStyle=color;ctx.fillText(label,xx+3,yy-8);
+        }
+      }
       if(ltp!==null && ltp>=min&&ltp<=max){const y=yAt(ltp);ctx.strokeStyle='rgba(227,238,249,.80)';ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(left+pw,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#dfe8f4';ctx.fillText(formatPrice(ltp),left+pw+8,y+11);}
       const empty=this.mount.querySelector('.nf-chart-empty');
       empty.style.display=(this.bookHistory.length||this.visibleCandles().length)?'none':'flex';

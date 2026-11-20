@@ -167,6 +167,7 @@ class MarketState:
     exhaustion: Optional[dict[str, Any]] = None
     continuation: Optional[dict[str, Any]] = None
     latest_event: Optional[dict[str, Any]] = None
+    amt_absorption_v1: dict[str, Any] = field(default_factory=dict)
 
     # Price-response and risk/context placeholders.
     displacement: dict[str, Any] = field(default_factory=dict)
@@ -213,6 +214,7 @@ class UnifiedFeatureEngineV1:
         self._major_liquidity: dict[str, Any] = {}
         self._setup_v1: dict[str, Any] = {}
         self._signal_v1: dict[str, Any] = {}
+        self._amt_absorption_v1: dict[str, Any] = {}
         self._prices: deque[tuple[int, float]] = deque(maxlen=self.config.price_history_size)
         self._flows: deque[tuple[int, Optional[float], Optional[float]]] = deque(maxlen=self.config.flow_history_size)
         self._events: deque[dict[str, Any]] = deque(maxlen=self.config.event_history_size)
@@ -422,6 +424,7 @@ class UnifiedFeatureEngineV1:
         major_liquidity: Optional[Mapping[str, Any]] = None,
         setup_v1: Optional[Mapping[str, Any]] = None,
         signal_v1: Optional[Mapping[str, Any]] = None,
+        amt_absorption_v1: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """Context extension seam for Phases 4–6."""
         with self._lock:
@@ -439,6 +442,8 @@ class UnifiedFeatureEngineV1:
                 old_ts = _integer(self._signal_v1.get("timestamp_ms"))
                 if incoming_ts is not None and (old_ts is None or incoming_ts >= old_ts):
                     self._signal_v1 = dict(signal_v1)
+            if amt_absorption_v1 is not None:
+                self._amt_absorption_v1 = dict(amt_absorption_v1)
             if major_liquidity is not None:
                 incoming_ts = _integer(major_liquidity.get("timestamp_ms"))
                 last_ts = _integer(self._major_liquidity.get("timestamp_ms"))
@@ -581,6 +586,7 @@ class UnifiedFeatureEngineV1:
             execution_1m = dict(self._execution_1m)
             major_liquidity = dict(self._major_liquidity)
             signal_v1 = dict(self._signal_v1)
+            amt_absorption_v1 = dict(self._amt_absorption_v1) if int(self._amt_absorption_v1.get('timestamp_ms') or 0) <= as_of else {}
             signal_ts = _integer(signal_v1.get("timestamp_ms"))
             if signal_ts is None or signal_ts > as_of:
                 signal_v1 = {}
@@ -795,6 +801,7 @@ class UnifiedFeatureEngineV1:
                 major_liquidity=major_liquidity,
                 setup_v1=setup_v1,
                 signal_v1=signal_v1,
+                amt_absorption_v1=amt_absorption_v1,
                 delta=_plain_number(current_delta),
                 cvd=cvd_value,
                 delta_rate=_plain_number(delta_rate),

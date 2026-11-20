@@ -40,6 +40,7 @@ from .signal_engine import SignalEngineV1, SignalConfig
 from .paper_signal_journal import PaperSignalJournal
 from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
+from .amt_absorption_strategy import StrategyEngineV1, StrategyConfig, StrategyPlanJournal
 from .manual_options_planner import ManualPlanner, SaveRefreshRequired, synthetic_demo_market, preview as manual_plan_preview, validate_save_time, reviewed_options_cost_policy, planner_policy_file
 from .analyst_level_trail import AnalystLevelTrail
 
@@ -279,6 +280,14 @@ signal_engine = SignalEngineV1(SignalConfig(
 
 
 paper_plans = PaperPlanIntegration(os.getenv('NIFTYFLOW_PAPER_EVIDENCE_PATH') or None)
+amt_absorption_strategy = StrategyEngineV1(StrategyConfig(
+    boundary_proximity_points=env_float('AMTABS_BOUNDARY_PROXIMITY_POINTS', 8),
+    minimum_response_points=env_float('AMTABS_MIN_RESPONSE_POINTS', 2),
+    maximum_rupee_risk=env_float('AMTABS_MAX_RUPEE_RISK', 10000)))
+amt_absorption_journal = StrategyPlanJournal(Path(os.getenv('NIFTY_DATA_ROOT',
+    str(BASE_DIR.parent / 'data' / 'nifty'))) / 'amt_absorption_plans')
+amt_absorption_strategy.restore(datetime.now(IST).date().isoformat(),
+    amt_absorption_journal.load(datetime.now(IST).date().isoformat()))
 paper_signal_journal = PaperSignalJournal(
     Path(os.getenv("PAPER_SIGNAL_JOURNAL_ROOT", str(Path(os.getenv(
         "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals"))))
@@ -711,6 +720,23 @@ def on_futures(response: dict[str, Any]) -> None:
         if paper_observations:
             schedule_broadcast(paper_observations[0])
     feature_engine.update_context(signal_v1=signal_context)
+    strategy = globals().get('amt_absorption_strategy')
+    if strategy is not None:
+        lock = globals().get('manual_market_lock')
+        if lock is not None:
+            with lock:
+                strategy_market = dict(manual_live_market)
+        else:
+            strategy_market = None
+        strategy_context = strategy.on_market_state(
+            feature_engine.snapshot(payload['ts'], record=False), strategy_market)
+        if strategy_context.get('new_plan'):
+            try:
+                amt_absorption_journal.append(strategy_context['new_plan'])
+            except Exception:
+                logger.exception('AMT absorption plan journal write failed')
+                strategy_context['reason'] = 'PLAN_JOURNAL_WRITE_FAILED'
+        feature_engine.update_context(amt_absorption_v1=strategy_context)
     publish_market_state()
     schedule_broadcast(payload)
     schedule_broadcast(combined_health_snapshot())
