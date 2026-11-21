@@ -71,6 +71,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual(c.amt_level_trail()[0]['vah'],22510)
             finally:
                 c.close()
-        self.assertIn('V1.10',CACHE_VERSION)
+        self.assertIn('Analyst-Trail-V1', CACHE_VERSION)
+        self.assertIn('AMTAbsorptionStrategyV1', CACHE_VERSION)
 
 if __name__=='__main__':unittest.main(verbosity=2)
