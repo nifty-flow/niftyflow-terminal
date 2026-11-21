@@ -97,6 +97,25 @@ def test_unreset_boundary_never_produces_qualified_flow(boundary):
     assert engine.last_flow_event is None
 
 
+def test_november_20_observed_gap_keeps_unallocated_volume_out_of_profile():
+    # 09:15:31.683 -> 09:15:35.247 IST: the recorded counter rose by 3,575
+    # across a 3,564 ms receive gap. Its price distribution is not observed.
+    start = int(datetime(2026, 11, 20, 9, 15, 31, 683000,
+                         tzinfo=timezone(timedelta(hours=5, minutes=30))).timestamp() * 1000)
+    trade = TradeEngine(); amt = AMTContextEngineV1()
+    first = packet(84890); first['__replay_timestamp_ms'] = start
+    second = packet(88465); second['__replay_timestamp_ms'] = start + 3564
+    amt.on_trade(trade.apply(first))
+    result = trade.apply(second)
+    context = amt.on_trade(result)
+    assert result['volume_delta'] == 3575  # Diagnostic arithmetic only.
+    assert result['volume_status'] == 'UNKNOWN'
+    assert 'VOLUME_OBSERVATION_GAP_OR_REVERSAL' in result['volume_reasons']
+    assert trade.last_flow_event is None
+    assert context['vpoc'] is None and context['vah'] is None and context['val'] is None
+    assert context['vwap'] is None and context['volume_status'] == 'UNKNOWN'
+
+
 def test_unknown_profile_status_survives_checkpoint(tmp_path):
     path = tmp_path/'amt.json'
     engine = AMTContextEngineV1(state_path=path)

@@ -31,7 +31,12 @@ def sample_from_context(context: Mapping[str, Any], observed_ts: int, source: st
     session = context.get("session_date")
     if not isinstance(session, str) or not session:
         return None
-    if not any(val(key) is not None for key in ("vwap", "vah", "val", "vpoc")):
+    # Completed IB is price-derived and may remain valid when volume lineage
+    # suppresses the developing profile and VWAP.
+    ib_available = context.get("ib_available") is True
+    if not any(val(key) is not None for key in ("vwap", "vah", "val", "vpoc")) and not (
+        ib_available and val("ib_high") is not None and val("ib_low") is not None
+    ):
         return None
     result: dict[str, Any] = {
         "ts": int(observed_ts), "session_date": session,
@@ -39,7 +44,7 @@ def sample_from_context(context: Mapping[str, Any], observed_ts: int, source: st
         "profile_method": context.get("profile_method"),
     }
     for key in LEVEL_KEYS:
-        result[key] = val(key) if key not in ("ib_high", "ib_low") or context.get("ib_available") is True else None
+        result[key] = val(key) if key not in ("ib_high", "ib_low") or ib_available else None
     return result
 
 
@@ -74,7 +79,9 @@ class AnalystLevelTrail:
                         row = json.loads(line)
                         if row.get("session_date") != day or row.get("source") != "OBSERVED":
                             continue
-                        point = sample_from_context({**row, "available": True, "status": "AVAILABLE"}, int(row["ts"]), "OBSERVED")
+                        point = sample_from_context({**row, "available": True, "status": "AVAILABLE",
+                                                     "ib_available": row.get("ib_high") is not None and row.get("ib_low") is not None},
+                                                    int(row["ts"]), "OBSERVED")
                         if point:
                             found[point["ts"]] = point
                     except (ValueError, TypeError, KeyError):

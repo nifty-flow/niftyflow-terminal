@@ -253,7 +253,10 @@
       session_date:source.session_date||null,session_coverage:source.session_coverage||'UNKNOWN'};
     for(const k of AMT_KEYS)sample[k]=finite(source[k]);
     if(source.ib_available===false){sample.ib_high=null;sample.ib_low=null;}
-    return AMT_KEYS.slice(0,4).some(k=>sample[k]!==null)?sample:null;
+    const recordedIb=source.ib_available===true ||
+      (source.ib_available==null&&source.source==='OBSERVED'&&!!source.session_date);
+    return AMT_KEYS.slice(0,4).some(k=>sample[k]!==null) ||
+      (recordedIb&&sample.ib_high!==null&&sample.ib_low!==null)?sample:null;
   }
   function amtSamplesToSegments(samples,key,start,end,maxGapMs=45000){
     // No future samples and NO back-paint of the current VAH/VAL/VWAP into history.
@@ -910,7 +913,8 @@
       const p=this.levelAt(target);
       const el=this.mount.querySelector('.nf-amt-readout');
       if(!el)return;
-      el.textContent=p?`${hoverTs?'HISTORICAL CURSOR':'LATEST OBSERVED'} ${timeText(p.ts)} · VWAP ${formatPrice(p.vwap)} · VAH ${formatPrice(p.vah)} · VAL ${formatPrice(p.val)} · VPOC ${formatPrice(p.vpoc)} · ${p.source==='RECOVERED_5M_CLOSE'?'5M close checkpoint':'observed trail'}${p.session_coverage==='PARTIAL'?' · PARTIAL COVERAGE':''}`
+      const stale=!hoverTs&&p&&Number(this.clock)-p.ts>45000;
+      el.textContent=p?`${hoverTs?'HISTORICAL CURSOR':stale?'HISTORICAL / STALE':'LATEST OBSERVED'} ${timeText(p.ts)} · VWAP ${formatPrice(p.vwap)} · VAH ${formatPrice(p.vah)} · VAL ${formatPrice(p.val)} · VPOC ${formatPrice(p.vpoc)} · IB H ${formatPrice(p.ib_high)} · IB L ${formatPrice(p.ib_low)} · ${p.source==='RECOVERED_5M_CLOSE'?'5M close checkpoint':'observed trail'}${p.session_coverage==='PARTIAL'?' · PARTIAL COVERAGE':''}`
         :'No observed AMT level history yet. Historical values are never fabricated.';
     }
     visibleAmtTrail(start,end){
@@ -1156,10 +1160,16 @@
       const events=this.visibleEvents().slice(-70).reverse();
       this.mount.querySelector('.nf-journal-count').textContent=String(events.length)+(this.mode==='replay'?' visible':' recent');
       const journal=this.mount.querySelector('.nf-journal');
+      const observed=[...this.events.values()].some(e=>e.ts<=Number(this.clock||0));
+      const amt=this.marketState?.amt_5m||{};
+      const emptyReason=observed?'No candidate events pass the selected strength filter at this time.'
+        :amt.volume_status==='UNKNOWN'
+          ?`No finalized candidate events as of this time. Futures volume lineage UNKNOWN (${safeText(Array.isArray(amt.volume_reasons)?amt.volume_reasons.join(', ')||'unavailable':'unavailable')}); classified flow is unavailable.`
+          :'No finalized candidate events within the observed session.';
       journal.innerHTML=events.length?events.map(e=>{
         const type=TYPES[e.classification];const selected=this.selected===e.id?' selected':'';
         return `<button class="nf-event-row${selected}" data-nf-event="${safeText(e.id)}"><span class="nf-event-glyph ${type.css} ${String(e.direction||'').toLowerCase()}">${type.short}</span><span><b>${safeText(type.name)}</b><small>${timeText(e.ts)} · ${formatPrice(e.price)} · ${safeText(e.direction||'—')} · ${eventScore(e).toFixed(0)}/${MAX_SCORES[e.classification]||'—'} ${strengthBand(e)}</small></span></button>`;
-      }).join(''):'<div class="nf-placeholder">No finalized candidate events within the observed session.</div>';
+      }).join(''):`<div class="nf-placeholder">${emptyReason}</div>`;
       journal.querySelectorAll('[data-nf-event]').forEach(b=>b.addEventListener('click',()=>this.selectEvent(b.dataset.nfEvent)));
     }
     selectEvent(id){
@@ -1212,7 +1222,7 @@
         <div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[p.entry_reference_price,p.stop_loss,p.target_1,p.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',p.gross_reward_risk_1)}${sf('Rationale',p.explanation)}${sf('Option',`${o.option_type||'—'} ${o.strike||'—'} ${o.expiry||'—'}`)}${sf('Option status',o.status)}${sf('Option limitation',(o.reasons||[]).join(', ')||'—')}</div></details>`;
       }).join('');
       const strategyHtml=`<div class="nf-setup-details">AMT + absorption V1: ${safeText(strategy.regime||'UNKNOWN')} · ${safeText(strategy.absorption_status||'INSUFFICIENT_EVIDENCE')} · ${safeText(strategy.reason||'')}</div>
-        <div class="nf-paper-facts">${sf('VAH / POC / VAL',[amt.vah,amt.vpoc,amt.val].map(formatPrice).join(' / '))}${sf('IB high / low',[amt.ib_high,amt.ib_low].map(formatPrice).join(' / '))}${sf('Auction evidence',(strategy.evidence||[]).join(', '))}</div>
+        <div class="nf-paper-facts">${sf('VAH / POC / VAL',[amt.vah,amt.vpoc,amt.val].map(formatPrice).join(' / '))}${sf('IB high / low',[amt.ib_high,amt.ib_low].map(formatPrice).join(' / '))}${sf('Volume evidence',[amt.volume_status,...(Array.isArray(amt.volume_reasons)?amt.volume_reasons:[])].filter(Boolean).join(' · ')||'Unavailable')}${sf('Auction evidence',(strategy.evidence||[]).join(', '))}</div>
         ${latest?`<details open><summary>${safeText(latest.setup_type)} · ${safeText(latest.direction)} · ${safeText(timeText(latest.timestamp_ms))}</summary>
         <div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[latest.entry_reference_price,latest.stop_loss,latest.target_1,latest.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',latest.gross_reward_risk_1)}${sf('Rationale',latest.explanation)}${sf('Option',`${opt.option_type||'—'} ${opt.strike||'—'} ${opt.expiry||'—'}`)}${sf('Option status',opt.status)}${sf('Premium / capital',`${opt.planned_entry_premium??'—'} / ₹${opt.capital_required??'—'}`)}${sf('Greeks / IV',`${opt.delta??'—'} / ${opt.gamma??'—'} / ${opt.theta??'—'} / ${opt.iv??'—'}`)}${sf('Spread / quote age',`${opt.spread_pct??'—'} / ${opt.quote_age_ms??'—'} ms`)}${sf('Paper execution',opt.execution_status||'NOT_ENTERED')}${sf('Rejection',(opt.reasons||[]).join(', ')||'—')}</div></details>`:''}`;
       const sc=setup.setup||{};
@@ -1467,7 +1477,8 @@
           if(last&&finite(last[key])!==null){
             const y=yAt(last[key]);if(y<top+11||y>top+ph-8)continue;
             ctx.font='bold 10px ui-sans-serif,system-ui';ctx.fillStyle=col;
-            ctx.fillText(`${name} ${formatPrice(last[key])}`,left+7,clamp(y-10,top+10,top+ph-10));
+            const historical=Number(this.clock||end)-last.ts>45000;
+            ctx.fillText(`${historical?'HIST ':''}${name} ${formatPrice(last[key])}`,left+7,clamp(y-10,top+10,top+ph-10));
           }
         }
       }
