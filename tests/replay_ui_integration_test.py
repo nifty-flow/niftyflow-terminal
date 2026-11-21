@@ -74,6 +74,43 @@ def test_build_and_read():
     finally:
         rt.merge_records=old
 
+
+def test_research_cache_separates_approximate_and_verified_levels():
+    base=1791171900000
+    records=[]
+    for i,ts in enumerate((base,base+3000,base+3200,base+4200,base+4500),1):
+        records.append(ReplayRecord(ts,0,i,'depth',make_book(ts)))
+    for i,(offset,volume) in enumerate(((0,1000),(3000,1050),(3200,1060),(4200,1070)),10):
+        packet=futures(base+offset,100.5,volume)
+        packet.update(security_id='99',exchange_segment=2)
+        records.append(ReplayRecord(base+offset,1,i,'futures',packet))
+    records.sort(key=lambda r:r.sort_key())
+    def fake_merge(config,stats):
+        return iter(records),{'date':config.date,'start_time':'09:15','end_time':'09:20',
+                              'warmup_minutes':0,'depth_files':[],'futures_files':[],'spot_files':[]}
+    old=rt.merge_records;rt.merge_records=fake_merge
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            cfg=ReplayConfig(date='2026-10-05',depth_dir=Path(td),futures_dir=Path(td),
+                             start_time=dt_time(9,15),end_time=dt_time(9,20),warmup_minutes=0)
+            path=Path(td)/'research.sqlite'
+            rt.ReplayTimelineBuilderV1(path,frame_interval_ms=100,replay_mode='approximate').build(cfg)
+            cache=rt.ReplayCache.open(path)
+            try:
+                assert cache.meta()['replay_mode']=='approximate'
+                before=cache.get_frame(cache.nearest_seq_at_or_before_ts(base+1000))['market_state']
+                after=cache.get_frame(cache.frame_count())['market_state']
+                assert before['amt_5m'].get('vah') is None
+                assert after['amt_5m_verified']['vah'] is None
+                assert after['amt_5m']['profile_quality']=='REPLAY_APPROXIMATE_PARTIAL'
+                assert after['amt_5m']['vpoc'] is not None
+                assert after['amt_absorption_research_v1']['evaluation_mode']=='REPLAY_RESEARCH_ONLY'
+                assert after['amt_absorption_v1']['regime']=='UNKNOWN'
+            finally:
+                cache.close()
+    finally:
+        rt.merge_records=old
+
 if __name__=='__main__':
     test_build_and_read()
     print('Interactive Replay UI integration tests: PASS')

@@ -191,27 +191,29 @@ def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=
         end = str(payload.get("end", "15:40"))
         warmup = int(payload.get("warmup", 5))
         frame_ms = int(payload.get("frame_interval_ms", 100))
+        mode = str(payload.get('mode', 'strict'))
         try:
-            return manager.prepare(date_text, start, end, warmup, frame_ms)
+            return manager.prepare(date_text, start, end, warmup, frame_ms, mode)
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
 
     @app.get("/api/replay/resolve")
-    async def replay_resolve(date: str, start: str="09:15", end: str="15:40", warmup:int=5, frame_interval_ms:int=100)->Dict[str,Any]:
+    async def replay_resolve(date: str, start: str="09:15", end: str="15:40", warmup:int=5, frame_interval_ms:int=100, mode:str='strict')->Dict[str,Any]:
         try:
-            return manager.resolve(date,start,end,warmup,frame_interval_ms)
+            return manager.resolve(date,start,end,warmup,frame_interval_ms,mode)
         except Exception as exc:
             return {"status":"error","error":str(exc)}
 
     @app.get("/api/replay/analyst-history")
     async def replay_analyst_history(date: str, start: str="09:15", end: str="15:40",
-                                     warmup: int=5, from_ts: int=0, to_ts: int=0) -> Dict[str, Any]:
+                                     warmup: int=5, from_ts: int=0, to_ts: int=0,
+                                     mode: str='strict') -> Dict[str, Any]:
         # Bounded, read-only access to *completed* timeline data. This endpoint
         # never initiates a replay job or touches the live ingestion pipeline.
         if from_ts <= 0 or to_ts < from_ts or to_ts-from_ts > 20*60_000:
             return {"status":"error","error":"Invalid window; maximum 20 minutes"}
         try:
-            ready = manager.find_ready(date,start,end,warmup,250)
+            ready = manager.find_ready(date,start,end,warmup,250,mode)
             if not ready:
                 return {"status":"not_ready","samples":[]}
             path=Path(ready['cache_path'])
@@ -240,8 +242,8 @@ def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=
         return job
 
     @app.get("/api/replay/meta")
-    async def replay_meta(date: str, start: str = "09:15", end: str = "15:40", warmup: int = 5, frame_interval_ms: int = 100) -> Dict[str, Any]:
-        ready = manager.find_ready(date, start, end, warmup, frame_interval_ms)
+    async def replay_meta(date: str, start: str = "09:15", end: str = "15:40", warmup: int = 5, frame_interval_ms: int = 100, mode: str='strict') -> Dict[str, Any]:
+        ready = manager.find_ready(date, start, end, warmup, frame_interval_ms, mode)
         if not ready:
             return {"status":"missing", "date":date}
         cache = ReplayCacheView(Path(ready['cache_path']),date,start,end)
@@ -251,8 +253,8 @@ def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=
             cache.close()
 
     @app.get("/api/replay/events")
-    async def replay_events(date: str, start: str = "09:15", end: str = "15:40", warmup: int = 5, frame_interval_ms: int = 100) -> Dict[str, Any]:
-        ready = manager.find_ready(date,start,end,warmup,frame_interval_ms)
+    async def replay_events(date: str, start: str = "09:15", end: str = "15:40", warmup: int = 5, frame_interval_ms: int = 100, mode: str='strict') -> Dict[str, Any]:
+        ready = manager.find_ready(date,start,end,warmup,frame_interval_ms,mode)
         if not ready:return {"status":"missing","events":[]}
         cache=ReplayCacheView(Path(ready['cache_path']),date,start,end)
         try:
@@ -277,7 +279,8 @@ def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=
                     end = str(message.get("end", "15:40"))
                     warmup = int(message.get("warmup", 5))
                     frame_ms = int(message.get("frame_interval_ms", 100))
-                    ready = manager.find_ready(date_text,start,end,warmup,frame_ms)
+                    mode = str(message.get('mode', 'strict'))
+                    ready = manager.find_ready(date_text,start,end,warmup,frame_ms,mode)
                     if ready:
                         await session.load(Path(ready['cache_path']),date_text,start,end)
                     else:

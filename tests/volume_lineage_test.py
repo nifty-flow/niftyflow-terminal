@@ -44,17 +44,80 @@ def test_missing_counter_does_not_become_zero_or_recover(middle):
     assert engine.last_flow_event is None and engine.cvd == 0
 
 
-def test_decrease_keeps_diagnostic_estimator_but_cancels_flow():
+def test_decrease_excludes_crossing_packet_then_recovers_local_flow():
     engine = TradeEngine(); amt = AMTContextEngineV1()
-    rows = [engine.apply(packet(v,i*100)) for i,v in enumerate([100,90,105])]
+    rows = [engine.apply(packet(v,i*100)) for i,v in enumerate([100,90,105,120])]
     for row in rows: amt.on_trade(row)
-    assert [r['volume_delta'] for r in rows] == [0,0,15]
+    assert [r['volume_delta'] for r in rows] == [0,0,15,15]
     assert rows[-1]['volume_status'] == 'UNKNOWN'
-    assert engine.last_flow_event is None and engine.cvd == 0
+    assert rows[1]['flow_segment_boundary'] is True
+    assert rows[1]['eligible_volume_delta'] == 0
+    assert rows[2]['flow_segment_status'] == 'BASELINE'
+    assert rows[2]['eligible_volume_delta'] == 0
+    assert rows[3]['flow_segment_status'] == 'ELIGIBLE'
+    assert engine.last_flow_event is not None and engine.cvd == 15
     context = amt.context()
     assert context['volume_status'] == 'UNKNOWN'
     assert context['session_coverage'] != 'OPEN_ANCHORED'
     assert context['vpoc'] is None and context['vwap'] is None
+
+
+def test_gap_crossing_increment_is_unallocated_and_multiple_segments_recover():
+    engine = TradeEngine()
+    rows = [engine.apply(packet(v, offset)) for offset, v in
+            [(0, 100), (3000, 150), (3100, 165), (6200, 200), (6300, 215)]]
+    assert [r['eligible_volume_delta'] for r in rows] == [0, 0, 15, 0, 15]
+    assert rows[-1]['unallocated_volume'] == 85
+    assert rows[-1]['volume_gap_count'] == 2
+    assert rows[-1]['volume_status'] == 'UNKNOWN'
+    assert rows[-1]['flow_segment_status'] == 'ELIGIBLE'
+    assert engine.estimated_buy == 30
+
+
+def test_repeated_counter_decreases_never_reuse_anomalous_increment():
+    engine = TradeEngine()
+    rows = [engine.apply(packet(v, i*100)) for i,v in
+            enumerate([100, 90, 105, 95, 110, 125])]
+    assert [r['eligible_volume_delta'] for r in rows] == [0, 0, 0, 0, 0, 15]
+    assert rows[-1]['counter_decrease_count'] == 2
+    assert rows[-1]['flow_segment_id'] == 5
+    assert rows[-1]['volume_status'] == 'UNKNOWN'
+
+
+def test_replay_approximate_profile_keeps_strict_levels_unavailable():
+    trade = TradeEngine()
+    strict = AMTContextEngineV1()
+    approximate = AMTContextEngineV1(approximate_profile=True)
+    for offset, volume, price in [(0, 100, 100.5), (3000, 150, 100.5),
+                                  (3100, 165, 101.0), (3200, 180, 101.0)]:
+        row = trade.apply({**packet(volume, offset), 'ltp':price,
+                           'best_ask_price':price})
+        strict_context = strict.on_trade(row)
+        approximate_context = approximate.on_trade(row)
+    strict_context = strict.context(BASE+6000)
+    approximate_context = approximate.context(BASE+6000)
+    assert strict_context['vah'] is None and strict_context['vpoc'] is None
+    assert approximate_context['profile_quality'] == 'REPLAY_APPROXIMATE_PARTIAL'
+    assert approximate_context['volume_status'] == 'UNKNOWN'
+    assert approximate_context['profile_volume'] == 30
+    assert approximate_context['unallocated_volume'] == 50
+    assert all(approximate_context[k] is not None for k in ('vah','val','vpoc','vwap'))
+
+
+def test_feature_quality_keeps_session_and_segment_separate():
+    trade=TradeEngine(); feature=UnifiedFeatureEngineV1(); amt=AMTContextEngineV1()
+    for offset, volume in [(0,100),(3000,150),(3100,165),(3200,180)]:
+        row=trade.apply(packet(volume,offset))
+        feature.on_trade(row)
+        feature.update_context(amt_5m=amt.on_trade(row))
+    strict=feature.snapshot(BASE+3200,record=False)
+    segment=feature.snapshot(BASE+3200,record=False,segment_evidence=True)
+    assert strict['data_quality']['volume_status']=='UNKNOWN'
+    assert segment['data_quality']['volume_status']=='UNKNOWN'
+    assert segment['data_quality']['flow_segment_status']=='ELIGIBLE'
+    assert segment['data_quality']['unallocated_volume']==50
+    assert strict['availability']['flow'] is False
+    assert segment['delta']==15
 
 
 def test_normalizer_preserves_missing_counter():
@@ -249,7 +312,9 @@ def test_old_ui_cache_is_preserved_and_rejected(tmp_path):
     path = tmp_path/'legacy.sqlite'
     builder = ReplayTimelineBuilderV1(path)
     connection = builder._init_db()
-    connection.execute('INSERT INTO meta VALUES(?,?)',('cache_version',json.dumps(CACHE_VERSION.removesuffix('-PreviousSessionLineageV1'))))
+    legacy_version = CACHE_VERSION.replace('V1.13-', 'V1.12-').replace('-SegmentFlowV1-ReplayApproxProfileV1', '')
+    assert legacy_version != CACHE_VERSION
+    connection.execute('INSERT INTO meta VALUES(?,?)',('cache_version',json.dumps(legacy_version)))
     connection.commit(); connection.close()
     before = path.read_bytes()
     with pytest.raises(ValueError,match='Incompatible cache preserved'):

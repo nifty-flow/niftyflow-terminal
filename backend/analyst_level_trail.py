@@ -42,6 +42,8 @@ def sample_from_context(context: Mapping[str, Any], observed_ts: int, source: st
         "ts": int(observed_ts), "session_date": session,
         "source": source, "session_coverage": context.get("session_coverage", "UNKNOWN"),
         "profile_method": context.get("profile_method"),
+        "profile_quality": context.get("profile_quality", "UNKNOWN"),
+        "unallocated_volume": context.get("unallocated_volume", 0),
     }
     for key in LEVEL_KEYS:
         result[key] = val(key) if key not in ("ib_high", "ib_low") or ib_available else None

@@ -22,6 +22,7 @@
     <div class="field"><span>Date</span><select id="dateSelect"></select></div>
     <div class="field"><span>Start</span><input id="startTime" type="time" value="09:15"></div>
     <div class="field"><span>End</span><input id="endTime" type="time" value="15:40"></div>
+    <div class="field"><span>AMT profile</span><select id="profileMode"><option value="strict">Strict evidence</option><option value="approximate">Replay approximation · research only</option></select></div>
     <div class="field"><span>Cached capture</span><select id="frameMs"><option value="250" selected>250 ms · reusable</option></select></div>
     <div class="status"><span class="dot" id="prepDot"></span><small id="prepStatus">Choose a day and prepare the replay cache.</small></div>
     <button class="btn primary" id="prepareBtn">PREPARE / LOAD</button>
@@ -171,14 +172,15 @@ function persistSelection(overrides={}){
   try{
     const previous=loadSaved();
     const next={...previous, date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,
+      mode:$('profileMode').value,
       frame:250,...overrides};
-    if(previous.date!==next.date||previous.start!==next.start||previous.end!==next.end){
+    if(previous.date!==next.date||previous.start!==next.start||previous.end!==next.end||previous.mode!==next.mode){
       delete next.lastTs;delete next.lastSeq;delete next.autoLoad;
     }
     localStorage.setItem(REPLAY_UI_KEY,JSON.stringify(next));
   }catch(_){ /* preferences optional in private browsing */ }
 }
-function selection(){return {date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,warmup:5,frame_interval_ms:250}}
+function selection(){return {date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,mode:$('profileMode').value,warmup:5,frame_interval_ms:250}}
 function jobStage(d){
   const panel=$('prepProgressPanel'), stage=$('prepStage'), percent=$('prepPct'), bar=$('prepBar'), details=$('prepDetails');
   const status=String(d.status||'missing');
@@ -203,6 +205,7 @@ async function loadDates(){
       sel.value=j.dates.includes(saved.date)?saved.date:j.dates[j.dates.length-1];
       if(/^\d\d:\d\d$/.test(saved.start||''))$('startTime').value=saved.start;
       if(/^\d\d:\d\d$/.test(saved.end||''))$('endTime').value=saved.end;
+      $('profileMode').value=saved.mode==='approximate'?'approximate':'strict';
       await resolveExisting(true);
     }else{sel.add(new Option('No data dates',''));setPrep('bad','No recorded depth/futures day found under NIFTY_DATA_ROOT.')}
   }catch(e){setPrep('bad','Cannot load replay dates: '+e.message)}
@@ -282,7 +285,7 @@ function connectReplay(date,start,end,frame){
   const token=++reconnectGeneration;
   const proto=location.protocol==='https:'?'wss':'ws';
   const ws=new WebSocket(`${proto}://${location.host}/ws/replay`);S.ws=ws;
-  ws.onopen=()=>ws.send(JSON.stringify({action:'load',date,start,end,warmup:5,frame_interval_ms:250}));
+  ws.onopen=()=>ws.send(JSON.stringify({action:'load',date,start,end,mode:selection().mode,warmup:5,frame_interval_ms:250}));
   ws.onmessage=e=>{if(token===reconnectGeneration)handleReplay(JSON.parse(e.data))};
   ws.onclose=()=>{if(token!==reconnectGeneration)return;if(S.playing){S.playing=false;$('playBtn').textContent='▶ PLAY'}setPrep('warn','Replay connection closed. Prepared cache remains saved; click Prepare / Load to reconnect.')};
   ws.onerror=()=>setPrep('warn','WebSocket connection issue. Prepared cache remains saved.');
@@ -359,7 +362,7 @@ function renderHeatmap(){drawHeatmap()}
 function seekSeq(seq){if(!S.loaded)return;S.playing=false;$('playBtn').textContent='▶ PLAY';send({action:'seek_seq',seq:Number(seq)})}
 function togglePlay(){if(!S.loaded)return;if(S.playing){send({action:'pause'})}else{const speed=Number($('speed').value);S.playing=true;$('playBtn').textContent='⏸ PAUSE';send({action:'play',speed})}}
 $('prepareBtn').onclick=prepare;
-for(const id of ['dateSelect','startTime','endTime'])$(id).addEventListener('change',()=>{
+for(const id of ['dateSelect','startTime','endTime','profileMode'])$(id).addEventListener('change',()=>{
   persistSelection({autoLoad:false});
   resolveExisting(false);
 });$('playBtn').onclick=togglePlay;$('stepBack').onclick=()=>send({action:'step',delta:-1});$('stepForward').onclick=()=>send({action:'step',delta:1});$('homeBtn').onclick=()=>seekSeq(1);$('endBtn').onclick=()=>seekSeq(Number($('timeline').max));$('prevEvent').onclick=()=>send({action:'jump_event',direction:'prev'});$('nextEvent').onclick=()=>send({action:'jump_event',direction:'next'});$('timeline').onchange=e=>seekSeq(e.target.value);$('speed').onchange=e=>{S.speed=Number(e.target.value);send({action:'set_speed',speed:S.speed})};window.onresize=()=>drawHeatmap();$('legacyReplayDetails')?.addEventListener('toggle',function(){if(this.open){drawHeatmap();renderDom();}});loadDates();

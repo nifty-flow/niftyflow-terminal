@@ -35,12 +35,15 @@ class StrategyConfig:
     maximum_capital: float = 50_000.0
 
 
-def classify_regime(amt: Mapping[str, Any]) -> dict[str, Any]:
+def classify_regime(amt: Mapping[str, Any], *, allow_replay_approximate: bool = False) -> dict[str, Any]:
     """Only completed bars and as-of AMT references may establish a regime."""
     bars = amt.get('recent_completed_bars') or []
     vah, val, poc = (number(amt.get(k)) for k in ('vah', 'val', 'vpoc'))
-    if (amt.get('session_coverage') != 'OPEN_ANCHORED' or
-        amt.get('volume_status') == 'UNKNOWN' or len(bars) < 3 or
+    approximate = (allow_replay_approximate and amt.get('profile_evaluation_mode') == 'REPLAY_ONLY'
+                   and amt.get('profile_quality') == 'REPLAY_APPROXIMATE_PARTIAL'
+                   and amt.get('price_coverage_ok') is True)
+    if ((not approximate and (amt.get('session_coverage') != 'OPEN_ANCHORED' or
+         amt.get('volume_status') == 'UNKNOWN')) or len(bars) < 3 or
         None in (vah, val, poc)):
         return {'regime': 'UNKNOWN', 'evidence': ['INSUFFICIENT_CAUSAL_AMT']}
     recent = bars[-3:]
@@ -146,8 +149,9 @@ def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: i
 
 
 class StrategyEngineV1:
-    def __init__(self, config: StrategyConfig | None = None):
+    def __init__(self, config: StrategyConfig | None = None, *, research_only: bool = False):
         self.config = config or StrategyConfig()
+        self.research_only = bool(research_only)
         self.day = None
         self.last_ts = 0
         self.pending = None
@@ -288,9 +292,12 @@ class StrategyEngineV1:
         amt, execution = state.get('amt_5m') or {}, state.get('execution_1m') or {}
         if isinstance(amt.get('timestamp_ms'),int) and amt['timestamp_ms'] > ts:
             amt = {}
-        regime = classify_regime(amt)
+        regime = classify_regime(amt, allow_replay_approximate=self.research_only)
         result = {'timestamp_ms':ts, 'session_date':day, **regime, 'absorption_status':'INSUFFICIENT_EVIDENCE',
                   'plans':list(self.plans), 'reason':None}
+        if self.research_only:
+            result['evaluation_mode'] = 'REPLAY_RESEARCH_ONLY'
+            result['profile_quality'] = amt.get('profile_quality', 'UNAVAILABLE')
         if regime['regime'] == 'UNKNOWN':
             result['reason']='AUCTION_UNKNOWN'; return result
         event = state.get('absorption') or {}
@@ -384,8 +391,14 @@ class StrategyEngineV1:
             if any(old['plan_id'] == plan['plan_id'] for old in self.plans):
                 self.pending=None
                 return result
-            plan['options_plan'] = option_plan(plan, market, ts, self.config)
-            if persist is not None:
+            if self.research_only:
+                plan.update(status='RESEARCH_ONLY', evidence_quality='PROFILE_INCOMPLETE',
+                            evaluation_mode='REPLAY_RESEARCH_ONLY')
+                plan['options_plan'] = {'status':'NOT_EXECUTABLE', 'reasons':['RESEARCH_ONLY_PROFILE_INCOMPLETE'],
+                    'execution_status':'NOT_ENTERED', 'realized_pnl':None, 'paper_only':True}
+            else:
+                plan['options_plan'] = option_plan(plan, market, ts, self.config)
+            if persist is not None and not self.research_only:
                 try:
                     if persist(plan) is not True:
                         self.pending=None

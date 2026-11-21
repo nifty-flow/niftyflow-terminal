@@ -492,9 +492,13 @@ def publish_market_state(*, force: bool = False) -> None:
 def volume_evidence(payload):
     """Analytical metadata only; never changes primary observations."""
     reasons = set(state.trade.volume_reasons) | set(amt_context_engine.volume_reasons)
+    result = dict(payload)
+    if state.trade.flow_segment_id:
+        result.update(flow_segment_id=state.trade.flow_segment_id,
+                      flow_segment_status='INELIGIBLE' if state.trade.flow_segment_blocked else 'ELIGIBLE')
     if not reasons:
-        return payload
-    result = {**payload, 'volume_status': 'UNKNOWN', 'volume_reasons': sorted(reasons)}
+        return result
+    result.update(volume_status='UNKNOWN', volume_reasons=sorted(reasons))
     if isinstance(result.get('ui_payload'), dict):
         result['ui_payload'] = {**result['ui_payload'], 'volume_status': 'UNKNOWN'}
     return result
@@ -645,6 +649,9 @@ def on_futures(response: dict[str, Any]) -> None:
             planner.enqueue_future(sid, price_manual, int(ts_manual), True, response.get('__local_ipc_ref'))
 
     payload = state.trade.apply(response)
+    if payload.get('flow_segment_boundary'):
+        with event_engine_lock:
+            event_engine.discard_pending_at_discontinuity()
     feature_engine.on_trade(payload)
     amt_context = amt_context_engine.on_trade(payload)
     feature_engine.update_context(amt_5m=amt_context)

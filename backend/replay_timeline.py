@@ -25,7 +25,7 @@ from .replay_engine import (
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.12-AMTAbsorptionStrategyV1-Analyst-Trail-V1-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1-VolumeLineageV1-PreviousSessionLineageV1"
+CACHE_VERSION = "NIFTYFlow-Replay-UI-V1.13-AMTAbsorptionStrategyV1-Analyst-Trail-V1-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1-VolumeLineageV1-PreviousSessionLineageV1-SegmentFlowV1-ReplayApproxProfileV1"
 
 
 def _json_pack(payload: Mapping[str, Any]) -> bytes:
@@ -235,6 +235,9 @@ def _trade_state(replay: ReplayEngineV1, last_flow: Optional[Dict[str, Any]], la
         "volume_delta": latest.get('volume_delta'),
         "volume_status": latest.get('volume_status', 'CONSISTENT'),
         "volume_reasons": list(latest.get('volume_reasons', [])),
+        "flow_segment_status": latest.get('flow_segment_status', 'UNKNOWN'),
+        "flow_segment_id": latest.get('flow_segment_id'),
+        "unallocated_volume": latest.get('unallocated_volume', 0),
         "estimated_buy": t.estimated_buy,
         "estimated_sell": t.estimated_sell,
         "estimated_delta": t.estimated_buy - t.estimated_sell,
@@ -256,7 +259,11 @@ class ReplayTimelineBuilderV1:
     decimated to ``frame_interval_ms`` so the UI stays responsive.
     """
 
-    def __init__(self, cache_path: Path, frame_interval_ms: int = 100, *, paper_plans=None) -> None:
+    def __init__(self, cache_path: Path, frame_interval_ms: int = 100, *, paper_plans=None,
+                 replay_mode: str = 'strict') -> None:
+        if replay_mode not in ('strict', 'approximate'):
+            raise ValueError('Unsupported replay profile mode')
+        self.replay_mode = replay_mode
         self.cache_path = cache_path
         self.frame_interval_ms = max(25, int(frame_interval_ms))
         self._last_frame_ts = -1
@@ -305,6 +312,7 @@ class ReplayTimelineBuilderV1:
             try:
                 meta = existing.meta()
                 if (meta.get('cache_version') != CACHE_VERSION or
+                    meta.get('replay_mode', 'strict') != self.replay_mode or
                     meta.get('depth_reconstruction') != reconstruction or
                     meta.get('paper_plan_compatibility') != self.paper_plans.compatibility()):
                     raise ValueError('Incompatible cache preserved; select a new cache path for explicit preparation')
@@ -329,11 +337,14 @@ class ReplayTimelineBuilderV1:
         # RAM or duplicate them in the UI cache (research replay still retains
         # updates by default). Engine state and update counters are unchanged.
         replay = ReplayEngineV1(retain_zone_update_records=False, profile_stages=True, fast_zone_archive=True,
-                                paper_plans=self.paper_plans)
+                                paper_plans=self.paper_plans,
+                                replay_approximate_profile=self.replay_mode == 'approximate')
         # Previous-session value/IB references are built from futures only,
         # using dates strictly before the replay date. The replay engine itself
         # remains isolated and processes today's streams causally as usual.
         amt_seed = _seed_previous_session_amt(config, replay, progress_callback=progress_callback)
+        if replay.approximate_amt_engine is not None:
+            replay.approximate_amt_engine.seed_previous_session(replay.amt_context_engine._previous_session)
         seed_seconds = round(time.monotonic()-clock_start, 3)
         if progress_callback:
             progress_callback({"stage": "REPLAYING_ENGINES", "progress_pct": 5, "prior_seed": amt_seed.get("status")})
@@ -381,7 +392,8 @@ class ReplayTimelineBuilderV1:
                             (60000, start, ts, _json_pack(closed_1m)),
                         )
                         captured_bars[60_000].add(start)
-                amt = eng.amt_context_engine.context(ts)
+                amt = (eng.latest_approximate_amt if self.replay_mode == 'approximate'
+                       else eng.amt_context_engine.context(ts))
                 if ts - last_amt_sample_ts >= 15000 and ts >= evaluation_start_ms and ts <= evaluation_end_ms:
                     point = sample_from_context(amt, ts)
                     if point:
@@ -415,6 +427,12 @@ class ReplayTimelineBuilderV1:
             # _process_depth captured this same post-book liquidity state;
             # major region aggregation after it is read-only to zone_engine.
             zone_snapshot = eng.latest_zone_snapshot or eng.zone_engine.zones_snapshot(limit=100)
+            market_state = eng.feature_engine.snapshot(ts, record=False)
+            if self.replay_mode == 'approximate':
+                market_state['amt_5m_verified'] = market_state.get('amt_5m')
+                market_state['amt_5m'] = eng.latest_approximate_amt or {}
+                market_state['amt_absorption_research_v1'] = eng.latest_research_strategy or {}
+                market_state['replay_profile_mode'] = 'REPLAY_APPROXIMATE'
             frame = {
                 "ts": ts,
                 "paper_observation_cursor": processed,
@@ -425,7 +443,7 @@ class ReplayTimelineBuilderV1:
                 "strongest_bid": zone_snapshot.get("strongest_bid"),
                 "strongest_ask": zone_snapshot.get("strongest_ask"),
                 "zone_lifecycle_audit": zone_snapshot.get("lifecycle_audit", eng.zone_engine.lifecycle_audit()),
-                "market_state": eng.feature_engine.snapshot(ts, record=False),
+                "market_state": market_state,
                 "event_count": len(eng._event_records),
                 "zone_update_count": eng.stats["zone_update_records"],
             }
@@ -494,6 +512,7 @@ class ReplayTimelineBuilderV1:
         }
         meta = {
             "cache_version": CACHE_VERSION,
+            "replay_mode": self.replay_mode,
             "depth_reconstruction": reconstruction,
             "source_continuity": manifest.get("source_continuity", "UNKNOWN"),
             "source_qualified": False,

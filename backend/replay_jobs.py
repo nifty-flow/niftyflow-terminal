@@ -40,8 +40,8 @@ def _clock_ms(day: str, clock: str) -> int:
     return int(datetime.combine(datetime.strptime(day, '%Y-%m-%d').date(), _time(clock)).replace(tzinfo=ist).timestamp() * 1000)
 
 
-def _stable_id(date: str, start: str, end: str, warmup: int, compatibility=None) -> str:
-    value = json.dumps([CACHE_VERSION, CAPTURE_INTERVAL_MS, date, start, end, warmup,
+def _stable_id(date: str, start: str, end: str, warmup: int, compatibility=None, mode: str='strict') -> str:
+    value = json.dumps([CACHE_VERSION, CAPTURE_INTERVAL_MS, date, start, end, warmup, mode,
                         compatibility if compatibility is not None else PaperPlanIntegration().compatibility()], sort_keys=True)
     return hashlib.sha256(value.encode()).hexdigest()[:16]
 
@@ -72,9 +72,12 @@ class ReplayPreparationManager:
         if not 0 <= int(warmup) <= 30:
             raise ValueError('warmup must be between 0 and 30 minutes')
 
-    def _cache_path(self, date: str, start: str, end: str, warmup: int, frame_ms: int = 100) -> Path:
+    def _cache_path(self, date: str, start: str, end: str, warmup: int, frame_ms: int = 100,
+                    mode: str = 'strict') -> Path:
         self._validate(date, start, end, warmup)
-        identity = _stable_id(date, start, end, warmup, self.paper_inputs.compatibility())
+        if mode not in ('strict', 'approximate'):
+            raise ValueError('mode must be strict or approximate')
+        identity = _stable_id(date, start, end, warmup, self.paper_inputs.compatibility(), mode)
         return self.cache_root / f'replay_{date.replace("-", "")}_{start.replace(":", "")}_{end.replace(":", "")}_w{warmup}_{identity}{CACHE_SUFFIX}'
 
     def _config(self, date: str, start: str, end: str, warmup: int) -> ReplayConfig:
@@ -159,13 +162,16 @@ class ReplayPreparationManager:
         except Exception:
             return None
 
-    def find_ready(self, date: str, start: str, end: str, warmup: int, frame_ms: int=100) -> Optional[dict[str,Any]]:
+    def find_ready(self, date: str, start: str, end: str, warmup: int, frame_ms: int=100,
+                   mode: str='strict') -> Optional[dict[str,Any]]:
         self._validate(date,start,end,warmup)
+        if mode not in ('strict', 'approximate'):
+            raise ValueError('mode must be strict or approximate')
         candidates=[]
         # Only new validated atomic caches, never .tmp / WAL, and never old incompatible versions.
         for p in self.cache_root.glob('replay_*'+CACHE_SUFFIX):
             meta=self._cache_meta(p)
-            if not meta or meta.get('date')!=date or int(meta.get('warmup_minutes',-1))!=warmup:
+            if not meta or meta.get('replay_mode', 'strict')!=mode or meta.get('date')!=date or int(meta.get('warmup_minutes',-1))!=warmup:
                 continue
             a,b=meta.get('start_time'),meta.get('end_time')
             if not (a and b and a<=start and b>=end):
@@ -185,11 +191,11 @@ class ReplayPreparationManager:
         ready=self.find_ready(date_text,start,end,warmup,frame_ms)
         return Path(ready['cache_path']) if ready else None
 
-    def resolve(self,date:str,start:str,end:str,warmup:int=5,frame_ms:int=100)->dict[str,Any]:
-        ready=self.find_ready(date,start,end,warmup,frame_ms)
+    def resolve(self,date:str,start:str,end:str,warmup:int=5,frame_ms:int=100,mode:str='strict')->dict[str,Any]:
+        ready=self.find_ready(date,start,end,warmup,frame_ms,mode)
         if ready:
             return ready
-        jid=_stable_id(date,start,end,warmup,self.paper_inputs.compatibility())
+        jid=_stable_id(date,start,end,warmup,self.paper_inputs.compatibility(),mode)
         with self._lock:
             job=self.jobs.get(jid)
             if job:
@@ -200,13 +206,13 @@ class ReplayPreparationManager:
         return {'status':'missing','date':date,'start':start,'end':end,
             'capture_interval_ms':CAPTURE_INTERVAL_MS}
 
-    def prepare(self,date_text:str,start:str,end:str,warmup:int=5,frame_ms:int=100)->dict[str,Any]:
+    def prepare(self,date_text:str,start:str,end:str,warmup:int=5,frame_ms:int=100,mode:str='strict')->dict[str,Any]:
         self._validate(date_text,start,end,warmup)
-        ready=self.find_ready(date_text,start,end,warmup,frame_ms)
+        ready=self.find_ready(date_text,start,end,warmup,frame_ms,mode)
         if ready:
             return ready
-        jid=_stable_id(date_text,start,end,warmup,self.paper_inputs.compatibility())
-        path=self._cache_path(date_text,start,end,warmup,frame_ms)
+        jid=_stable_id(date_text,start,end,warmup,self.paper_inputs.compatibility(),mode)
+        path=self._cache_path(date_text,start,end,warmup,frame_ms,mode)
         with self._lock:
             existing=self.jobs.get(jid)
             if existing and existing.get('status') in ('preparing','queued'):
@@ -217,6 +223,7 @@ class ReplayPreparationManager:
             job={'job_id':jid,'status':'queued' if running else 'preparing',
                 'stage':'QUEUED' if running else 'STARTING','progress_pct':0,
                 'date':date_text,'start':start,'end':end,'warmup':warmup,
+                'replay_mode':mode,
                 'frame_interval_ms':CAPTURE_INTERVAL_MS,'capture_interval_ms':CAPTURE_INTERVAL_MS,
                 'cache_path':str(path),'error':None,'created_at':time.time(),
                 'updated_at':time.time(),'records_processed':0,'frames_written':0}
@@ -248,7 +255,8 @@ class ReplayPreparationManager:
             def progress(message:dict[str,Any])->None:
                 self._progress(jid,message)
             builder=ReplayTimelineBuilderV1(path,frame_interval_ms=CAPTURE_INTERVAL_MS,
-                                            paper_plans=self.paper_inputs.fork())
+                                            paper_plans=self.paper_inputs.fork(),
+                                            replay_mode=job.get('replay_mode', 'strict'))
             meta=builder.build(cfg,progress_callback=progress)
             if self._source_signature(**params)!=signature:
                 path.unlink(missing_ok=True)

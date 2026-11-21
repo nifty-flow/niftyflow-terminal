@@ -111,9 +111,11 @@ class AMTContextEngineV1:
         config: Optional[AMTContextConfig] = None,
         *,
         state_path: Optional[Path] = None,
+        approximate_profile: bool = False,
     ) -> None:
         self.config = config or AMTContextConfig()
         self.state_path = Path(state_path) if state_path is not None else None
+        self.approximate_profile = bool(approximate_profile)
         self._lock = threading.RLock()
         self._stats: dict[str, int] = {
             "trade_packets": 0,
@@ -136,6 +138,7 @@ class AMTContextEngineV1:
 
     def _reset_current_session(self) -> None:
         self._volume_reasons: set[str] = set()
+        self._quality_diagnostics: dict[str, Any] = {}
         self._session_date: Optional[str] = None
         self._session_open_ts: Optional[int] = None
         self._session_close_ts: Optional[int] = None
@@ -333,7 +336,7 @@ class AMTContextEngineV1:
         return (bin_index + 0.5) * self.config.profile_bin_size_points
 
     def _calculate_profile(self, timestamp_ms: int, *, force: bool = False) -> dict[str, Any]:
-        if self._volume_reasons:
+        if self._volume_reasons and not self.approximate_profile:
             return {"vpoc": None, "vah": None, "val": None, "vwap": None,
                     "profile_volume": _round(self._profile_total_volume),
                     "value_area_width": None, "profile_price_levels": len(self._profile)}
@@ -569,8 +572,9 @@ class AMTContextEngineV1:
         session_coverage = "OPEN_ANCHORED" if coverage_open and gap_ok else "PARTIAL" if is_available else "NO_DATA"
         if self._volume_reasons:
             flags.append("VOLUME_LINEAGE_UNKNOWN")
-            profile = {**profile, **{k: None for k in ('vpoc','vah','val','vwap','value_area_width')}}
-            current_value_location = "UNKNOWN"
+            if not self.approximate_profile:
+                profile = {**profile, **{k: None for k in ('vpoc','vah','val','vwap','value_area_width')}}
+                current_value_location = "UNKNOWN"
             session_coverage = "PARTIAL" if is_available else "NO_DATA"
         if is_available and session_coverage == "PARTIAL":
             flags.append("CURRENT_SESSION_PARTIAL")
@@ -604,6 +608,18 @@ class AMTContextEngineV1:
             "profile_price_levels": profile.get("profile_price_levels"),
             "profile_method": "FUTURES_CUMULATIVE_VOLUME_INCREMENT_ALLOCATED_TO_PACKET_LTP",
             "profile_method_note": "Volume increments from cumulative futures volume are assigned to the packet LTP; this is a developing approximation, not exact transaction-level volume-at-price.",
+            "profile_quality": ("REPLAY_APPROXIMATE_PARTIAL" if self.approximate_profile and self._volume_reasons
+                                else "LINEAGE_COMPLETE_PACKET_APPROXIMATION" if not self._volume_reasons
+                                else "UNAVAILABLE"),
+            "profile_evaluation_mode": "REPLAY_ONLY" if self.approximate_profile else "STRICT",
+            "unallocated_volume": self._quality_diagnostics.get('unallocated_volume', 0),
+            "volume_gap_count": self._quality_diagnostics.get('volume_gap_count', 0),
+            "counter_decrease_count": self._quality_diagnostics.get('counter_decrease_count', 0),
+            "counter_decrease_magnitude": self._quality_diagnostics.get('counter_decrease_magnitude', 0),
+            "gap_positive_counter_change": self._quality_diagnostics.get('gap_positive_counter_change', 0),
+            "segment_recovery_count": self._quality_diagnostics.get('segment_recovery_count', 0),
+            "eligible_volume_packets": self._quality_diagnostics.get('eligible_volume_packets', 0),
+            "observed_volume_increment": self._quality_diagnostics.get('observed_volume_increment', 0),
             "session_open": _round(self._session_open_price),
             "session_high": _round(self._session_high),
             "session_low": _round(self._session_low),
@@ -616,6 +632,7 @@ class AMTContextEngineV1:
             "ib_window_elapsed": ib_window_elapsed,
             "ib_available": ib_available,
             "session_coverage": session_coverage,
+            "price_coverage_ok": bool(coverage_open and gap_ok),
             "volume_status": "UNKNOWN" if self._volume_reasons else "CONSISTENT",
             "volume_reasons": sorted(self._volume_reasons),
             "first_trade_lag_ms": first_lag,
@@ -680,7 +697,7 @@ class AMTContextEngineV1:
         price = _num(trade.get("ltp", trade.get("price")))
         if ts is None or ts <= 0 or price is None or price <= 0:
             return self.context()
-        volume_delta = _num(trade.get("volume_delta")) or 0.0
+        volume_delta = _num(trade.get("eligible_volume_delta" if self.approximate_profile else "volume_delta")) or 0.0
         volume_delta = max(0.0, volume_delta)
         with self._lock:
             if self._last_input_ts is not None and ts < self._last_input_ts:
@@ -689,6 +706,10 @@ class AMTContextEngineV1:
                 self._stats["out_of_order_ignored"] += 1
                 return self._make_context(self._last_input_ts)
             self._stats["trade_packets"] += 1
+            self._quality_diagnostics = {k: trade.get(k, 0) for k in
+                ('unallocated_volume', 'volume_gap_count', 'counter_decrease_count',
+                 'counter_decrease_magnitude', 'gap_positive_counter_change',
+                 'segment_recovery_count', 'eligible_volume_packets', 'observed_volume_increment')}
             prior_ts = self._last_trade_ts
             self._last_input_ts = ts
             local = datetime.fromtimestamp(ts / 1000.0, tz=IST)
@@ -728,7 +749,7 @@ class AMTContextEngineV1:
 
             if trade.get('volume_status') == 'UNKNOWN':
                 self._volume_reasons.update(trade.get('volume_reasons') or ['VOLUME_LINEAGE_UNKNOWN'])
-            if self._volume_reasons:
+            if self._volume_reasons and not self.approximate_profile:
                 volume_delta = 0.0  # Never allocate an uncertain increment to the current LTP.
 
             # Only in-session packets contribute to coverage diagnostics. A

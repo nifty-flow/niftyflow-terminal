@@ -137,6 +137,29 @@ def test_balanced_edge_rejection(sign):
     assert p['auction_references']['defended_swing_extreme'] is not None
 
 
+def test_replay_approximate_plan_is_research_only_and_never_persisted():
+    a=amt()
+    a.update(session_coverage='PARTIAL',volume_status='UNKNOWN',
+             profile_evaluation_mode='REPLAY_ONLY',profile_quality='REPLAY_APPROXIMATE_PARTIAL',
+             price_coverage_ok=True,previous_session_usable=False,
+             previous_vah=None,previous_val=None,previous_vpoc=None)
+    assert classify_regime(a)['regime']=='UNKNOWN'
+    engine=StrategyEngineV1(research_only=True)
+    persisted=[]
+    level=a['val']; test=level+1
+    engine.on_market_state(state(TS,a,test,TS-60000,22445,22410,22465))
+    candidate=engine.on_market_state(state(TS+1000,a,test,TS-60000,22445,22410,22465,
+                                           event('SELL',TS+1000),test))
+    assert candidate['absorption_status']=='ABSORPTION_CANDIDATE'
+    result=engine.on_market_state(state(TS+60000,a,level+10,TS+60000,level+10,level,level+11),
+                                  persist=lambda plan:persisted.append(plan))
+    plan=result['new_plan']
+    assert plan['status']=='RESEARCH_ONLY'
+    assert plan['evidence_quality']=='PROFILE_INCOMPLETE'
+    assert plan['options_plan']['status']=='NOT_EXECUTABLE'
+    assert persisted==[]
+
+
 @pytest.mark.parametrize('sign', [1,-1])
 def test_trend_pullback(sign):
     _,result=trend(sign)
