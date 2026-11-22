@@ -151,6 +151,26 @@ class ReplayConnection:
 def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=None) -> ReplayPreparationManager:
     manager = ReplayPreparationManager(base_dir, paper_evidence_path=paper_evidence_path)
 
+    @app.get('/api/replay/trade-quality-v1')
+    async def replay_trade_quality_v1(date: str, as_of_ms: int, mode: str = 'strict') -> Dict[str, Any]:
+        # Optional offline sidecar. It never changes a replay cache or live state.
+        if mode != 'approximate':
+            return dict(status='disabled', decisions=[])
+        try:
+            datetime.strptime(date, '%Y-%m-%d')
+        except ValueError:
+            return dict(status='error', error='Invalid replay date', decisions=[])
+        path = base_dir / 'outputs' / 'niftyflow_trade_quality_v1' / 'all_136_plan_quality_decisions.csv'
+        if not path.is_file():
+            return dict(status='missing', error='Run the detached trade quality audit locally', decisions=[])
+        import csv
+        def _read():
+            with path.open(newline='', encoding='utf-8-sig') as handle:
+                return [row for row in csv.DictReader(handle)
+                        if row.get('date') == date and int(row.get('signal_ts_ms') or 0) <= as_of_ms]
+        return dict(status='ready', as_of_ms=as_of_ms, decisions=await asyncio.to_thread(_read),
+                    label='RESEARCH_ONLY / PROFILE_INCOMPLETE')
+
     @app.get('/api/replay/paper-observations')
     async def replay_paper_observations(date: str, as_of_ms: int, start: str='09:15',
                                         end: str='15:40', warmup: int=5) -> Dict[str, Any]:

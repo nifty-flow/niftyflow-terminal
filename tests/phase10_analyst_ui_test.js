@@ -36,4 +36,14 @@ assert.equal(stub.visibleCandles().length,0,'Future candle visible during past s
 stub.clock=base+62000;
 assert.equal(stub.visibleEvents().length,1);
 assert.equal(stub.visibleCandles().length,1);
+const quality=Object.create(AnalystChart.prototype);
+quality.mode='replay';quality.clock=base+1000;quality.renderContext=()=>{};
+quality.setReplayQuality([{plan_id:'EARLY',signal_ts_ms:base},{plan_id:'FUTURE',signal_ts_ms:base+2000}],true);
+assert.equal(quality.researchQuality.size,1,'Replay quality must exclude future decisions');
+assert.ok(quality.researchQuality.has('EARLY'));
+quality.setReplayQuality([],false);
+assert.equal(quality.researchQuality.size,0,'Strict/off mode must clear research decisions');
+const replayHtml=require('fs').readFileSync(require('path').join(__dirname,'../frontend/replay.html'),'utf8');
+assert.ok(replayHtml.indexOf('const $=id=>document.getElementById(id)')<replayHtml.indexOf("$('qualityMode').addEventListener"),
+  'Replay quality control must bind after the DOM lookup helper is initialized');
 console.log('Phase 10 analyst JS: PASS (event timing, numeric price, replay causality, OHLC, quality)');
