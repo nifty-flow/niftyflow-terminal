@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from backend.amt_absorption_strategy import StrategyEngineV1
-from backend.telegram_paper import PaperCoordinator, PaperJournal, validate_breakout_acceptance
+from backend.telegram_paper import PaperCoordinator, PaperJournal, format_plan, validate_breakout_acceptance
 from backend.amt_absorption_strategy import classify_regime
 from backend.amt_context_engine import AMTContextEngineV1
 
@@ -53,12 +53,15 @@ def market(plan, *, option=True):
     ts=plan['timestamp_ms']+500
     side='CE' if plan['direction']=='LONG' else 'PE'
     strike=22400 if side=='CE' else 22500
-    return dict(futures={'security_id':'61471','price':plan['entry_reference_price'],'ts_ms':ts},
-                spot={'price':22450,'ts_ms':ts},
+    return dict(futures={'security_id':'61471','price':plan['entry_reference_price'],'ts_ms':ts,
+                         'source_generation':1},
+                spot={'price':22450,'ts_ms':ts,'source_generation':1,
+                      'source_ref':f'IPC:SPOT:{ts}'},
                 options=[dict(type=side,underlying='NIFTY',expiry='2026-11-23',
                     security_id='9001' if side=='CE' else '9002',metadata_ref='dated-test',
                     segment=2,symbol=f'NIFTY-23NOV-{strike}-{side}',strike=strike,lot_size=50,
                     tick_size=.05,bid=100,ask=100.5,bid_qty=75,ask_qty=75,
+                    iv=18.0,delta=.6,gamma=.001,theta=-.1,vega=.2,
                     quote_ts_ms=ts,chain_ts_ms=ts,quote_source='DHAN_FULL_PACKET_RECEIVE',
                     quote_time_kind='COLLECTOR_PACKET_RECEIVE',source_generation=1,
                     source_ref={'epoch':'test-epoch','sequence':3})] if option else [])
@@ -88,10 +91,13 @@ def test_full_plan_option_outbox_manual_journal_restart(tmp_path,direction,optio
     assert json.loads(saved['gate_json'])['evaluation_mode']=='LIVE_PAPER_RESEARCH'
     option=json.loads(saved['option_json'])
     assert option['status']=='PAPER_PLAN_READY' and option['option_type']==option_type
+    assert option['premium_estimate_status']=='OPTION_PLAN_READY_WITH_ESTIMATES'
+    assert set(option['premium_scenarios']['primary']['levels'])=={'sl','tp1','tp2'}
     assert option['futures_plan_id']==plan['plan_id']
     assert option['quantity']==50 and option['capital_required']<=10_000
     worker.send_pending()
     assert len(messages)==1 and plan['plan_id'] in messages[0]
+    assert 'MODELED OPTION PREMIUMS' in messages[0]
     assert 'PAPER ONLY — NO BROKER ORDER PLACED' in messages[0]
     duplicate={**plan,'plan_id':plan['plan_id']+'-REPEAT','timestamp_ms':plan['timestamp_ms']+750}
     assert worker.process_plan(duplicate)==oid
@@ -161,11 +167,61 @@ def test_option_quote_arrives_after_futures_alert_once(tmp_path):
     worker.poll(later)
     with store.connect() as db:
         kinds=[r['kind'] for r in db.execute('SELECT kind FROM outbox ORDER BY rowid')]
+        update_body=db.execute("SELECT body FROM outbox WHERE kind='OPTIONS_READY'").fetchone()[0]
     assert kinds.count('FUTURES')==1 and kinds.count('OPTIONS_READY')==1
+    assert 'MODELED OPTION PREMIUMS' in update_body and plan['plan_id'] in update_body
     assert json.loads(store.plan(plan['plan_id'])['option_json'])['status']=='PAPER_PLAN_READY'
+    assert 'MODELED OPTION PREMIUMS' in format_plan(plan,
+        json.loads(store.plan(plan['plan_id'])['gate_json']),
+        json.loads(store.plan(plan['plan_id'])['option_json']),
+        store.plan(plan['plan_id'])['opportunity_id'], CONTRACT)
     worker.poll(later+100)
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM outbox WHERE kind='OPTIONS_READY'").fetchone()[0]==1
+
+
+def test_missing_iv_can_be_completed_later_without_overwriting_first_quote(tmp_path):
+    plan=strategy_plan('LONG')
+    data=market(plan)
+    data['options'][0]['iv']=None
+    store=PaperJournal(tmp_path/'paper.sqlite3')
+    worker=PaperCoordinator(store,lambda:data,lambda _m,_p:(CONTRACT,None))
+    worker.process_plan(plan)
+    worker.process_quote(quote(plan))
+    original=json.loads(store.plan(plan['plan_id'])['option_json'])
+    assert original['premium_estimate_status']=='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE'
+    later=plan['timestamp_ms']+1_000
+    data['futures']['ts_ms']=data['spot']['ts_ms']=later
+    data['options'][0].update(iv=18.0,quote_ts_ms=later,chain_ts_ms=later)
+    worker.poll(later)
+    updated=json.loads(store.plan(plan['plan_id'])['option_json'])
+    assert updated['premium_estimate_status']=='OPTION_PLAN_READY_WITH_ESTIMATES'
+    assert updated['initial_option_plan']==original
+    assert updated['pricing_calculated_at_ms']==later
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM outbox WHERE kind='OPTIONS_READY'").fetchone()[0]==1
+    worker.poll(later+100)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM outbox WHERE kind='OPTIONS_READY'").fetchone()[0]==1
+
+
+def test_no_late_estimate_after_structural_invalidation(tmp_path):
+    plan=strategy_plan('LONG')
+    data=market(plan)
+    data['options'][0]['iv']=None
+    store=PaperJournal(tmp_path/'paper.sqlite3')
+    worker=PaperCoordinator(store,lambda:data,lambda _m,_p:(CONTRACT,None))
+    worker.process_plan(plan)
+    worker.process_quote(quote(plan))
+    original=json.loads(store.plan(plan['plan_id'])['option_json'])
+    adverse=quote(plan)
+    adverse.update(ts=adverse['ts']+200,ltp=plan['stop_loss'])
+    worker.process_quote(adverse)
+    data['options'][0]['iv']=18.0
+    worker.poll(adverse['ts']+100)
+    assert json.loads(store.plan(plan['plan_id'])['option_json'])==original
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM outbox WHERE kind='OPTIONS_READY'").fetchone()[0]==0
 
 
 @pytest.mark.parametrize('change,reason', [
@@ -198,7 +254,7 @@ def test_option_metadata_and_generation_are_current(tmp_path):
     worker=PaperCoordinator(store,lambda:data,lambda _m,_p:(CONTRACT,None))
     worker.process_plan(plan)
     worker.process_quote(quote(plan))
-    assert 'OPTION_FUTURES_GENERATION_MISMATCH' in json.loads(store.plan(plan['plan_id'])['option_json'])['reasons']
+    assert 'SPOT_FUTURES_LINEAGE_MISMATCH' in json.loads(store.plan(plan['plan_id'])['option_json'])['reasons']
 
     other={**plan,'plan_id':plan['plan_id']+'-metadata',
            'auction_references':{**plan['auction_references'],'defended':{'val':22410}}}
@@ -206,6 +262,33 @@ def test_option_metadata_and_generation_are_current(tmp_path):
     worker.process_plan(other)
     worker.process_quote(quote(other))
     assert 'OPTION_METADATA_PROVENANCE_MISMATCH' in json.loads(store.plan(other['plan_id'])['option_json'])['reasons']
+
+
+def test_option_full_subscription_generation_is_distinct_from_terminal_generation(tmp_path):
+    plan=strategy_plan('LONG')
+    data=market(plan)
+    data['options'][0]['source_generation']=7  # Collector's optional Full cycle, not terminal reset count.
+    data['futures']['ipc_epoch']=data['spot']['ipc_epoch']='test-epoch'
+    store=PaperJournal(tmp_path/'paper.sqlite3')
+    worker=PaperCoordinator(store,lambda:data,lambda _m,_p:(CONTRACT,None))
+    worker.process_plan(plan)
+    worker.process_quote(quote(plan))
+    option=json.loads(store.plan(plan['plan_id'])['option_json'])
+    assert option['status']=='PAPER_PLAN_READY'
+    assert option['premium_estimate_status']=='OPTION_PLAN_READY_WITH_ESTIMATES'
+    assert option['option_source_generation']==7
+
+
+def test_spot_futures_ipc_epoch_must_match_for_scenario(tmp_path):
+    plan=strategy_plan('LONG')
+    data=market(plan)
+    data['futures']['ipc_epoch']='test-epoch'
+    data['spot']['ipc_epoch']='other-epoch'
+    store=PaperJournal(tmp_path/'paper.sqlite3')
+    worker=PaperCoordinator(store,lambda:data,lambda _m,_p:(CONTRACT,None))
+    worker.process_plan(plan)
+    worker.process_quote(quote(plan))
+    assert 'SPOT_FUTURES_LINEAGE_MISMATCH' in json.loads(store.plan(plan['plan_id'])['option_json'])['reasons']
 
 
 def test_reset_and_missing_source_fail_closed(tmp_path):

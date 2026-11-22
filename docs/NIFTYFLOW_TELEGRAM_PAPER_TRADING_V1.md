@@ -195,6 +195,57 @@ configuration; do not print token or environment contents.
    `NIFTYFLOW_LIVE_PAPER_RESEARCH=0` and restart the same terminal. Existing
    journal rows remain intact.
 
+## Automatic option-premium scenarios (source only; deployment pending)
+
+The automatic one-lot CALL/PUT conversion keeps its dated-contract, Full quote,
+chain-model, top-quantity, spread, receive-time lineage, and ₹10,000 conservative
+full-premium exposure gates. An otherwise valid option entry is recorded as
+`PAPER_PLAN_READY`. Its separate `premium_estimate_status` is
+`OPTION_PLAN_READY_WITH_ESTIMATES` when current spot, futures, source generation,
+and observed IV support pricing, or `OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE`
+with exact reasons when scenario inputs are missing. Invalid option quotes remain
+`OPTION_CONVERSION_BLOCKED` in the worker. A missing IV is never replaced with a
+default, and it never becomes a zero premium level.
+Futures and spot share the terminal reset generation and IPC epoch. The option
+Full subscription has its own numeric generation; its quote is tied to the
+same IPC epoch and must pass the collector's option-generation boundary check.
+Those two numeric generation domains are not compared with one another.
+
+The shared `QUOTE_ANCHORED_BS_CHANGE_V1` model anchors liquidation to the
+observed option **bid**, adds the Black–Scholes change implied by the original
+futures SL/TP level, maps futures movement to spot using the *currently observed*
+spot/futures basis, and subtracts the existing two-tick exit slippage. The
+planned entry uses the observed ask plus the existing one-tick adverse entry
+slippage. The base premium uses unchanged basis and IV. The displayed low/high
+are the extrema of ±5 NIFTY-point basis and ±0.03 absolute-IV scenarios. They
+are hypotheses, not confidence bounds or guaranteed executable quotes; future
+IV and basis may move beyond them.
+
+The primary estimate assumes 15 minutes, explicitly clipped to the remaining
+15:15 IST paper deadline or option expiry. Immediate, 5-, 15-, and 30-minute
+scenarios are stored separately; impossible horizons say `HORIZON_UNAVAILABLE`.
+The dated option is modeled to expire at 15:30 IST on its recorded expiry date;
+the earlier paper deadline governs this workflow. Observed IV values above 1
+are interpreted as percentages and values at or below 1 as decimals, matching
+the existing manual scenario model.
+Each SL/TP estimate retains its base and stressed premiums, timestamped source
+inputs, model version, and holding assumption in the original durable
+`option_json`. The modeled stop-path loss uses the stressed-low SL liquidation;
+conservative TP reward uses the stressed-low TP liquidation. A zero stop-path
+loss makes modeled R:R unavailable. Full-premium exposure remains a separate
+conservative sizing limit. Net R is unavailable unless a dated reviewed options
+cost policy was loaded. TP2 is informational: the one-lot baseline still exits
+fully at TP1.
+
+If a first valid option quote lacks IV, its entry-premium plan remains frozen.
+A later quote with sufficient model evidence can add one linked
+`OPTIONS_READY` update while the opportunity is active. The later estimate
+stores that first option quote plan as `initial_option_plan` and carries its own
+calculation timestamp; it does not retroactively claim the estimate existed at
+the first notification. Manual paper P&L still uses only owner-declared entry
+and exit premiums. Telegram trade alerts remain disabled in the installed
+Oracle revision until a separately approved deployment of this newer code.
+
 ## Replay timing
 
 The optional replay quality sidecar is `all_136_plan_quality_decisions_v1_1.csv`.

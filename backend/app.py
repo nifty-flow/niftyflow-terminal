@@ -367,6 +367,12 @@ try:
 except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
     manual_cost_policy = {}
     manual_cost_policy_error = type(exc).__name__
+if paper_coordinator is not None:
+    # Automatic selection retains its existing DEFAULT_POLICY gates. Only a
+    # separately reviewed tariff is shared with its modeled economics.
+    paper_coordinator.pricing_policy = {key:manual_cost_policy[key] for key in
+        ('cost_per_lot_roundtrip','options_cost_policy_ref','options_cost_policy_sha256')
+        if key in manual_cost_policy}
 local_journal_ready = True
 try:
     session_day = datetime.now(IST).date().isoformat()
@@ -884,7 +890,8 @@ def on_spot(response: dict[str, Any]) -> None:
     if ltp is not None and market_lock is not None and market is not None:
         with market_lock:
             market['spot'] = {'price':ltp,'ts_ms':ts,'source_ref':f'IPC:SPOT:{ts}',
-                              'source_generation':manual_market_generation}
+                              'source_generation':manual_market_generation,
+                              'ipc_epoch':(response.get('__local_ipc_ref') or {}).get('epoch')}
 
     feature_engine.on_spot({"timestamp_ms": ts, "ltp": ltp})
     publish_market_state()

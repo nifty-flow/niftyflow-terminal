@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time as clock_time
 from zoneinfo import ZoneInfo
 from math import isfinite, ceil
 from typing import Any, Mapping
@@ -10,7 +10,8 @@ import json
 import os
 from pathlib import Path
 
-from .manual_options_planner import DEFAULT_POLICY
+from .manual_options_planner import (DEFAULT_POLICY, SCENARIO_MODEL_VERSION,
+                                     quote_anchored_scenario)
 
 IST = ZoneInfo('Asia/Kolkata')
 
@@ -75,25 +76,146 @@ def classify_regime(amt: Mapping[str, Any], *, allow_replay_approximate: bool = 
                                             f'IB_{ib_low}_{ib_high}']}
 
 
+def _premium_estimates(out: dict[str, Any], plan: Mapping[str, Any], market: Mapping[str, Any],
+                       option: Mapping[str, Any], ts: int, policy: Mapping[str, Any]) -> None:
+    """Attach immutable, as-of model hypotheses to an already quote-valid option."""
+    future = market.get('futures') or {}
+    iv = number(option.get('iv'))
+    if iv is None or iv <= 0:
+        out.update(premium_estimate_status='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE',
+                   premium_estimate_reasons=['IV_MISSING_OR_INVALID'])
+        return
+    if (number(future.get('price')) is None or number(future.get('price')) <= 0 or
+            not isinstance(future.get('ts_ms'), int) or
+            not 0 <= ts-future['ts_ms'] <= policy['max_underlying_age_ms']):
+        out.update(premium_estimate_status='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE',
+                   premium_estimate_reasons=['FUTURES_PRICE_MISSING_OR_STALE_FOR_MODEL'])
+        return
+    spot = market.get('spot') or {}
+    generation = option.get('source_generation')
+    option_ref = option.get('source_ref') or {}
+    if (not isinstance(generation, int) or not isinstance(future.get('source_generation'), int) or
+            spot.get('source_generation') != future['source_generation'] or not spot.get('source_ref') or
+            future.get('ipc_epoch') is not None and (
+                spot.get('ipc_epoch') != future['ipc_epoch'] or
+                option_ref.get('epoch') != future['ipc_epoch'])):
+        out.update(premium_estimate_status='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE',
+                   premium_estimate_reasons=['SCENARIO_SOURCE_LINEAGE_UNVERIFIED'])
+        return
+    expiry = datetime.fromisoformat(option['expiry']).date()
+    now = datetime.fromtimestamp(ts / 1000, IST)
+    deadline = datetime.combine(now.date(), clock_time(15, 15), IST)
+    option_end = datetime.combine(expiry, clock_time(15, 30), IST)
+    remaining = min((deadline-now).total_seconds(), (option_end-now).total_seconds()) / 60
+    if remaining <= 0:
+        out.update(premium_estimate_status='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE',
+                   premium_estimate_reasons=['NO_VALID_HOLDING_HORIZON'])
+        return
+    model_option = dict(option, iv=iv)
+    levels = {'sl':plan['stop_loss'], 'tp1':plan['target_1']}
+    if plan.get('target_2') is not None:
+        levels['tp2'] = plan['target_2']
+    horizons = {'immediate':0, '5m':5, '15m':15, '30m':30,
+                'primary':min(15, remaining)}
+    scenarios = {}
+    quote_age_minutes = (ts-option['quote_ts_ms']) / 60_000
+    for name, hold in horizons.items():
+        if hold > remaining and name != 'primary':
+            scenarios[name] = {'status':'HORIZON_UNAVAILABLE', 'reason':'PAST_PAPER_DEADLINE_OR_EXPIRY'}
+            continue
+        try:
+            priced = {level_name:quote_anchored_scenario(
+                model_option, market['spot']['price'], future['price'], level, hold+quote_age_minutes,
+                policy) for level_name, level in levels.items()}
+        except (ValueError, TypeError, KeyError, OverflowError):
+            out.update(premium_estimate_status='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE',
+                       premium_estimate_reasons=['SCENARIO_INPUT_INVALID_OR_EXPIRED'])
+            return
+        for item in priced.values():
+            item['assumed_hold_minutes'] = round(hold, 4)
+        scenarios[name] = {'status':'AVAILABLE', 'hold_minutes':round(hold, 4),
+                           'from_quote_age_minutes':round(quote_age_minutes, 4), 'levels':priced}
+    primary = scenarios['primary']['levels']
+    entry, quantity = out['planned_entry_premium'], out['quantity']
+    stop_low = primary['sl']['stressed_low']
+    stop_loss_per_unit = max(0, entry-stop_low)
+    stop_loss = round(stop_loss_per_unit*quantity, 2)
+    tp1_reward = round((primary['tp1']['stressed_low']-entry)*quantity, 2)
+    tp2_reward = round((primary['tp2']['stressed_low']-entry)*quantity, 2) if 'tp2' in primary else None
+    cost = number(policy.get('cost_per_lot_roundtrip'))
+    warnings = []
+    if tp1_reward < 0: warnings.append('MODELED_TP1_NOT_PROFITABLE')
+    if stop_loss == 0: warnings.append('MODELED_STOP_PATH_LOSS_ZERO')
+    out.update(premium_estimate_status='OPTION_PLAN_READY_WITH_ESTIMATES',
+               premium_estimate_reasons=[], pricing_model_version=SCENARIO_MODEL_VERSION,
+               pricing_calculated_at_ms=ts, premium_scenarios=scenarios,
+               primary_horizon_minutes=round(horizons['primary'], 4),
+               primary_horizon_clipped=horizons['primary'] < 15,
+               tp2_status='AVAILABLE' if 'tp2' in primary else 'TP2_NOT_DEFINED',
+               base_stop_loss_per_unit=round(entry-primary['sl']['base_premium'], 4),
+               modeled_stop_loss_per_unit=round(stop_loss_per_unit, 4),
+               modeled_stop_loss_pct_of_entry=round(stop_loss_per_unit/entry*100, 4),
+               modeled_stop_path_gross_loss_rupees=stop_loss,
+               modeled_tp1_base_reward_per_unit=round(primary['tp1']['base_premium']-entry, 4),
+               modeled_tp1_conservative_reward_per_unit=round(primary['tp1']['stressed_low']-entry, 4),
+               modeled_tp1_gross_reward_rupees=tp1_reward,
+               modeled_tp2_conservative_reward_per_unit=round(primary['tp2']['stressed_low']-entry, 4) if 'tp2' in primary else None,
+               modeled_tp2_gross_reward_rupees=tp2_reward,
+               modeled_tp1_gross_rr=round(tp1_reward/stop_loss, 4) if stop_loss > 0 else None,
+               modeled_tp2_gross_rr=round(tp2_reward/stop_loss, 4) if stop_loss > 0 and tp2_reward is not None else None,
+               modeled_tp1_premium_gain_pct=round((primary['tp1']['base_premium']-entry)/entry*100, 4),
+               modeled_tp2_premium_gain_pct=round((primary['tp2']['base_premium']-entry)/entry*100, 4) if 'tp2' in primary else None,
+               full_premium_exposure_rupees=out['capital_required'],
+               conservative_full_premium_risk_rupees=round(out['capital_required']+(cost or 0), 2),
+               cost_policy_status='REVIEWED' if cost is not None else 'NET_R_UNAVAILABLE_COST_POLICY_MISSING',
+               net_modeled_tp1_rr=round((tp1_reward-cost)/(stop_loss+cost), 4) if cost is not None and stop_loss+cost > 0 else None,
+               pricing_inputs={'spot':market['spot'], 'futures':future,
+                               'option_quote':{key:option.get(key) for key in
+                                   ('bid','ask','quote_ts_ms','quote_source','quote_time_kind',
+                                    'source_generation','source_ref','chain_ts_ms','metadata_ref',
+                                    'security_id','expiry','strike','tick_size','iv','delta','gamma','theta','vega')},
+                               'original_futures_levels':levels,
+                               'current_basis_points':round(market['spot']['price']-future['price'], 4),
+                               'iv_decimal':iv/100 if iv > 1 else iv,
+                               'iv_stress_abs':policy['iv_stress_abs'],
+                               'basis_stress_points':policy['basis_stress_points'],
+                               'risk_free_rate':policy['risk_free_rate'],
+                               'entry_slippage_ticks':policy['entry_slippage_ticks'],
+                               'exit_slippage_ticks':policy['exit_slippage_ticks'],
+                               'cost_policy_ref':policy.get('options_cost_policy_ref'),
+                               'cost_policy_sha256':policy.get('options_cost_policy_sha256')},
+               model_warnings=warnings)
+
+
 def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: int,
-                config: StrategyConfig = StrategyConfig()) -> dict[str, Any]:
+                config: StrategyConfig = StrategyConfig(),
+                pricing_policy: Mapping[str, Any] | None = None,
+                futures_expiry: str | None = None) -> dict[str, Any]:
     """Quote-gated one-lot paper intent; no fill or premium P&L inference."""
     side = 'CE' if plan['direction'] == 'LONG' else 'PE'
-    out = {'futures_plan_id': plan['plan_id'], 'status': 'NOT_EXECUTABLE', 'option_type': side,
+    out = {'futures_plan_id': plan['plan_id'], 'status': 'NOT_EXECUTABLE',
+           'premium_estimate_status':'OPTION_CONVERSION_BLOCKED', 'option_type': side,
            'paper_only': True, 'reasons': [], 'execution_status': 'NOT_ENTERED', 'realized_pnl': None,
            'risk_limit_kind': 'CONSERVATIVE_FULL_PREMIUM_EXPOSURE_LIMIT'}
     if not market or not market.get('options'):
         out['reasons'] = ['OPTION_CHAIN_UNAVAILABLE_AT_SIGNAL_TIME']; return out
     spot = number((market.get('spot') or {}).get('price'))
     spot_ts = (market.get('spot') or {}).get('ts_ms')
-    if spot is None or not isinstance(spot_ts, int) or not 0 <= ts-spot_ts <= DEFAULT_POLICY['max_underlying_age_ms']:
+    if spot is None or spot <= 0 or not isinstance(spot_ts, int) or not 0 <= ts-spot_ts <= DEFAULT_POLICY['max_underlying_age_ms']:
         out['reasons'] = ['SPOT_MISSING_OR_STALE']; return out
     day = datetime.fromtimestamp(ts/1000, IST).date().isoformat()
-    rows = [r for r in market['options'] if r.get('type') == side and r.get('underlying') == 'NIFTY'
-            and isinstance(r.get('expiry'), str) and r['expiry'] >= day]
+    rows = []
+    for r in market['options']:
+        if r.get('type') != side or r.get('underlying') != 'NIFTY': continue
+        try: expiry_date = datetime.fromisoformat(str(r.get('expiry'))).date()
+        except ValueError: continue
+        if r.get('expiry') != expiry_date.isoformat(): continue
+        if expiry_date >= datetime.fromtimestamp(ts/1000, IST).date(): rows.append(r)
     if not rows:
         out['reasons'] = ['DATED_CALL_OR_PUT_UNAVAILABLE']; return out
     expiry = min(r['expiry'] for r in rows)
+    if futures_expiry is not None and expiry > futures_expiry:
+        out['reasons'] = ['OPTION_EXPIRY_AFTER_FUTURES_EXPIRY']; return out
     rows = [r for r in rows if r['expiry'] == expiry]
     valid = []
     rejected = set()
@@ -104,12 +226,16 @@ def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: i
         qts = r.get('quote_ts_ms')
         if not str(r.get('security_id') or '').isdigit() or not r.get('metadata_ref') or str(r.get('segment')) != '2' or not r.get('symbol'):
             reasons.append('CONTRACT_METADATA_UNVERIFIED')
-        if strike is None or lot is None or lot < 1 or int(lot) != lot or tick is None or tick <= 0:
+        if strike is None or strike <= 0 or lot is None or lot < 1 or int(lot) != lot or tick is None or tick <= 0:
             reasons.append('LOT_STRIKE_OR_TICK_INVALID')
         if bid is None or ask is None or bid <= 0 or ask <= bid:
             reasons.append('BID_ASK_UNAVAILABLE_OR_INVALID')
         elif (ask-bid)/ask > DEFAULT_POLICY['max_spread_pct']:
             reasons.append('SPREAD_TOO_WIDE')
+        if bid is not None and ask is not None and tick is not None and tick > 0 and (
+                abs(bid/tick-round(bid/tick)) > 1e-5 or
+                abs(ask/tick-round(ask/tick)) > 1e-5):
+            reasons.append('OPTION_QUOTE_OFF_DATED_TICK')
         if not isinstance(qts, int) or not 0 <= ts-qts <= DEFAULT_POLICY['max_option_quote_age_ms']:
             reasons.append('QUOTE_STALE_OR_UNTIMED')
         source_ref = r.get('source_ref')
@@ -140,14 +266,29 @@ def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: i
                expiry=r['expiry'], strike=r['strike'], lot_size=int(r['lot_size']), quantity=int(r['lot_size']),
                observed_bid=r['bid'], observed_ask=r['ask'], quote_ts_ms=r['quote_ts_ms'],
                quote_age_ms=ts-r['quote_ts_ms'], spread_pct=round((r['ask']-r['bid'])/r['ask'],4),
+               option_tick_size=r['tick_size'], quote_source=r['quote_source'],
+               quote_time_kind=r['quote_time_kind'], option_source_generation=r['source_generation'],
+               option_source_ref=r['source_ref'], chain_model_ts_ms=r['chain_ts_ms'],
+               option_metadata_ref=r['metadata_ref'],
+               spot_observation=market.get('spot'), futures_observation=market.get('futures'),
                planned_entry_premium=premium, capital_required=capital, maximum_planned_rupee_risk=capital,
-               delta=r.get('delta'), gamma=r.get('gamma'), theta=r.get('theta'), iv=r.get('iv'),
+               tp2_status='TP2_NOT_DEFINED' if plan.get('target_2') is None else 'ESTIMATES_UNAVAILABLE',
+               delta=r.get('delta'), gamma=r.get('gamma'), theta=r.get('theta'),
+               vega=r.get('vega'), iv=r.get('iv'),
                exit_conditions={'futures_stop':plan['stop_loss'], 'futures_target_1':plan['target_1'],
-                                'futures_target_2':plan['target_2'], 'deadline_ist':'15:15'},
+                                'futures_target_2':plan.get('target_2'), 'deadline_ist':'15:15'},
                execution_assumptions={'entry_slippage_ticks':DEFAULT_POLICY['entry_slippage_ticks'],
                                       'exit_slippage_ticks':DEFAULT_POLICY['exit_slippage_ticks'],
                                       'quote_age_limit_ms':DEFAULT_POLICY['max_option_quote_age_ms'],
                                       'unknown_exit_if_quote_missing':True}, reasons=[])
+    policy = {**DEFAULT_POLICY, **(pricing_policy or {}),
+              'entry_slippage_ticks':DEFAULT_POLICY['entry_slippage_ticks']}
+    out['execution_assumptions']['exit_slippage_ticks'] = policy['exit_slippage_ticks']
+    reviewed_cost = number(policy.get('cost_per_lot_roundtrip'))
+    out['cost_policy_status'] = ('REVIEWED' if reviewed_cost is not None else
+                                 'NET_R_UNAVAILABLE_COST_POLICY_MISSING')
+    out['conservative_full_premium_risk_rupees'] = round(capital+(reviewed_cost or 0), 2)
+    _premium_estimates(out, plan, market, r, ts, policy)
     return out
 
 

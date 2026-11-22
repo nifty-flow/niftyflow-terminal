@@ -335,10 +335,35 @@ def format_plan(plan, gate, option, oid, contract=None):
                    f"lot {option.get('lot_size')} qty {option.get('quantity')} · "
                    f"bid/ask {option.get('observed_bid')}/{option.get('observed_ask')} · "
                    f"entry premium {option.get('planned_entry_premium')} · full exposure ₹{option.get('capital_required')} · quote age {option.get('quote_age_ms')} ms") if option.get('status')=='PAPER_PLAN_READY' else f"{side} OPTION_CONVERSION_BLOCKED/PENDING: {', '.join(option.get('reasons') or ['quote evidence pending'])}"
+    if option.get('premium_estimate_status') == 'OPTION_PLAN_READY_WITH_ESTIMATES':
+        primary = option['premium_scenarios']['primary']['levels']
+        sl, tp1, tp2 = primary['sl'], primary['tp1'], primary.get('tp2')
+        premium_text = (f"\nMODELED OPTION PREMIUMS ({option['primary_horizon_minutes']} min): "
+                        f"SL ₹{sl['base_premium']} [{sl['stressed_low']}–{sl['stressed_high']}], "
+                        f"TP1 ₹{tp1['base_premium']} [{tp1['stressed_low']}–{tp1['stressed_high']}], "
+                        f"TP2 ₹{tp2['base_premium']} [{tp2['stressed_low']}–{tp2['stressed_high']}]" if tp2 else
+                        f"\nMODELED OPTION PREMIUMS ({option['primary_horizon_minutes']} min): "
+                        f"SL ₹{sl['base_premium']} [{sl['stressed_low']}–{sl['stressed_high']}], "
+                        f"TP1 ₹{tp1['base_premium']} [{tp1['stressed_low']}–{tp1['stressed_high']}], TP2 not defined")
+        premium_text += (f"\nModeled stop loss ₹{option['modeled_stop_path_gross_loss_rupees']}/lot; "
+                         f"conservative TP1 reward ₹{option['modeled_tp1_gross_reward_rupees']}/lot; "
+                         f"TP1 R:R {option['modeled_tp1_gross_rr'] if option['modeled_tp1_gross_rr'] is not None else 'UNAVAILABLE'}; "
+                         f"IV {option['pricing_inputs']['iv_decimal']}; basis constant ±{option['pricing_inputs']['basis_stress_points']} pts. "
+                         f"{option['cost_policy_status']}. Model estimates, not guaranteed fills. "
+                         "TP2 is informational; one lot exits fully at TP1")
+        if option.get('initial_option_plan'):
+            original = option['initial_option_plan']
+            premium_text += (f"\nLater estimate; original option entry quote ₹{original.get('planned_entry_premium')} "
+                             f"at {original.get('quote_ts_ms')} remains in journal")
+    elif option.get('status') == 'PAPER_PLAN_READY':
+        premium_text = ("\nMODELED OPTION PREMIUMS: UNAVAILABLE — " +
+                        ', '.join(option.get('premium_estimate_reasons') or ['SCENARIO_EVIDENCE_UNAVAILABLE']))
+    else:
+        premium_text = ''
     heading = ('NIFTYFLOW PAPER PLAN — NOT ENTERED' if gate.get('status')=='PASS' and option.get('status')=='PAPER_PLAN_READY'
                else 'FUTURES PAPER SETUP DETECTED — OPTIONS NOT READY')
     when=datetime.fromtimestamp(plan['timestamp_ms']/1000,IST).strftime('%Y-%m-%d %H:%M:%S IST')
-    return (f"🧪 {heading} — {plan['direction']}\nEnvironment: {ENV_LABEL}\n{LABEL}\n"
+    body = (f"🧪 {heading} — {plan['direction']}\nEnvironment: {ENV_LABEL}\n{LABEL}\n"
             f"Time: {when} · Opportunity: {oid}\nSetup: {plan['setup_type']} · regime {plan['auction_regime']}\n"
             f"FUTURES: {contract.get('symbol') or 'dated contract unavailable'} / {contract.get('expiry') or 'expiry unavailable'} "
             f"ID {contract.get('security_id') or 'unavailable'} · entry reference {plan['entry_reference_price']} · SL {plan['stop_loss']} · "
@@ -348,8 +373,12 @@ def format_plan(plan, gate, option, oid, contract=None):
             f"spread {gate.get('spread') if gate.get('spread') is not None else 'unavailable'} · "
             f"revised R:R {gate.get('modeled_revised_rr') if gate.get('modeled_revised_rr') is not None else 'unavailable'}\n"
             f"ABSORPTION/AMT: {plan.get('absorption_evidence',{}).get('direction','unknown')} aggression · defended {level}\n"
-            f"OPTIONS: {option_text}\nExit: futures SL/TP and 15:15 IST deadline\n"
+            f"OPTIONS: {option_text}{premium_text}\nExit: futures SL/TP and 15:15 IST deadline\n"
             f"Plan ID: {plan['plan_id']}\nPAPER ONLY — NO BROKER ORDER PLACED; edge unverified")
+    if len(body) > 4096:
+        body = body[:3500] + (f"\nFurther evidence in durable journal.\nPlan ID: {plan['plan_id']}\n"
+                              "PAPER ONLY — NO BROKER ORDER PLACED; model estimates are not fills")
+    return body
 
 
 def telegram_sender(token, chat_id):
@@ -496,7 +525,8 @@ class PaperCoordinator:
         actual, reason = self.contract_resolver(market, plan)
         if reason or actual is None or actual['security_id'] != contract['security_id']:
             return {'status':'OPTION_CONVERSION_BLOCKED','reasons':[reason or 'FUTURES_CONTRACT_ROLLOVER']}
-        raw = option_plan(plan, market, ts)
+        raw = option_plan(plan, market, ts, pricing_policy=getattr(self, 'pricing_policy', None),
+                          futures_expiry=contract['expiry'])
         if raw['status']!='PAPER_PLAN_READY':
             raw['status']='OPTION_CONVERSION_BLOCKED'
             return raw
@@ -506,9 +536,12 @@ class PaperCoordinator:
                          if str(r.get('security_id'))==raw['security_id']), None)
         if selected is None or (selected.get('source_ref') or {}).get('epoch') != (plan.get('futures_source_ref') or {}).get('epoch'):
             return {'status':'OPTION_CONVERSION_BLOCKED','reasons':['OPTION_FUTURES_GENERATION_MISMATCH']}
-        if (observed_future.get('source_generation') is not None and
-                selected.get('source_generation') != observed_future['source_generation']):
-            return {'status':'OPTION_CONVERSION_BLOCKED','reasons':['OPTION_FUTURES_GENERATION_MISMATCH']}
+        spot = market.get('spot') or {}
+        if (not isinstance(observed_future.get('source_generation'), int) or
+                spot.get('source_generation') != observed_future['source_generation'] or
+                observed_future.get('ipc_epoch') is not None and
+                spot.get('ipc_epoch') != observed_future['ipc_epoch']):
+            return {'status':'OPTION_CONVERSION_BLOCKED','reasons':['SPOT_FUTURES_LINEAGE_MISMATCH']}
         provenance = market.get('provenance') or {}
         expected_option_ref = (f"{provenance.get('master_path')}#security_id={raw['security_id']}"
                                if provenance.get('master_path') else None)
@@ -545,10 +578,24 @@ class PaperCoordinator:
                 self.journal.update(plan['plan_id'], state='EXPIRED')
                 continue
             option = json.loads(row['option_json'] or '{}')
-            if option.get('status')=='PAPER_PLAN_READY': continue
+            if (option.get('status')=='PAPER_PLAN_READY' and
+                    option.get('premium_estimate_status') != 'OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE'):
+                continue
             contract = json.loads(row['contract_json'])
             fresh = self._convert(plan, contract, now_ms)
-            if fresh['status']=='PAPER_PLAN_READY':
+            if (option.get('status') == 'PAPER_PLAN_READY' and
+                    fresh.get('status') == 'PAPER_PLAN_READY' and
+                    fresh.get('security_id') != option.get('security_id')):
+                continue  # The first dated option contract is never silently replaced.
+            if (option.get('status') != 'PAPER_PLAN_READY' and
+                    fresh.get('status') == 'PAPER_PLAN_READY' and
+                    fresh.get('premium_estimate_status') == 'OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE'):
+                self.journal.update(plan['plan_id'], option=fresh)
+                continue
+            if (fresh['status']=='PAPER_PLAN_READY' and
+                    fresh.get('premium_estimate_status')=='OPTION_PLAN_READY_WITH_ESTIMATES'):
+                if option.get('status') == 'PAPER_PLAN_READY':
+                    fresh['initial_option_plan'] = option
                 body = format_plan(plan, json.loads(row['gate_json']), fresh, row['opportunity_id'], contract)
                 self.journal.update(plan['plan_id'], option=fresh,
                     intent=(f"{row['opportunity_id']}:OPTIONS_READY", 'OPTIONS_READY', body))

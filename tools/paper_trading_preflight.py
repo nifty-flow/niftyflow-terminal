@@ -61,11 +61,15 @@ def synthetic_demo():
         plan=synthetic_plan(direction)
         ts=plan['timestamp_ms']+500
         strike=22400 if side=='CE' else 22500
-        market=dict(futures={'security_id':'999001','price':plan['entry_reference_price'],'ts_ms':ts},
-                    spot={'price':22450,'ts_ms':ts},options=[dict(type=side,underlying='NIFTY',
+        market=dict(futures={'security_id':'999001','price':plan['entry_reference_price'],'ts_ms':ts,
+                             'source_generation':1,'ipc_epoch':'SYNTHETIC_ONLY'},
+                    spot={'price':22450,'ts_ms':ts,'source_generation':1,
+                          'ipc_epoch':'SYNTHETIC_ONLY','source_ref':f'SYNTHETIC_SPOT:{ts}'},
+                    options=[dict(type=side,underlying='NIFTY',
                     expiry='2026-11-23',security_id='999101' if side=='CE' else '999102',
                     metadata_ref='SYNTHETIC_ONLY',segment=2,symbol=f'NIFTY-SYNTHETIC-{side}',
-                    strike=strike,lot_size=50,tick_size=.05,bid=100,ask=100.5,
+                    strike=strike,lot_size=50,tick_size=.05,bid=100,ask=100.5,iv=18.0,
+                    delta=.60 if side=='CE' else -.60,gamma=.001,theta=-.1,vega=.2,
                     bid_qty=75,ask_qty=75,quote_ts_ms=ts,chain_ts_ms=ts,
                     quote_source='DHAN_FULL_PACKET_RECEIVE',
                     quote_time_kind='COLLECTOR_PACKET_RECEIVE',source_generation=1,
@@ -84,7 +88,10 @@ def synthetic_demo():
             row=journal.plan(plan['plan_id'])
             option=json.loads(row['option_json'])
             ok=(row['state']=='ENTRY_QUALITY_PASS' and option['option_type']==side and
-                option['status']=='PAPER_PLAN_READY' and len(messages)==1)
+                option['status']=='PAPER_PLAN_READY' and
+                option['premium_estimate_status']=='OPTION_PLAN_READY_WITH_ESTIMATES' and
+                set(option['premium_scenarios']['primary']['levels'])=={'sl','tp1','tp2'} and
+                len(messages)==1)
             if not ok: raise SystemExit(f'FAIL_{direction}_PIPELINE')
             at=ts+1_000
             journal.manual(plan['plan_id'],'entry',at_ms=at,premium=101.0,quantity=50)
@@ -94,7 +101,26 @@ def synthetic_demo():
                 raise SystemExit('FAIL_JOURNAL_RESTART')
             output.append(messages[0])
             print(f'PASS {direction}/{side}: strategy, dated quote gate, journal, outbox, manual entry/exit, restart')
+            levels=option['premium_scenarios']['primary']['levels']
+            print(f"PASS modeled entry {option['planned_entry_premium']}, SL {levels['sl']['base_premium']}, "
+                  f"TP1 {levels['tp1']['base_premium']}, TP2 {levels['tp2']['base_premium']}; "
+                  f"exposure ₹{option['capital_required']}, stop-path loss ₹{option['modeled_stop_path_gross_loss_rupees']}, "
+                  f"TP1 reward ₹{option['modeled_tp1_gross_reward_rupees']}")
             print(f'PASS opportunity {oid} (synthetic only)')
+    unavailable=synthetic_plan('LONG')
+    from backend.amt_absorption_strategy import option_plan
+    quote_market=dict(market)
+    quote_market['spot']={'price':22450,'ts_ms':unavailable['timestamp_ms']+500,
+                          'source_generation':1,'source_ref':'SYNTHETIC_SPOT'}
+    quote_market['futures']={'price':unavailable['entry_reference_price'],
+                             'ts_ms':unavailable['timestamp_ms']+500,'source_generation':1}
+    quote_market['options']=[dict(market['options'][0],type='CE',strike=22400,
+                                  symbol='NIFTY-SYNTHETIC-CE',security_id='999101',iv=None)]
+    blocked=option_plan(unavailable,quote_market,unavailable['timestamp_ms']+500)
+    if (blocked['status']!='PAPER_PLAN_READY' or
+            blocked['premium_estimate_status']!='OPTION_PLAN_READY_ESTIMATES_UNAVAILABLE'):
+        raise SystemExit('FAIL_MISSING_IV_HANDLING')
+    print('PASS valid option entry with missing IV: premium estimates unavailable, no fabricated levels')
     print('PASS no network or broker socket opened')
     for message in output: print('\nSAMPLE TELEGRAM (NOT SENT)\n'+message+'\n')
 
