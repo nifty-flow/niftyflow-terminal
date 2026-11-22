@@ -1124,6 +1124,18 @@ async def manual_options_context():
     fresh_full = sum(r.get('quote_source')=='DHAN_FULL_PACKET_RECEIVE' and
                      isinstance(r.get('quote_ts_ms'),int) and
                      0 <= now_ms-r['quote_ts_ms'] <= 2_500 for r in option_rows)
+    fresh_chain = sum(isinstance(r.get('chain_ts_ms'), int) and
+                      0 <= now_ms-r['chain_ts_ms'] <= 30_000 for r in option_rows)
+    valid_iv = sum(isinstance(r.get('iv'), (int, float)) and
+                   math.isfinite(r['iv']) and r['iv'] > 0 and
+                   isinstance(r.get('chain_ts_ms'), int) and
+                   0 <= now_ms-r['chain_ts_ms'] <= 30_000 for r in option_rows)
+    verified_contracts = sum(bool(r.get('metadata_ref')) and
+                             str(r.get('security_id') or '').isdigit() and
+                             r.get('type') in ('CE', 'PE') and
+                             isinstance(r.get('lot_size'), int) and r['lot_size'] > 0 and
+                             isinstance(r.get('tick_size'), (int, float)) and r['tick_size'] > 0
+                             for r in option_rows)
     fut, spot = live.get('futures') or {}, live.get('spot') or {}
     return {'origin':'External manual setup — FYERS', 'demo_available':manual_options_demo,
             'history_recovery_error':manual_options.recovery_error,
@@ -1132,6 +1144,9 @@ async def manual_options_context():
             'live_contract':live.get('futures_contract'),
             'live_source':live.get('source'),
             'live_chain_rows':len(option_rows),
+            'fresh_chain_model_rows':fresh_chain,
+            'valid_iv_rows':valid_iv,
+            'verified_contract_rows':verified_contracts,
             'fresh_full_quote_rows':fresh_full,
             'futures_age_ms':now_ms-fut['ts_ms'] if isinstance(fut.get('ts_ms'),int) else None,
             'spot_age_ms':now_ms-spot['ts_ms'] if isinstance(spot.get('ts_ms'),int) else None,

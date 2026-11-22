@@ -260,10 +260,10 @@ class PaperJournal:
                        (f'EOD:{day}', None, day, 'EOD', body, 'PENDING', _now()))
         return summary
 
-    def enqueue_notice(self, day, kind, body):
+    def enqueue_notice(self, day, kind, body, *, intent_id=None):
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO outbox(intent_id,plan_id,session_date,kind,body,state,updated_ms) VALUES(?,?,?,?,?,?,?)',
-                       (f'{kind}:{day}', None, day, kind, body, 'PENDING', _now()))
+                       (intent_id or f'{kind}:{day}', None, day, kind, body, 'PENDING', _now()))
 
     def summary(self, day):
         with self.connect() as db:

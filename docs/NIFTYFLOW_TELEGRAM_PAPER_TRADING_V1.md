@@ -62,10 +62,39 @@ then removes the temporary database. It uses no broker or Telegram network.
 
 As verified on 22 November, Oracle's active units are
 `dhan-unified-collector.service` and `niftyflow-local.service`. The installed
-terminal serves only 127.0.0.1:8090 from an older staged revision. This source
-checkout has **not** been deployed. Do not enable alerts on that older unit.
-The optional collector chain and option Full streams need their own existing
-production acceptance; enabling Telegram does not activate or validate them.
+terminal serves only 127.0.0.1:8090 with paper research and Telegram alerts
+enabled. Telegram TEST delivery was acknowledged. The optional collector chain
+and Full flags were activated separately on the unchanged unified collector.
+Actual option Full cadence and quote quality remain pending until the next
+eligible live session; enabled flags and a synthetic conversion do not certify
+market-data readiness.
+
+For the paper-only Oracle activation, the existing unified collector can opt in
+with `MANUAL_OPTIONS_IPC_ENABLED=1` and `MANUAL_OPTIONS_FULL_ENABLED=1` while the
+terminal retains `NIFTYFLOW_FEED_SOURCE=local`,
+`NIFTYFLOW_LIVE_PAPER_RESEARCH=1`, `NIFTYFLOW_PAPER_ALERTS_ENABLED=1`, and
+`NIFTYFLOW_PAPER_ENV_LABEL=PAPER`. Chain HTTP receipt time ages IV and Greeks;
+only a selected-option Full packet's collector receive time ages bid/ask. The
+option subscription has its own generation; futures and spot share the terminal
+reset generation; all must retain the same IPC epoch. The collector shortlist is
+bounded to 16 option Full subscriptions. One-lot, dated metadata, quote-age,
+spread, quantity and full-premium limits remain unchanged. A missing option
+quote or IV never prevents the futures-only research alert.
+
+`tools/ops/option_pipeline_validation.py` is a one-shot market-session check.
+The Oracle timer runs it at 10:00 IST on 23 November 2026. It reads `/health`,
+`/api/manual-options/context`, systemd states and the paper SQLite journal, then
+writes a timestamped JSON report under the existing NIFTY report directory. It
+queues one durable `OPTION_PIPELINE_READINESS:<date>` notice for the existing
+Telegram worker. The notice reports fresh futures, depth, spot, chain, option
+Full and IV evidence separately. `INPUTS_PRESENT_ACTUAL_PLAN_PENDING` means
+inputs exist; it does not claim a qualifying strategy signal or option fill.
+The one-shot timer does not open a Dhan socket or create a trade plan. Disable
+the timer with `sudo systemctl disable --now niftyflow-option-validation.timer`.
+To roll back option streaming, remove only its systemd collector drop-in and
+restart `dhan-unified-collector.service`; retain the terminal release, protected
+credentials, market data and paper journal. Restore the saved prior collector
+unit/drop-in if the activation fails core-feed checks.
 The 23 November trading calendar is checked before activation. The
 [NSE F&O holiday circular](https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf)
 lists 24 November, not 23 November, as a holiday, but the
