@@ -35,13 +35,16 @@ class StrategyConfig:
     maximum_capital: float = 50_000.0
 
 
-def classify_regime(amt: Mapping[str, Any], *, allow_replay_approximate: bool = False) -> dict[str, Any]:
+def classify_regime(amt: Mapping[str, Any], *, allow_replay_approximate: bool = False,
+                    allow_live_paper_research: bool = False) -> dict[str, Any]:
     """Only completed bars and as-of AMT references may establish a regime."""
     bars = amt.get('recent_completed_bars') or []
     vah, val, poc = (number(amt.get(k)) for k in ('vah', 'val', 'vpoc'))
-    approximate = (allow_replay_approximate and amt.get('profile_evaluation_mode') == 'REPLAY_ONLY'
-                   and amt.get('profile_quality') == 'REPLAY_APPROXIMATE_PARTIAL'
-                   and amt.get('price_coverage_ok') is True)
+    approximate = (amt.get('price_coverage_ok') is True and (
+        allow_replay_approximate and amt.get('profile_evaluation_mode') == 'REPLAY_ONLY'
+        and amt.get('profile_quality') == 'REPLAY_APPROXIMATE_PARTIAL' or
+        allow_live_paper_research and amt.get('profile_evaluation_mode') == 'LIVE_PAPER_RESEARCH'
+        and amt.get('profile_quality') == 'LIVE_PAPER_APPROXIMATE_PARTIAL'))
     if ((not approximate and (amt.get('session_coverage') != 'OPEN_ANCHORED' or
          amt.get('volume_status') == 'UNKNOWN')) or len(bars) < 3 or
         None in (vah, val, poc)):
@@ -149,9 +152,13 @@ def option_plan(plan: Mapping[str, Any], market: Mapping[str, Any] | None, ts: i
 
 
 class StrategyEngineV1:
-    def __init__(self, config: StrategyConfig | None = None, *, research_only: bool = False):
+    def __init__(self, config: StrategyConfig | None = None, *, research_only: bool = False,
+                 research_mode: str = 'REPLAY_RESEARCH_ONLY'):
         self.config = config or StrategyConfig()
         self.research_only = bool(research_only)
+        if research_mode not in ('REPLAY_RESEARCH_ONLY', 'LIVE_PAPER_RESEARCH') or (not research_only and research_mode != 'REPLAY_RESEARCH_ONLY'):
+            raise ValueError('unsupported research mode')
+        self.research_mode = research_mode
         self.day = None
         self.last_ts = 0
         self.pending = None
@@ -159,6 +166,7 @@ class StrategyEngineV1:
         self.seen_bars = set()
         self.completed_events = set()
         self.completed_bars = []
+        self.acceptance_validation_bars = [] if research_mode == 'LIVE_PAPER_RESEARCH' else None
         self.accepted = {}
         self.stats = {'absorption_candidates': 0, 'confirmed_responses': 0,
                       'no_plan_reasons': {}, 'plans_by_setup': {}}
@@ -186,6 +194,8 @@ class StrategyEngineV1:
             ('val','vah','vpoc','previous_val','previous_vah','previous_vpoc')}
         self.completed_bars.append(observed_bar)
         self.completed_bars = self.completed_bars[-16:]
+        if self.acceptance_validation_bars is not None:
+            self.acceptance_validation_bars.append(observed_bar)
         if len(self.completed_bars) >= 2:
             a, b = self.completed_bars[-2:]
             for sign, names in ((1, ('vah', 'previous_vah', 'ib_high')),
@@ -287,16 +297,20 @@ class StrategyEngineV1:
             self.day, self.pending, self.plans, self.seen_bars = day, None, [], set()
             self.completed_events.clear()
             self.completed_bars.clear()
+            if self.acceptance_validation_bars is not None:
+                self.acceptance_validation_bars.clear()
             self.accepted.clear()
         self.last_ts = ts
         amt, execution = state.get('amt_5m') or {}, state.get('execution_1m') or {}
         if isinstance(amt.get('timestamp_ms'),int) and amt['timestamp_ms'] > ts:
             amt = {}
-        regime = classify_regime(amt, allow_replay_approximate=self.research_only)
+        regime = classify_regime(amt, allow_replay_approximate=self.research_only and
+                                 self.research_mode == 'REPLAY_RESEARCH_ONLY',
+                                 allow_live_paper_research=self.research_mode == 'LIVE_PAPER_RESEARCH')
         result = {'timestamp_ms':ts, 'session_date':day, **regime, 'absorption_status':'INSUFFICIENT_EVIDENCE',
                   'plans':list(self.plans), 'reason':None}
         if self.research_only:
-            result['evaluation_mode'] = 'REPLAY_RESEARCH_ONLY'
+            result['evaluation_mode'] = self.research_mode
             result['profile_quality'] = amt.get('profile_quality', 'UNAVAILABLE')
         if regime['regime'] == 'UNKNOWN':
             result['reason']='AUCTION_UNKNOWN'; return result
@@ -393,7 +407,7 @@ class StrategyEngineV1:
                 return result
             if self.research_only:
                 plan.update(status='RESEARCH_ONLY', evidence_quality='PROFILE_INCOMPLETE',
-                            evaluation_mode='REPLAY_RESEARCH_ONLY')
+                            evaluation_mode=self.research_mode)
                 plan['options_plan'] = {'status':'NOT_EXECUTABLE', 'reasons':['RESEARCH_ONLY_PROFILE_INCOMPLETE'],
                     'execution_status':'NOT_ENTERED', 'realized_pnl':None, 'paper_only':True}
             else:

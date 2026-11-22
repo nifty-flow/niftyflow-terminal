@@ -43,11 +43,17 @@ from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
 from .amt_absorption_strategy import StrategyEngineV1, StrategyConfig, StrategyPlanJournal
 from .manual_options_planner import ManualPlanner, SaveRefreshRequired, synthetic_demo_market, preview as manual_plan_preview, validate_save_time, reviewed_options_cost_policy, planner_policy_file
 from .analyst_level_trail import AnalystLevelTrail
+from .telegram_paper import PaperJournal, PaperCoordinator, telegram_sender, validate_breakout_acceptance
+from collectors.instrument_provenance import review_provenance
+import copy
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if os.getenv("NIFTYFLOW_FEED_SOURCE", "dhan") != "local":
     load_dotenv(BASE_DIR / ".env")
 FEED_SOURCE = os.getenv("NIFTYFLOW_FEED_SOURCE", "dhan")
+LIVE_PAPER_RESEARCH = os.getenv('NIFTYFLOW_LIVE_PAPER_RESEARCH', '0') == '1' and FEED_SOURCE == 'local'
+PAPER_RESEARCH_DISABLED_REASON = ('LOCAL_IPC_REQUIRED' if
+    os.getenv('NIFTYFLOW_LIVE_PAPER_RESEARCH', '0') == '1' and FEED_SOURCE != 'local' else None)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -163,6 +169,8 @@ amt_context_engine = AMTContextEngineV1(
     ),
     state_path=Path(os.getenv("AMT_STATE_PATH", str(BASE_DIR / "state" / "amt_context_v1.json"))) if FEED_SOURCE != "local" else None,
 )
+paper_research_amt = (AMTContextEngineV1(amt_context_engine.config, approximate_profile=True,
+    evaluation_mode='LIVE_PAPER_RESEARCH') if LIVE_PAPER_RESEARCH else None)
 
 
 def _seed_live_amt_previous_session() -> None:
@@ -288,6 +296,8 @@ amt_absorption_journal = StrategyPlanJournal(Path(os.getenv('NIFTY_DATA_ROOT',
     str(BASE_DIR.parent / 'data' / 'nifty'))) / 'amt_absorption_plans')
 amt_absorption_strategy.restore(datetime.now(IST).date().isoformat(),
     amt_absorption_journal.load(datetime.now(IST).date().isoformat()))
+paper_research_strategy = (StrategyEngineV1(amt_absorption_strategy.config, research_only=True,
+    research_mode='LIVE_PAPER_RESEARCH') if LIVE_PAPER_RESEARCH else None)
 paper_signal_journal = PaperSignalJournal(
     Path(os.getenv("PAPER_SIGNAL_JOURNAL_ROOT", str(Path(os.getenv(
         "NIFTY_DATA_ROOT", str(BASE_DIR.parent / "data" / "nifty"))) / "paper_signals"))))
@@ -296,6 +306,56 @@ manual_options = ManualPlanner(os.getenv('NIFTYFLOW_MANUAL_OPTIONS_ROOT') or
 manual_options_demo = os.getenv('NIFTYFLOW_MANUAL_OPTIONS_DEMO', '0') == '1'
 manual_market_lock = threading.RLock()
 manual_live_market = {'source': 'LIVE_UNVERIFIED', 'options': []}
+_paper_contract_cache = {}
+
+def _paper_market_snapshot():
+    with manual_market_lock:
+        return copy.deepcopy(manual_live_market)
+
+def _paper_contract_resolver(market, plan):
+    observed = market.get('futures_contract') or {}
+    identity = plan.get('futures_identity') or {}
+    day = plan['session_date']
+    sid = str(identity.get('security_id') or observed.get('security_id') or '')
+    if (not sid.isdigit() or str(identity.get('exchange_segment')) != '2' or
+            str(observed.get('security_id')) != sid or str(observed.get('segment')) != '2'):
+        return None, 'FUTURES_CONTRACT_IDENTITY_UNAVAILABLE_OR_MISMATCHED'
+    source = plan.get('futures_source_ref') or {}
+    if not isinstance(source, dict) or not source.get('epoch') or not isinstance(source.get('sequence'), int):
+        return None, 'FUTURES_SOURCE_LINEAGE_UNAVAILABLE'
+    root = Path(os.getenv('NIFTY_DATA_ROOT', str(BASE_DIR.parent/'data'/'nifty')))
+    provenance = market.get('provenance') or {}
+    cache_key = (day, sid, provenance.get('metadata_sha256'))
+    evidence = _paper_contract_cache.get(cache_key)
+    if evidence is None:
+        evidence = review_provenance(root, provenance, day, sid)
+        if evidence.get('status') == 'VERIFIED':
+            _paper_contract_cache[cache_key] = evidence
+    if evidence.get('status') != 'VERIFIED':
+        return None, 'DATED_FUTURES_PROVENANCE_UNAVAILABLE'
+    dated = evidence['contract']
+    if (str(dated['expiry'])[:10] != observed.get('expiry') or
+            observed.get('metadata_ref') != market['provenance'].get('metadata_path')):
+        return None, 'FUTURES_EXPIRY_OR_METADATA_MISMATCH'
+    try: tick = float(dated['normalized_tick_size_inr'])
+    except (ValueError, TypeError, KeyError): return None, 'DATED_FUTURES_TICK_UNAVAILABLE'
+    if tick <= 0: return None, 'DATED_FUTURES_TICK_UNAVAILABLE'
+    return {'security_id':sid,'exchange_segment':2,'tick':tick,'expiry':observed['expiry'],
+            'symbol':dated['symbol'],'metadata_ref':observed['metadata_ref']}, None
+
+_paper_alert_flag = os.getenv('NIFTYFLOW_PAPER_ALERTS_ENABLED', '0') == '1'
+_paper_token = os.getenv('NIFTYFLOW_PAPER_BOT_TOKEN')
+_paper_chat = os.getenv('NIFTYFLOW_PAPER_CHAT_ID')
+paper_coordinator = (PaperCoordinator(
+    PaperJournal(Path(os.getenv('NIFTY_DATA_ROOT', str(BASE_DIR.parent/'data'/'nifty')))/
+                 'telegram_paper'/'paper.sqlite3'),
+    _paper_market_snapshot, _paper_contract_resolver,
+    sender=telegram_sender(_paper_token,_paper_chat) if _paper_alert_flag and _paper_token and _paper_chat else None,
+    alerts_enabled=bool(_paper_alert_flag and _paper_token and _paper_chat),
+    live_clock_guard=True,
+    allowed_types=[kind.strip().upper() for kind in
+                   os.getenv('NIFTYFLOW_PAPER_ALERT_TYPES','READINESS,FUTURES,OPTIONS_READY,FEED_OUTAGE,FEED_RECOVERY,EOD,TEST').split(',')
+                   if kind.strip()]) if LIVE_PAPER_RESEARCH else None)
 manual_option_quotes = {}
 manual_option_generation = None
 manual_market_generation = 0
@@ -364,7 +424,7 @@ def reset_local_state(reason: str) -> None:
     global execution_context_engine, major_liquidity_engine, setup_engine, signal_engine
     global analyst_amt_trail
     global local_journal_ready
-    global local_amt_previous_engine, local_amt_needs_recovery
+    global local_amt_previous_engine, local_amt_needs_recovery, paper_research_amt, paper_research_strategy
     with state.lock, event_engine_lock, liquidity_zone_lock, event_history_lock:
         book = state.orderbook
         state.orderbook = OrderBookEngine(book.security_id, book.history_size, book.heatmap_levels, book.dom_levels)
@@ -376,6 +436,12 @@ def reset_local_state(reason: str) -> None:
                 amt_context_engine.health().get('previous_session_available')):
             local_amt_previous_engine = amt_context_engine
         amt_context_engine = AMTContextEngineV1(amt_context_engine.config)
+        if paper_research_amt is not None:
+            paper_research_amt = AMTContextEngineV1(paper_research_amt.config, approximate_profile=True,
+                evaluation_mode='LIVE_PAPER_RESEARCH')
+            paper_research_strategy = StrategyEngineV1(paper_research_strategy.config, research_only=True,
+                research_mode='LIVE_PAPER_RESEARCH')
+            paper_coordinator.submit('reset', reason)
         local_amt_needs_recovery = True
         execution_context_engine = ExecutionContextEngineV1(execution_context_engine.config)
         major_liquidity_engine = MajorLiquidityZoneEngineV1(major_liquidity_engine.config)
@@ -461,6 +527,12 @@ def combined_health_snapshot() -> dict[str, Any]:
         base["liquidity_zones"] = liquidity_zone_engine.health()
     base["feature_engine"] = feature_engine.health()
     base["amt_context"] = amt_context_engine.health()
+    paper_enabled = globals().get('LIVE_PAPER_RESEARCH', False)
+    paper_worker = globals().get('paper_coordinator')
+    base['live_paper_research'] = {'enabled':paper_enabled,
+        'alerts_enabled':bool(paper_worker and paper_worker.alerts_enabled),
+        'disabled_reason':globals().get('PAPER_RESEARCH_DISABLED_REASON'),
+        'worker':dict(paper_worker.stats) if paper_worker else None}
     base["execution_context"] = execution_context_engine.health()
     base["major_liquidity"] = major_liquidity_engine.health()
     base["setup_engine"] = setup_engine.health()
@@ -645,7 +717,9 @@ def on_futures(response: dict[str, Any]) -> None:
             with market_lock:
                 market['futures'] = {'price': price_manual, 'ts_ms': int(ts_manual),
                                      'security_id': sid, 'source_ref': f'IPC:FUT:{ts_manual}',
-                                     'source_generation':manual_market_generation}
+                                     'source_generation':manual_market_generation,
+                                     'ipc_epoch':(response.get('__local_ipc_ref') or {}).get('epoch'),
+                                     'ipc_sequence':(response.get('__local_ipc_ref') or {}).get('sequence')}
             planner.enqueue_future(sid, price_manual, int(ts_manual), True, response.get('__local_ipc_ref'))
 
     payload = state.trade.apply(response)
@@ -654,6 +728,8 @@ def on_futures(response: dict[str, Any]) -> None:
             event_engine.discard_pending_at_discontinuity()
     feature_engine.on_trade(payload)
     amt_context = amt_context_engine.on_trade(payload)
+    research_amt = globals().get('paper_research_amt')
+    paper_amt_context = research_amt.on_trade(payload) if research_amt is not None else None
     feature_engine.update_context(amt_5m=amt_context)
     analyst_amt_trail.observe(amt_context, int(payload["ts"]))
 
@@ -739,6 +815,46 @@ def on_futures(response: dict[str, Any]) -> None:
             feature_engine.snapshot(payload['ts'], record=False), strategy_market,
             persist=amt_absorption_journal.append)
         feature_engine.update_context(amt_absorption_v1=strategy_context)
+    research_strategy = globals().get('paper_research_strategy')
+    paper_worker = globals().get('paper_coordinator')
+    if research_strategy is not None and paper_worker is not None:
+        research_state = feature_engine.snapshot(payload['ts'], record=False)
+        research_state['amt_5m'] = paper_amt_context
+        research_result = research_strategy.on_market_state(research_state)
+        with state.lock:
+            state.health['paper_research_context'] = {
+                'regime':research_result.get('regime'),
+                'reason':research_result.get('reason'),
+                'profile_quality':paper_amt_context.get('profile_quality') if paper_amt_context else None,
+                'profile_mode':paper_amt_context.get('profile_evaluation_mode') if paper_amt_context else None,
+                'absorption_status':research_result.get('absorption_status'),
+                'timestamp_ms':payload['ts']}
+        new_plan = research_result.get('new_plan')
+        identity = response.get('__local_futures_identity') or {}
+        pending = research_strategy.pending
+        if (research_result.get('absorption_status')=='ABSORPTION_CANDIDATE' and pending and
+                pending.get('event_ts')==payload['ts']):
+            paper_worker.submit('shadow', {'shadow_id':f"SHADOW:{research_result['session_date']}:{pending['event_id']}",
+                'session_date':research_result['session_date'],'event_id':pending['event_id'],
+                'observed_ms':int(payload['ts']),'evaluation_mode':'LIVE_PAPER_RESEARCH',
+                'defended':dict(pending['level']),'direction':'LONG' if pending['sign']==1 else 'SHORT',
+                'bid':payload.get('best_bid'),'ask':payload.get('best_ask'),
+                'source_ref':response.get('__local_ipc_ref'),
+                'note':'Unconfirmed earlier-entry observation; no fill, SL, target or alert'})
+        if new_plan is not None:
+            paper_plan = dict(new_plan, futures_identity=dict(identity),
+                              futures_source_ref=response.get('__local_ipc_ref'),
+                              evidence_label='LIVE_PAPER_RESEARCH / APPROXIMATE_PROFILE / UNVERIFIED_EDGE',
+                              acceptance_validation=validate_breakout_acceptance(
+                                  new_plan, research_strategy.accepted,
+                                  research_strategy.acceptance_validation_bars,
+                                  proximity=research_strategy.config.boundary_proximity_points))
+            paper_worker.submit('plan', paper_plan)
+        paper_worker.submit('quote', {'ts':int(payload['ts']), 'ltp':payload.get('ltp'),
+            'bid':payload.get('best_bid'), 'ask':payload.get('best_ask'),
+            'security_id':str(identity.get('security_id') or ''),
+            'exchange_segment':identity.get('exchange_segment'),
+            'source_ref':response.get('__local_ipc_ref')})
     publish_market_state()
     schedule_broadcast(payload)
     schedule_broadcast(combined_health_snapshot())
@@ -921,6 +1037,8 @@ async def lifespan(app: FastAPI):
 
     main_loop = asyncio.get_running_loop()
     manual_options.start()
+    if paper_coordinator is not None:
+        paper_coordinator.start()
     broadcaster = BoundedBroadcaster(main_loop, broadcast, resync_ui_clients)
     is_open = market_is_open()
 
@@ -948,6 +1066,8 @@ async def lifespan(app: FastAPI):
         if adapter:
             adapter.stop()
         manual_options.stop()
+        if paper_coordinator is not None:
+            paper_coordinator.stop()
         await broadcaster.stop()
 
         # Cleanly finalize any still-pending events for shutdown diagnostics. These
@@ -992,13 +1112,22 @@ def _manual_demo_clock():
 async def manual_options_context():
     with manual_market_lock:
         live = dict(manual_live_market)
+    now_ms = int(time.time()*1000)
+    option_rows = live.get('options') or []
+    fresh_full = sum(r.get('quote_source')=='DHAN_FULL_PACKET_RECEIVE' and
+                     isinstance(r.get('quote_ts_ms'),int) and
+                     0 <= now_ms-r['quote_ts_ms'] <= 2_500 for r in option_rows)
+    fut, spot = live.get('futures') or {}, live.get('spot') or {}
     return {'origin':'External manual setup — FYERS', 'demo_available':manual_options_demo,
             'history_recovery_error':manual_options.recovery_error,
             'demo_now_ms':_manual_demo_clock() if manual_options_demo else None,
             'demo_contract':synthetic_demo_market(_manual_demo_clock())['futures_contract'] if manual_options_demo else None,
             'live_contract':live.get('futures_contract'),
             'live_source':live.get('source'),
-            'live_chain_rows':len(live.get('options') or []),
+            'live_chain_rows':len(option_rows),
+            'fresh_full_quote_rows':fresh_full,
+            'futures_age_ms':now_ms-fut['ts_ms'] if isinstance(fut.get('ts_ms'),int) else None,
+            'spot_age_ms':now_ms-spot['ts_ms'] if isinstance(spot.get('ts_ms'),int) else None,
             'live_quote_limitation':'Chain HTTP time is not an option quote time. Optional selected-option Full packets use collector receive time, not exchange quote time; live estimates require fresh validated packets, current chain model inputs and unchanged generation.'}
 
 

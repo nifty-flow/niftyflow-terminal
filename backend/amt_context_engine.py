@@ -112,10 +112,14 @@ class AMTContextEngineV1:
         *,
         state_path: Optional[Path] = None,
         approximate_profile: bool = False,
+        evaluation_mode: Optional[str] = None,
     ) -> None:
         self.config = config or AMTContextConfig()
         self.state_path = Path(state_path) if state_path is not None else None
         self.approximate_profile = bool(approximate_profile)
+        if evaluation_mode not in (None, 'LIVE_PAPER_RESEARCH') or (evaluation_mode and not approximate_profile):
+            raise ValueError('unsupported approximate profile mode')
+        self.evaluation_mode = evaluation_mode or ('REPLAY_ONLY' if approximate_profile else 'STRICT')
         self._lock = threading.RLock()
         self._stats: dict[str, int] = {
             "trade_packets": 0,
@@ -608,10 +612,11 @@ class AMTContextEngineV1:
             "profile_price_levels": profile.get("profile_price_levels"),
             "profile_method": "FUTURES_CUMULATIVE_VOLUME_INCREMENT_ALLOCATED_TO_PACKET_LTP",
             "profile_method_note": "Volume increments from cumulative futures volume are assigned to the packet LTP; this is a developing approximation, not exact transaction-level volume-at-price.",
-            "profile_quality": ("REPLAY_APPROXIMATE_PARTIAL" if self.approximate_profile and self._volume_reasons
+            "profile_quality": (("LIVE_PAPER_APPROXIMATE_PARTIAL" if self.evaluation_mode == 'LIVE_PAPER_RESEARCH'
+                                 else "REPLAY_APPROXIMATE_PARTIAL") if self.approximate_profile and self._volume_reasons
                                 else "LINEAGE_COMPLETE_PACKET_APPROXIMATION" if not self._volume_reasons
                                 else "UNAVAILABLE"),
-            "profile_evaluation_mode": "REPLAY_ONLY" if self.approximate_profile else "STRICT",
+            "profile_evaluation_mode": self.evaluation_mode,
             "unallocated_volume": self._quality_diagnostics.get('unallocated_volume', 0),
             "volume_gap_count": self._quality_diagnostics.get('volume_gap_count', 0),
             "counter_decrease_count": self._quality_diagnostics.get('counter_decrease_count', 0),

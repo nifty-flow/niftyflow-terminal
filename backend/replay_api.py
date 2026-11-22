@@ -160,14 +160,21 @@ def register_replay_routes(app: FastAPI, base_dir: Path, *, paper_evidence_path=
             datetime.strptime(date, '%Y-%m-%d')
         except ValueError:
             return dict(status='error', error='Invalid replay date', decisions=[])
-        path = base_dir / 'outputs' / 'niftyflow_trade_quality_v1' / 'all_136_plan_quality_decisions.csv'
+        path = base_dir / 'outputs' / 'niftyflow_trade_quality_v1' / 'all_136_plan_quality_decisions_v1_1.csv'
         if not path.is_file():
             return dict(status='missing', error='Run the detached trade quality audit locally', decisions=[])
         import csv
+        visible = ('plan_id', 'signal_ts_ms', 'entry_quality_available_at_ms',
+                   'COMBINED_25_25_75_status', 'COMBINED_25_25_75_reasons',
+                   'candidate_entry', 'modeled_revised_rr', 'spread',
+                   'opportunity_id', 'first_opportunity', 'repeated_opportunity',
+                   'combined_first_eligible')
         def _read():
             with path.open(newline='', encoding='utf-8-sig') as handle:
-                return [row for row in csv.DictReader(handle)
-                        if row.get('date') == date and int(row.get('signal_ts_ms') or 0) <= as_of_ms]
+                return [{key: row.get(key) for key in visible} for row in csv.DictReader(handle)
+                        if row.get('date') == date and
+                        int(row.get('entry_quality_available_at_ms') or 0) > 0 and
+                        int(row['entry_quality_available_at_ms']) <= as_of_ms]
         return dict(status='ready', as_of_ms=as_of_ms, decisions=await asyncio.to_thread(_read),
                     label='RESEARCH_ONLY / PROFILE_INCOMPLETE')
 

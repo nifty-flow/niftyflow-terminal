@@ -99,7 +99,9 @@ async function refreshQuality(force=false){
   if(!active){S.qualityEpoch++;S.qualityAsOf=-1;S.qualityCount=-1;analyst.setReplayQuality([],false);return;}
   const ts=Number(S.frame.ts||0),date=S.date;
   const count=(S.frame.market_state?.amt_absorption_research_v1?.plans||[]).length;
-  if(!force&&ts>=S.qualityAsOf&&count===S.qualityCount)return;
+  const pending=count>analyst.researchQuality.size;
+  if(!force&&ts>=S.qualityAsOf&&count===S.qualityCount&&
+     (!pending||ts-S.qualityAsOf<500))return;
   if(ts<S.qualityAsOf)analyst.setReplayQuality([],true);
   const ticket=++S.qualityEpoch;S.qualityAsOf=ts;S.qualityCount=count;
   try{

@@ -507,7 +507,10 @@ def main():
             base=decisions['STRUCTURAL']
             opp=ld.add(plan,base,contract)
             row=dict(plan_id=plan['plan_id'],date=day,signal_ist=local(plan['timestamp_ms']),
-                     signal_ts_ms=plan['timestamp_ms'],setup=plan['setup_type'],direction=plan['direction'],
+                     signal_ts_ms=plan['timestamp_ms'],
+                     entry_quality_available_at_ms=(first['ts'] if first is not None else
+                                                    plan['timestamp_ms']+2_500),
+                     setup=plan['setup_type'],direction=plan['direction'],
                      original_entry=plan['entry_reference_price'],original_stop=plan['stop_loss'],
                      original_tp1=plan['target_1'],original_tp2=plan.get('target_2'),
                      original_rr=plan['gross_reward_risk_1'],baseline_outcome=old['outcome'],
@@ -561,7 +564,9 @@ def main():
     save_csv(args.output/'bbo_session_spread_statistics.csv',spreads)
     save_csv(args.output/'entry_quote_provenance.csv',provenance)
     save_csv(args.output/'quote_gap_sensitivity.csv',gap_rows)
-    save_csv(args.output/'all_136_plan_quality_decisions.csv',quality_rows)
+    save_csv(args.output/'all_136_plan_quality_decisions.csv',
+             [{k:v for k,v in row.items() if k!='entry_quality_available_at_ms'} for row in quality_rows])
+    save_csv(args.output/'all_136_plan_quality_decisions_v1_1.csv',quality_rows)
     save_csv(args.output/'structural_opportunities.csv',opportunity_rows)
     if len(provenance)!=126 or len(quality_rows)!=136:
         raise ValueError('ENTRY_OR_PLAN_COUNT_MISMATCH')

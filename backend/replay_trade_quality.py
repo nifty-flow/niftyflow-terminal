@@ -72,15 +72,17 @@ class EntryScreen:
 
 def evaluate_entry(plan: Mapping, quote: Mapping | None, contract: Mapping,
                    *, screen: EntryScreen = EntryScreen(),
-                   pre_entry_prices=(), replay_only: bool = True) -> dict:
+                   pre_entry_prices=(), replay_only: bool = True,
+                   paper_research: bool = False) -> dict:
     """Record original and modeled geometry without mutating the frozen plan."""
     result = dict(status='NOT_EVALUATED', reasons=[], candidate_entry=None,
                   quote_status=None, original_entry=plan.get('entry_reference_price'),
                   original_stop=plan.get('stop_loss'), original_tp1=plan.get('target_1'),
                   original_tp2=plan.get('target_2'), original_rr=plan.get('gross_reward_risk_1'),
                   research_only=True, profile_incomplete=True,
-                  source_qualified=False)
-    if not replay_only:
+                  source_qualified=False,
+                  evaluation_mode='LIVE_PAPER_RESEARCH' if paper_research else 'REPLAY_ONLY')
+    if not replay_only and not paper_research:
         result['reasons'] = ['REPLAY_ONLY']; return result
     signal = int(plan['timestamp_ms'])
     preclose = datetime.fromtimestamp(signal / 1000, IST).replace(

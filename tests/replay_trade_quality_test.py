@@ -147,20 +147,27 @@ def test_replay_sidecar_is_opt_in_and_as_of(tmp_path, monkeypatch):
     monkeypatch.setenv('NIFTY_DATA_ROOT',str(tmp_path))
     folder=tmp_path/'outputs'/'niftyflow_trade_quality_v1'
     folder.mkdir(parents=True)
-    with (folder/'all_136_plan_quality_decisions.csv').open('w',newline='',encoding='utf-8') as handle:
-        writer=csv.DictWriter(handle,fieldnames=['date','plan_id','signal_ts_ms','COMBINED_25_25_75_status'])
+    with (folder/'all_136_plan_quality_decisions_v1_1.csv').open('w',newline='',encoding='utf-8') as handle:
+        writer=csv.DictWriter(handle,fieldnames=['date','plan_id','signal_ts_ms',
+            'entry_quality_available_at_ms','COMBINED_25_25_75_status','baseline_outcome'])
         writer.writeheader()
         writer.writerows([
-            dict(date='2026-11-20',plan_id='EARLY',signal_ts_ms=1_000,COMBINED_25_25_75_status='PASS'),
-            dict(date='2026-11-20',plan_id='FUTURE',signal_ts_ms=2_000,COMBINED_25_25_75_status='REJECTED')])
+            dict(date='2026-11-20',plan_id='EARLY',signal_ts_ms=1_000,
+                 entry_quality_available_at_ms=1_100,COMBINED_25_25_75_status='PASS',baseline_outcome='TP1_FIRST'),
+            dict(date='2026-11-20',plan_id='FUTURE',signal_ts_ms=1_200,
+                 entry_quality_available_at_ms=2_000,COMBINED_25_25_75_status='REJECTED',baseline_outcome='SL_FIRST')])
     app=FastAPI()
     register_replay_routes(app,tmp_path)
     client=TestClient(app)
     route='/api/replay/trade-quality-v1?date=2026-11-20&as_of_ms=1500'
     assert client.get(route).json()['status']=='disabled'
+    assert client.get('/api/replay/trade-quality-v1?date=2026-11-20&as_of_ms=1000&mode=approximate').json()['decisions']==[]
     result=client.get(route+'&mode=approximate').json()
     assert result['status']=='ready'
     assert [r['plan_id'] for r in result['decisions']]==['EARLY']
+    assert 'baseline_outcome' not in result['decisions'][0]
+    later=client.get('/api/replay/trade-quality-v1?date=2026-11-20&as_of_ms=2000&mode=approximate').json()
+    assert [r['plan_id'] for r in later['decisions']]==['EARLY','FUTURE']
 
 
 def test_relaxed_quote_gap_never_infers_barrier_order():
