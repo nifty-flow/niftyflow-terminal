@@ -161,6 +161,10 @@ configuration; do not print token or environment contents.
      --db "$NIFTY_DATA_ROOT/telegram_paper/paper.sqlite3" test-notification --send
    ```
 
+   Rerun the runtime check in step 4 after `--send` reports `DELIVERED`;
+   `NO_GO_NOTIFICATION_NOT_READY` is expected until that acknowledgement is
+   stored in the journal for the current day.
+
 6. Inspect the local journal summary, record a manual option entry and exit
    with **observed, manually declared** premium and the plan ID from the
    alert, then export the day:
