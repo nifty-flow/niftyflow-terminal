@@ -117,26 +117,52 @@ def _rounded_up(value, tick): return math.ceil((value - 1e-9) / tick) * tick
 def _rounded_down(value, tick): return max(0, math.floor((value + 1e-9) / tick) * tick)
 
 
-def _scenario(option, spot, future, level, hold_minutes, policy):
+SCENARIO_MODEL_VERSION = 'QUOTE_ANCHORED_BS_CHANGE_V1'
+
+
+def quote_anchored_scenario(option, spot, future, level, hold_minutes, policy, *, enforce_expiry=True):
     """Quote-anchored BS change, constant basis with explicit basis/IV stress.
 
-    The bid is the liquidation anchor. No Greek is treated as an exact conversion.
+    Bid-side liquidation is modeled, not observed. The stress extrema are
+    illustrative scenarios, not a confidence interval or a guaranteed fill.
     """
     expiry = datetime.fromisoformat(option['expiry']).replace(hour=15, minute=30, tzinfo=IST)
     quote_time = datetime.fromtimestamp(option['quote_ts_ms'] / 1000, IST)
+    if enforce_expiry and (quote_time >= expiry or hold_minutes < 0 or
+                           quote_time + timedelta(minutes=hold_minutes) > expiry):
+        raise ValueError('SCENARIO_PAST_OPTION_EXPIRY')
     years = max((expiry - quote_time).total_seconds() / (365 * 86400), 1e-8)
     later = max(years - hold_minutes / (365 * 24 * 60), 1e-8)
     iv = option['iv'] / 100 if option['iv'] > 1 else option['iv']
+    if not math.isfinite(iv) or iv <= 0:
+        raise ValueError('SCENARIO_IV_UNAVAILABLE')
     call = option['type'] == 'CE'
     base = _bs(spot, option['strike'], years, iv, call, policy['risk_free_rate'])
+    def liquidation(basis_shift, iv_shift):
+        scenario_spot = max(.01, spot + (level - future) + basis_shift)
+        new_iv = max(.001, iv + iv_shift)
+        estimate = option['bid'] + _bs(scenario_spot, option['strike'], later, new_iv,
+                                        call, policy['risk_free_rate']) - base
+        return round(_rounded_down(max(0, estimate - policy['exit_slippage_ticks'] * option['tick_size']),
+                                   option['tick_size']), 4)
+    unshocked = liquidation(0, 0)
     values = []
     for basis_shift in (-policy['basis_stress_points'], policy['basis_stress_points']):
-        scenario_spot = max(.01, spot + (level - future) + basis_shift)
         for iv_shift in (-policy['iv_stress_abs'], policy['iv_stress_abs']):
-            new_iv = max(.001, iv + iv_shift)
-            estimate = option['bid'] + _bs(scenario_spot, option['strike'], later, new_iv, call, policy['risk_free_rate']) - base
-            values.append(_rounded_down(max(0, estimate - policy['exit_slippage_ticks'] * option['tick_size']), option['tick_size']))
-    return {'low': round(min(values), 4), 'high': round(max(values), 4)}
+            values.append(liquidation(basis_shift, iv_shift))
+    return {'base_premium': unshocked, 'stressed_low': min(values),
+            'stressed_high': max(values), 'assumed_hold_minutes': round(hold_minutes, 4),
+            'basis_assumption': 'CURRENT_SPOT_FUTURES_BASIS_CONSTANT_WITH_STRESS',
+            'iv_assumption': 'OBSERVED_IV_WITH_ABSOLUTE_STRESS',
+            'model_version': SCENARIO_MODEL_VERSION,
+            'low': min(values), 'high': max(values)}
+
+
+def _scenario(option, spot, future, level, hold_minutes, policy):
+    # Preserve the manual planner's original low/high contract and outputs.
+    priced = quote_anchored_scenario(option, spot, future, level, hold_minutes, policy,
+                                     enforce_expiry=False)
+    return {'low': priced['low'], 'high': priced['high']}
 
 
 DEFAULT_POLICY = {'version': POLICY, 'max_option_quote_age_ms': 3000,

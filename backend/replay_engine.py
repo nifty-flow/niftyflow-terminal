@@ -45,6 +45,7 @@ from .setup_engine import SetupEngineV1
 from .signal_engine import SignalEngineV1
 from .event_research import EventResearchCapture
 from .paper_plan_integration import PaperPlanIntegration, evaluate_signal
+from .amt_absorption_strategy import StrategyEngineV1
 from .event_engine import NormalizedBook, NIFTYFlowEventEngineV1
 from .feature_engine import UnifiedFeatureEngineV1
 from .liquidity_zone_engine import LiquidityZoneEngineV1
@@ -703,6 +704,7 @@ class ReplayEngineV1:
         paper_evidence_path: Optional[Path] = None,
         paper_plans: Optional[PaperPlanIntegration] = None,
         capture_event_research: bool = False,
+        replay_approximate_profile: bool = False,
     ) -> None:
         self.event_engine = event_engine or NIFTYFlowEventEngineV1()
         self.zone_engine = liquidity_zone_engine or LiquidityZoneEngineV1()
@@ -716,6 +718,14 @@ class ReplayEngineV1:
         self.major_liquidity_engine = MajorLiquidityZoneEngineV1()
         self.setup_engine = SetupEngineV1()
         self.signal_engine = SignalEngineV1()
+        self.amt_absorption_strategy = StrategyEngineV1()
+        self.replay_approximate_profile = bool(replay_approximate_profile)
+        self.approximate_amt_engine = (AMTContextEngineV1(
+            AMTContextConfig(tick_size=self.feature_engine.config.tick_size),
+            state_path=None, approximate_profile=True) if self.replay_approximate_profile else None)
+        self.research_strategy = StrategyEngineV1(research_only=True) if self.replay_approximate_profile else None
+        self.latest_approximate_amt = None
+        self.latest_research_strategy = None
         self.paper_plans = paper_plans if paper_plans is not None else PaperPlanIntegration(paper_evidence_path)
         self.latest_paper_observation = None
         self.event_research_capture = EventResearchCapture(enabled=capture_event_research)
@@ -801,6 +811,10 @@ class ReplayEngineV1:
             if event_id is not None:
                 self._seen_event_ids.add(event_id)
             record = dict(event)
+            record['flow_segment_id'] = self.trade_engine.flow_segment_id
+            record['flow_segment_status'] = (
+                'ELIGIBLE' if not self.trade_engine.flow_segment_blocked else 'INELIGIBLE'
+            )
             volume_reasons = set(self.trade_engine.volume_reasons) | set(self.amt_context_engine.volume_reasons)
             record.setdefault('volume_status', 'CONSISTENT')
             if volume_reasons:
@@ -960,9 +974,13 @@ class ReplayEngineV1:
         response = dict(packet)
         response["__replay_timestamp_ms"] = timestamp_ms
         trade_payload = self.trade_engine.apply(response)
+        if trade_payload.get('flow_segment_boundary'):
+            self.event_engine.discard_pending_at_discontinuity()
         self.latest_trade_payload = dict(trade_payload)
         self.feature_engine.on_trade(trade_payload)
         amt_context = self.amt_context_engine.on_trade(trade_payload)
+        if self.approximate_amt_engine is not None:
+            self.latest_approximate_amt = self.approximate_amt_engine.on_trade(trade_payload)
         self.feature_engine.update_context(amt_5m=amt_context)
         self.stats["trade_engine_updates"] += 1
 
@@ -1007,7 +1025,15 @@ class ReplayEngineV1:
         self.latest_paper_observation = None
         signal_context = evaluate_signal(self.signal_engine, decision_state, observed, self.paper_plans,
             on_observation=lambda observation: setattr(self, 'latest_paper_observation', observation))
+        strategy_context = self.amt_absorption_strategy.on_market_state(
+            self.feature_engine.snapshot(timestamp_ms, record=False))
+        self.feature_engine.update_context(amt_absorption_v1=strategy_context)
         self.feature_engine.update_context(signal_v1=signal_context)
+        if self.research_strategy is not None and self.latest_approximate_amt is not None:
+            research_state = self.feature_engine.snapshot(timestamp_ms, record=False,
+                                                          segment_evidence=True)
+            research_state['amt_5m'] = self.latest_approximate_amt
+            self.latest_research_strategy = self.research_strategy.on_market_state(research_state)
 
     def _process_spot(self, packet: Mapping[str, Any], timestamp_ms: int) -> None:
         self.latest_timestamp_ms = timestamp_ms
@@ -1148,6 +1174,19 @@ class ReplayEngineV1:
             "event_research_capture": self.event_research_capture.health(),
             "liquidity_zone_engine": self.zone_engine.health(),
             "major_liquidity_engine": self.major_liquidity_engine.health(),
+            "amt_absorption_strategy": dict(self.amt_absorption_strategy.stats),
+            "research_strategy": dict(self.research_strategy.stats) if self.research_strategy else None,
+            "replay_approximate_profile": self.replay_approximate_profile,
+            "volume_quality": {
+                'unallocated_volume': self.trade_engine.unallocated_volume,
+                'gap_count': self.trade_engine.volume_gap_count,
+                'counter_decrease_count': self.trade_engine.counter_decrease_count,
+                'counter_decrease_magnitude': self.trade_engine.counter_decrease_magnitude,
+                'gap_positive_counter_change': self.trade_engine.gap_positive_counter_change,
+                'segment_recovery_count': self.trade_engine.segment_recovery_count,
+                'eligible_volume_packets': self.trade_engine.eligible_volume_packets,
+                'observed_volume_increment': self.trade_engine.observed_volume_increment,
+            },
             "events": {
                 "total": len(self._event_records),
                 "classification_counts": class_counts,

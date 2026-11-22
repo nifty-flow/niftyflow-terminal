@@ -22,10 +22,15 @@
     <div class="field"><span>Date</span><select id="dateSelect"></select></div>
     <div class="field"><span>Start</span><input id="startTime" type="time" value="09:15"></div>
     <div class="field"><span>End</span><input id="endTime" type="time" value="15:40"></div>
+    <div class="field"><span>AMT profile</span><select id="profileMode"><option value="strict">Strict evidence</option><option value="approximate">Replay approximation · research only</option></select></div>
     <div class="field"><span>Cached capture</span><select id="frameMs"><option value="250" selected>250 ms · reusable</option></select></div>
     <div class="status"><span class="dot" id="prepDot"></span><small id="prepStatus">Choose a day and prepare the replay cache.</small></div>
     <button class="btn primary" id="prepareBtn">PREPARE / LOAD</button>
   </section>
+  <div id="qualityControls" style="margin-top:6px;font-size:10px;color:#9caeba">
+    <label><input type="checkbox" id="qualityMode"> Experimental replay-only Entry Quality Gate + structural opportunity grouping</label>
+    <span id="qualityStatus">Off; original research plans remain visible.</span>
+  </div>
   <div id="prepProgressPanel" style="margin-top:7px;border:1px solid #263747;background:#101924;padding:8px 10px;border-radius:6px;font-size:10px;color:#9caeba;display:none" aria-live="polite">
     <div style="display:flex;justify-content:space-between;gap:12px;align-items:center"><b id="prepStage">Starting…</b><span id="prepPct">0%</span></div>
     <div style="margin-top:6px;height:7px;border-radius:6px;background:#222e3c;overflow:hidden"><div id="prepBar" style="height:100%;width:0%;background:#4ba8e2;transition:width .3s"></div></div>
@@ -83,7 +88,40 @@ const analyst = new NIFTYAnalyst.AnalystChart('replayAnalystMount','replay',{onS
   if(typeof S!=='undefined'&&S.loaded&&S.frame)queueHistoricalBackfill(Math.min(Number(S.frame.ts),analyst.viewEnd()),true);
 }});
 const S={ws:null,date:null,events:[],frames:[],frame:null,seq:1,playing:false,speed:1,selectedEvent:null,loaded:false};
+S.qualityEpoch=0;S.qualityAsOf=-1;S.qualityCount=-1;
+function syncQualityMode(){
+  const enabled=$('profileMode').value==='approximate';
+  $('qualityMode').disabled=!enabled;
+  if(!enabled){$('qualityMode').checked=false;analyst.setReplayQuality([],false);$('qualityStatus').textContent='Available only with approximate research replay.';}
+}
+async function refreshQuality(force=false){
+  const active=$('qualityMode').checked&&$('profileMode').value==='approximate'&&S.loaded&&S.frame;
+  if(!active){S.qualityEpoch++;S.qualityAsOf=-1;S.qualityCount=-1;analyst.setReplayQuality([],false);return;}
+  const ts=Number(S.frame.ts||0),date=S.date;
+  const count=(S.frame.market_state?.amt_absorption_research_v1?.plans||[]).length;
+  const pending=count>analyst.researchQuality.size;
+  if(!force&&ts>=S.qualityAsOf&&count===S.qualityCount&&
+     (!pending||ts-S.qualityAsOf<500))return;
+  if(ts<S.qualityAsOf)analyst.setReplayQuality([],true);
+  const ticket=++S.qualityEpoch;S.qualityAsOf=ts;S.qualityCount=count;
+  try{
+    const query=new URLSearchParams({date,as_of_ms:String(ts),mode:'approximate'});
+    const response=await fetch('/api/replay/trade-quality-v1?'+query,{cache:'no-store'});
+    const data=await response.json();
+    if(ticket!==S.qualityEpoch||!S.loaded||S.date!==date||Number(S.frame?.ts)<ts)return;
+    if(data.status==='ready'){
+      analyst.setReplayQuality(data.decisions||[],true);
+      $('qualityStatus').textContent='Replay-only, conditional BBO; original plans and options status unchanged.';
+    }else{
+      analyst.setReplayQuality([],true);
+      $('qualityStatus').textContent=data.error||'Experimental quality sidecar unavailable.';
+    }
+  }catch(error){
+    if(ticket===S.qualityEpoch)$('qualityStatus').textContent='Experimental quality unavailable: '+error.message;
+  }
+}
 const $=id=>document.getElementById(id);
+$('qualityMode').addEventListener('change',()=>{void refreshQuality(true)});
 function fmt(n,d=0){return n==null||Number.isNaN(Number(n))?'—':Number(n).toLocaleString('en-IN',{minimumFractionDigits:d,maximumFractionDigits:d})}
 function px(n){return n==null||Number.isNaN(Number(n))?'—':Number(n).toFixed(2)}
 function tstr(ts,ms=false){if(!ts)return '—';return new Date(Number(ts)).toLocaleTimeString('en-IN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit',...(ms?{fractionalSecondDigits:3}:{})})}
@@ -171,14 +209,15 @@ function persistSelection(overrides={}){
   try{
     const previous=loadSaved();
     const next={...previous, date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,
+      mode:$('profileMode').value,
       frame:250,...overrides};
-    if(previous.date!==next.date||previous.start!==next.start||previous.end!==next.end){
+    if(previous.date!==next.date||previous.start!==next.start||previous.end!==next.end||previous.mode!==next.mode){
       delete next.lastTs;delete next.lastSeq;delete next.autoLoad;
     }
     localStorage.setItem(REPLAY_UI_KEY,JSON.stringify(next));
   }catch(_){ /* preferences optional in private browsing */ }
 }
-function selection(){return {date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,warmup:5,frame_interval_ms:250}}
+function selection(){return {date:$('dateSelect').value,start:$('startTime').value,end:$('endTime').value,mode:$('profileMode').value,warmup:5,frame_interval_ms:250}}
 function jobStage(d){
   const panel=$('prepProgressPanel'), stage=$('prepStage'), percent=$('prepPct'), bar=$('prepBar'), details=$('prepDetails');
   const status=String(d.status||'missing');
@@ -203,6 +242,8 @@ async function loadDates(){
       sel.value=j.dates.includes(saved.date)?saved.date:j.dates[j.dates.length-1];
       if(/^\d\d:\d\d$/.test(saved.start||''))$('startTime').value=saved.start;
       if(/^\d\d:\d\d$/.test(saved.end||''))$('endTime').value=saved.end;
+      $('profileMode').value=saved.mode==='approximate'?'approximate':'strict';
+      syncQualityMode();
       await resolveExisting(true);
     }else{sel.add(new Option('No data dates',''));setPrep('bad','No recorded depth/futures day found under NIFTY_DATA_ROOT.')}
   }catch(e){setPrep('bad','Cannot load replay dates: '+e.message)}
@@ -282,21 +323,21 @@ function connectReplay(date,start,end,frame){
   const token=++reconnectGeneration;
   const proto=location.protocol==='https:'?'wss':'ws';
   const ws=new WebSocket(`${proto}://${location.host}/ws/replay`);S.ws=ws;
-  ws.onopen=()=>ws.send(JSON.stringify({action:'load',date,start,end,warmup:5,frame_interval_ms:250}));
+  ws.onopen=()=>ws.send(JSON.stringify({action:'load',date,start,end,mode:selection().mode,warmup:5,frame_interval_ms:250}));
   ws.onmessage=e=>{if(token===reconnectGeneration)handleReplay(JSON.parse(e.data))};
   ws.onclose=()=>{if(token!==reconnectGeneration)return;if(S.playing){S.playing=false;$('playBtn').textContent='▶ PLAY'}setPrep('warn','Replay connection closed. Prepared cache remains saved; click Prepare / Load to reconnect.')};
   ws.onerror=()=>setPrep('warn','WebSocket connection issue. Prepared cache remains saved.');
 }
 function send(o){if(S.ws&&S.ws.readyState===1)S.ws.send(JSON.stringify(o))}
 function handleReplay(m){if(m.type==='replay_not_ready'){setPrep('bad','Cache is not ready. Prepare it first.');$('prepareBtn').disabled=false;return}
- if(m.type==='replay_loaded'){S.date=m.date;S.events=m.events||[];S.frames=m.window||[];S.frame=m.frame;S.seq=Number(m.frame?.seq||1);S.loaded=true;analyst.setReplayLoaded(m);analyst.setReplayFrame(m.frame,m.window,m);queueHistoricalBackfill(Number(m.frame?.ts||0),true);const count=Number(m.meta?.frame_count||1);$('timeline').disabled=!count;$('timeline').max=Math.max(1,count);$('timeline').value=S.seq;$('rangeStart').textContent=m.meta?.start_time||'—';$('rangeEnd').textContent=m.meta?.end_time||'—';$('sessionTitle').textContent=`REPLAY ${S.date}`;$('prepareBtn').disabled=false;renderAll();
+ if(m.type==='replay_loaded'){S.date=m.date;S.events=m.events||[];S.frames=m.window||[];S.frame=m.frame;S.seq=Number(m.frame?.seq||1);S.loaded=true;analyst.setReplayLoaded(m);analyst.setReplayFrame(m.frame,m.window,m);S.qualityAsOf=-1;S.qualityCount=-1;void refreshQuality(true);queueHistoricalBackfill(Number(m.frame?.ts||0),true);const count=Number(m.meta?.frame_count||1);$('timeline').disabled=!count;$('timeline').max=Math.max(1,count);$('timeline').value=S.seq;$('rangeStart').textContent=m.meta?.start_time||'—';$('rangeEnd').textContent=m.meta?.end_time||'—';$('sessionTitle').textContent=`REPLAY ${S.date}`;$('prepareBtn').disabled=false;renderAll();
     const saved=loadSaved();
     if(saved.date===S.date&&saved.start===$('startTime').value&&saved.end===$('endTime').value&&Number(saved.lastTs)>0){
       const pos=Number(saved.lastTs), a=dateTs(S.date,$('startTime').value),b=dateTs(S.date,$('endTime').value);
       if(pos>=a&&pos<=b)send({action:'seek_ts',ts:pos});
     }
     return}
- if(m.type==='replay_frame'){if(Array.isArray(m.window)){S.frames=m.window} else if(m.frame){if(!S.frames.length||S.frames[S.frames.length-1]?.seq!==m.frame.seq)S.frames=[...S.frames,m.frame].slice(-160)}S.frame=m.frame||S.frame;S.seq=Number(S.frame?.seq||S.seq);$('timeline').value=S.seq;analyst.setReplayFrame(S.frame,S.frames,m);
+ if(m.type==='replay_frame'){if(Array.isArray(m.window)){S.frames=m.window} else if(m.frame){if(!S.frames.length||S.frames[S.frames.length-1]?.seq!==m.frame.seq)S.frames=[...S.frames,m.frame].slice(-160)}S.frame=m.frame||S.frame;S.seq=Number(S.frame?.seq||S.seq);$('timeline').value=S.seq;analyst.setReplayFrame(S.frame,S.frames,m);if(typeof refreshQuality==='function')void refreshQuality();
     queueHistoricalBackfill(Number(S.frame?.ts||0),Array.isArray(m.window));
     if(S.frame?.ts&&Date.now()-lastPositionSave>2000){
       persistSelection({lastTs:Number(S.frame.ts),lastSeq:S.seq,autoLoad:true});lastPositionSave=Date.now();
@@ -359,10 +400,10 @@ function renderHeatmap(){drawHeatmap()}
 function seekSeq(seq){if(!S.loaded)return;S.playing=false;$('playBtn').textContent='▶ PLAY';send({action:'seek_seq',seq:Number(seq)})}
 function togglePlay(){if(!S.loaded)return;if(S.playing){send({action:'pause'})}else{const speed=Number($('speed').value);S.playing=true;$('playBtn').textContent='⏸ PAUSE';send({action:'play',speed})}}
 $('prepareBtn').onclick=prepare;
-for(const id of ['dateSelect','startTime','endTime'])$(id).addEventListener('change',()=>{
-  persistSelection({autoLoad:false});
+for(const id of ['dateSelect','startTime','endTime','profileMode'])$(id).addEventListener('change',()=>{
+  persistSelection({autoLoad:false});syncQualityMode();
   resolveExisting(false);
-});$('playBtn').onclick=togglePlay;$('stepBack').onclick=()=>send({action:'step',delta:-1});$('stepForward').onclick=()=>send({action:'step',delta:1});$('homeBtn').onclick=()=>seekSeq(1);$('endBtn').onclick=()=>seekSeq(Number($('timeline').max));$('prevEvent').onclick=()=>send({action:'jump_event',direction:'prev'});$('nextEvent').onclick=()=>send({action:'jump_event',direction:'next'});$('timeline').onchange=e=>seekSeq(e.target.value);$('speed').onchange=e=>{S.speed=Number(e.target.value);send({action:'set_speed',speed:S.speed})};window.onresize=()=>drawHeatmap();$('legacyReplayDetails')?.addEventListener('toggle',function(){if(this.open){drawHeatmap();renderDom();}});loadDates();
+});$('playBtn').onclick=togglePlay;$('stepBack').onclick=()=>send({action:'step',delta:-1});$('stepForward').onclick=()=>send({action:'step',delta:1});$('homeBtn').onclick=()=>seekSeq(1);$('endBtn').onclick=()=>seekSeq(Number($('timeline').max));$('prevEvent').onclick=()=>send({action:'jump_event',direction:'prev'});$('nextEvent').onclick=()=>send({action:'jump_event',direction:'next'});$('timeline').onchange=e=>seekSeq(e.target.value);$('speed').onchange=e=>{S.speed=Number(e.target.value);send({action:'set_speed',speed:S.speed})};window.onresize=()=>drawHeatmap();$('legacyReplayDetails')?.addEventListener('toggle',function(){if(this.open){drawHeatmap();renderDom();}});syncQualityMode();loadDates();
 </script>
 </body>
 </html>

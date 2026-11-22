@@ -97,6 +97,21 @@ def test_deterministic_replay_emits_complete_event():
     print("PASS deterministic replay emits complete causal event")
 
 
+def test_replay_gap_discards_pending_event_window():
+    start=1_700_000_000_000
+    records=[ReplayRecord(start,0,1,'depth',make_book(start,bid_qty=100)),
+             ReplayRecord(start,1,2,'futures',futures(start,100.0,1000)),
+             ReplayRecord(start+500,0,3,'depth',make_book(start+500,bid_qty=100)),
+             ReplayRecord(start+600,1,4,'futures',futures(start+600,100.0,1010)),
+             ReplayRecord(start+5000,1,5,'futures',futures(start+5000,100.0,1050))]
+    replay=ReplayEngineV1()
+    summary=replay.run(records)
+    assert summary['stats']['flow_events']==1
+    assert summary['events']['total']==0
+    assert summary['event_engine']['stats']['pending_discarded_at_discontinuity']>=1
+    assert replay.trade_engine.unallocated_volume==40
+
+
 def test_future_book_cannot_be_causal():
     replay = ReplayEngineV1()
     future_book = make_book(2_000)

@@ -167,6 +167,7 @@ class MarketState:
     exhaustion: Optional[dict[str, Any]] = None
     continuation: Optional[dict[str, Any]] = None
     latest_event: Optional[dict[str, Any]] = None
+    amt_absorption_v1: dict[str, Any] = field(default_factory=dict)
 
     # Price-response and risk/context placeholders.
     displacement: dict[str, Any] = field(default_factory=dict)
@@ -213,6 +214,7 @@ class UnifiedFeatureEngineV1:
         self._major_liquidity: dict[str, Any] = {}
         self._setup_v1: dict[str, Any] = {}
         self._signal_v1: dict[str, Any] = {}
+        self._amt_absorption_v1: dict[str, Any] = {}
         self._prices: deque[tuple[int, float]] = deque(maxlen=self.config.price_history_size)
         self._flows: deque[tuple[int, Optional[float], Optional[float]]] = deque(maxlen=self.config.flow_history_size)
         self._events: deque[dict[str, Any]] = deque(maxlen=self.config.event_history_size)
@@ -302,13 +304,15 @@ class UnifiedFeatureEngineV1:
         volume_delta = _number(trade.get("volume_delta"))
         signed_delta: Optional[float] = None
         classified_qty: Optional[float] = None
-        volume_known = trade.get('volume_status') != 'UNKNOWN'
-        if volume_known and volume_delta is not None and volume_delta > 0 and classification == "BUY":
-            signed_delta = volume_delta
-            classified_qty = volume_delta
-        elif volume_known and volume_delta is not None and volume_delta > 0 and classification == "SELL":
-            signed_delta = -volume_delta
-            classified_qty = volume_delta
+        volume_known = trade.get('flow_segment_status',
+                                 'ELIGIBLE' if trade.get('volume_status') != 'UNKNOWN' else 'INELIGIBLE') == 'ELIGIBLE'
+        quantity_delta = _number(trade.get('eligible_volume_delta', volume_delta))
+        if volume_known and quantity_delta is not None and quantity_delta > 0 and classification == "BUY":
+            signed_delta = quantity_delta
+            classified_qty = quantity_delta
+        elif volume_known and quantity_delta is not None and quantity_delta > 0 and classification == "SELL":
+            signed_delta = -quantity_delta
+            classified_qty = quantity_delta
         with self._lock:
             if self._flow_ts is not None and ts < self._flow_ts:
                 if not volume_known and self._trade is not None:
@@ -318,6 +322,8 @@ class UnifiedFeatureEngineV1:
                 return
             self._trade = dict(trade)
             self._flow_ts = ts
+            if trade.get('flow_segment_boundary'):
+                self._flows.clear()
             self._flows.append((ts, signed_delta, classified_qty))
             self._stats["trade_updates"] += 1
         ltp = _number(trade.get("ltp"))
@@ -399,6 +405,8 @@ class UnifiedFeatureEngineV1:
             "causal_window_complete": full.get("causal_window_complete", ui_payload.get("causal_window_complete")),
             "evidence_basis": full.get("evidence_basis"),
             "volume_status": full.get("volume_status", "CONSISTENT"),
+            "flow_segment_id": full.get("flow_segment_id"),
+            "flow_segment_status": full.get("flow_segment_status"),
             "volume_reasons": list(full.get("volume_reasons", [])),
         }
         with self._lock:
@@ -422,6 +430,7 @@ class UnifiedFeatureEngineV1:
         major_liquidity: Optional[Mapping[str, Any]] = None,
         setup_v1: Optional[Mapping[str, Any]] = None,
         signal_v1: Optional[Mapping[str, Any]] = None,
+        amt_absorption_v1: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """Context extension seam for Phases 4–6."""
         with self._lock:
@@ -439,6 +448,11 @@ class UnifiedFeatureEngineV1:
                 old_ts = _integer(self._signal_v1.get("timestamp_ms"))
                 if incoming_ts is not None and (old_ts is None or incoming_ts >= old_ts):
                     self._signal_v1 = dict(signal_v1)
+            if amt_absorption_v1 is not None:
+                incoming_ts = _integer(amt_absorption_v1.get('timestamp_ms'))
+                old_ts = _integer(self._amt_absorption_v1.get('timestamp_ms'))
+                if incoming_ts is not None and (old_ts is None or incoming_ts >= old_ts):
+                    self._amt_absorption_v1 = dict(amt_absorption_v1)
             if major_liquidity is not None:
                 incoming_ts = _integer(major_liquidity.get("timestamp_ms"))
                 last_ts = _integer(self._major_liquidity.get("timestamp_ms"))
@@ -515,7 +529,8 @@ class UnifiedFeatureEngineV1:
             "interpretation": "event-engine evidence score; even a selected candidate is not a confirmed market event or trade signal, and is not proof of execution, intent, or absorption truth",
         }
 
-    def snapshot(self, timestamp_ms: Optional[int] = None, *, record: bool = True) -> dict[str, Any]:
+    def snapshot(self, timestamp_ms: Optional[int] = None, *, record: bool = True,
+                 segment_evidence: bool = False) -> dict[str, Any]:
         as_of = _integer(timestamp_ms) if timestamp_ms is not None else int(time.time() * 1000)
         if as_of is None or as_of <= 0:
             as_of = int(time.time() * 1000)
@@ -581,6 +596,7 @@ class UnifiedFeatureEngineV1:
             execution_1m = dict(self._execution_1m)
             major_liquidity = dict(self._major_liquidity)
             signal_v1 = dict(self._signal_v1)
+            amt_absorption_v1 = dict(self._amt_absorption_v1) if int(self._amt_absorption_v1.get('timestamp_ms') or 0) <= as_of else {}
             signal_ts = _integer(signal_v1.get("timestamp_ms"))
             if signal_ts is None or signal_ts > as_of:
                 signal_v1 = {}
@@ -616,8 +632,11 @@ class UnifiedFeatureEngineV1:
             liquidity_age = age(liquidity_ts)
             book_fresh = book_age is not None and book_age <= self.config.max_book_age_ms
             flow_fresh = flow_age is not None and flow_age <= self.config.max_flow_age_ms
-            volume_unknown = bool(trade and trade.get('volume_status') == 'UNKNOWN') or context_5m.get('volume_status') == 'UNKNOWN'
-            if latest_event and latest_event.get('volume_status') == 'UNKNOWN':
+            session_volume_unknown = bool(trade and trade.get('volume_status') == 'UNKNOWN') or context_5m.get('volume_status') == 'UNKNOWN'
+            volume_unknown = (trade.get('flow_segment_status') != 'ELIGIBLE'
+                              if segment_evidence and trade else session_volume_unknown)
+            if latest_event and (latest_event.get('flow_segment_id') != (trade or {}).get('flow_segment_id')
+                                 if segment_evidence else latest_event.get('volume_status') == 'UNKNOWN'):
                 latest_event = None
             if volume_unknown:
                 flow_fresh = False
@@ -659,7 +678,7 @@ class UnifiedFeatureEngineV1:
             current_delta: Optional[float] = None
             if trade and not volume_unknown:
                 c = str(trade.get("classification") or "").upper()
-                vd = _number(trade.get("volume_delta"))
+                vd = _number(trade.get("eligible_volume_delta", trade.get("volume_delta")))
                 if vd is not None and vd > 0 and c == "BUY":
                     current_delta = vd
                 elif vd is not None and vd > 0 and c == "SELL":
@@ -795,6 +814,7 @@ class UnifiedFeatureEngineV1:
                 major_liquidity=major_liquidity,
                 setup_v1=setup_v1,
                 signal_v1=signal_v1,
+                amt_absorption_v1=amt_absorption_v1,
                 delta=_plain_number(current_delta),
                 cvd=cvd_value,
                 delta_rate=_plain_number(delta_rate),
@@ -863,7 +883,10 @@ class UnifiedFeatureEngineV1:
                     "latest_event_available_at": int(recent_event["available_at_ms"]) if recent_event else None,
                 },
                 data_quality={
-                    "volume_status": "UNKNOWN" if volume_unknown else "CONSISTENT",
+                    "volume_status": "UNKNOWN" if session_volume_unknown else "CONSISTENT",
+                    "flow_segment_status": (trade or {}).get('flow_segment_status', 'UNKNOWN'),
+                    "flow_segment_id": (trade or {}).get('flow_segment_id'),
+                    "unallocated_volume": (trade or {}).get('unallocated_volume', 0),
                     "volume_reasons": list((trade or {}).get('volume_reasons') or context_5m.get('volume_reasons') or []),
                     "source_age_ms": {"book": book_age, "flow": flow_age, "spot": spot_age, "liquidity": liquidity_age, "event": event_age},
                     "source_status": {

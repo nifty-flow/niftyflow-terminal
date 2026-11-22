@@ -463,6 +463,15 @@ class NIFTYFlowEventEngineV1:
 
         self.stats = Counter()
 
+    def discard_pending_at_discontinuity(self) -> None:
+        """End an observation segment without altering finalized event history."""
+        self.stats['pending_discarded_at_discontinuity'] += len(self.pending)
+        self.pending.clear()
+        self.latest_book = None
+        self.latest_price = None
+        self.latest_price_ts_ms = None
+        self.last_flow_key = None
+
     # ---------------------------------------------------------------------
     # Public feed interface
     # ---------------------------------------------------------------------

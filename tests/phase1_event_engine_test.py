@@ -124,6 +124,23 @@ def test_manual_finalize_marks_partial_window_without_future_timestamp() -> None
     assert engine.health()["stats"]["partial_window_events"] == 1
 
 
+def test_discontinuity_discards_pending_but_keeps_finalized_history() -> None:
+    engine = NIFTYFlowEventEngineV1(CFG)
+    engine.on_flow(make_flow(7_000_000), make_book(6_999_900))
+    assert len(engine.on_book(make_book(7_002_000))) == 1
+    engine.on_flow(make_flow(7_003_000), make_book(7_002_900))
+    assert len(engine.pending) == 1
+
+    engine.discard_pending_at_discontinuity()
+
+    assert len(engine.pending) == 0
+    assert len(engine.emitted) == 1
+    assert engine.latest_book is None
+    assert engine.stats["pending_discarded_at_discontinuity"] == 1
+    assert engine.on_price({"timestamp_ms": 7_005_000, "ltp": 23002.0}) == []
+    assert len(engine.emitted) == 1
+
+
 def main() -> None:
     tests = [
         test_exact_boundary_book_is_included,
@@ -132,6 +149,7 @@ def main() -> None:
         test_out_of_order_inputs_are_ignored,
         test_payload_and_health_classification_contract_are_consistent,
         test_manual_finalize_marks_partial_window_without_future_timestamp,
+        test_discontinuity_discards_pending_but_keeps_finalized_history,
     ]
     for test in tests:
         test()

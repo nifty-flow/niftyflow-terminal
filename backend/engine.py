@@ -267,6 +267,18 @@ class TradeEngine:
     last_input_ts: int | None = None
     volume_day: str | None = None
     volume_identity: tuple | None = None
+    flow_segment_id: int = 0
+    flow_segment_blocked: bool = False
+    unallocated_volume: int = 0
+    volume_gap_count: int = 0
+    counter_decrease_count: int = 0
+    counter_decrease_magnitude: int = 0
+    counter_recovery_floor: int | None = None
+    gap_positive_counter_change: int = 0
+    segment_recovery_count: int = 0
+    flow_segment_eligible: bool = False
+    eligible_volume_packets: int = 0
+    observed_volume_increment: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     @staticmethod
@@ -315,22 +327,77 @@ class TradeEngine:
                 event_ts = now_ms()
             day = datetime.fromtimestamp(event_ts / 1000, IST).date().isoformat()
             identity = (str(response.get("security_id")), response.get("exchange_segment"))
-            if self.last_input_ts is not None and not 0 <= event_ts-self.last_input_ts <= 2500:
+            elapsed = event_ts - self.last_input_ts if self.last_input_ts is not None else None
+            reversed_time = elapsed is not None and elapsed < 0
+            gap = elapsed is not None and elapsed > 2500
+            changed_day = self.volume_day is not None and day != self.volume_day
+            changed_identity = self.volume_identity is not None and identity != self.volume_identity
+            missing_identity = identity[0] in ('None', '') or identity[1] is None
+            decrease = volume is not None and self.prev_volume is not None and volume < self.prev_volume
+            prior_floor = self.counter_recovery_floor
+            if decrease:
+                self.counter_recovery_floor = max(prior_floor or 0, self.prev_volume)
+            catchup_complete = (not decrease and self.counter_recovery_floor is not None
+                                and volume is not None and volume >= self.counter_recovery_floor)
+            unsafe_identity_boundary = missing_identity and (gap or decrease or changed_day or changed_identity)
+            boundary = bool(gap or reversed_time or changed_day or changed_identity or
+                            unsafe_identity_boundary or volume is None or decrease or catchup_complete)
+            if gap or reversed_time:
                 self.volume_reasons.add("VOLUME_OBSERVATION_GAP_OR_REVERSAL")
-            if self.volume_day is not None and day != self.volume_day:
+            if changed_day:
                 self.volume_reasons.add("VOLUME_SESSION_CHANGED_WITHOUT_RESET")
-            if self.volume_identity is not None and identity != self.volume_identity:
+            if changed_identity:
                 self.volume_reasons.add("VOLUME_IDENTITY_CHANGED_WITHOUT_RESET")
-            self.last_input_ts, self.volume_day, self.volume_identity = event_ts, day, identity
-            volume_delta = 0 if volume is not None else None
+            if unsafe_identity_boundary:
+                self.volume_reasons.add("VOLUME_IDENTITY_UNAVAILABLE")
             if volume is None:
                 self.volume_reasons.add("VOLUME_COUNTER_UNAVAILABLE")
+            if decrease:
+                self.volume_reasons.add("CUMULATIVE_VOLUME_DECREASE")
+                self.counter_decrease_count += 1
+                self.counter_decrease_magnitude += self.prev_volume - volume
+            if gap:
+                self.volume_gap_count += 1
+            if boundary:
+                self.flow_segment_id += 1
+                self.flow_segment_eligible = False
+            elif self.flow_segment_id == 0:
+                self.flow_segment_id = 1
+            if reversed_time or changed_day or changed_identity or unsafe_identity_boundary or volume is None:
+                self.flow_segment_blocked = True
+            # A gap or same-identity counter decrease ends the old segment.
+            # Its crossing increment is diagnostic only; the new counter is a
+            # baseline, never a trade at this packet's LTP.
+            recoverable = (not self.flow_segment_blocked and not boundary and
+                           self.counter_recovery_floor is None and self.prev_volume is not None)
+            flow_segment_status = ('INELIGIBLE' if self.flow_segment_blocked else
+                                   'QUARANTINED' if self.counter_recovery_floor is not None and not catchup_complete
+                                   else 'BASELINE' if boundary or self.prev_volume is None else 'ELIGIBLE')
+            if not reversed_time:
+                self.last_input_ts, self.volume_day, self.volume_identity = event_ts, day, identity
+            volume_delta = 0 if volume is not None else None
+            if volume is None:
+                pass
             elif self.prev_volume is not None and volume >= self.prev_volume:
                 volume_delta = volume - self.prev_volume
-            elif self.prev_volume is not None:
-                # Permitted source fluctuation is not proof of a reset or a
-                # correction algorithm. Keep diagnostic arithmetic, taint use.
-                self.volume_reasons.add("CUMULATIVE_VOLUME_DECREASE")
+            if gap and volume_delta:
+                self.gap_positive_counter_change += volume_delta
+            if catchup_complete:
+                # The low-to-old-high catch-up may repeat previously observed
+                # volume. Only the excess above the old high is unresolved new
+                # volume; none is assigned to this packet's price.
+                self.unallocated_volume += max(0, volume - self.counter_recovery_floor)
+                self.counter_recovery_floor = None
+            elif gap and volume_delta and prior_floor is None:
+                self.unallocated_volume += volume_delta
+            eligible_volume_delta = volume_delta if recoverable else 0
+            if eligible_volume_delta:
+                self.eligible_volume_packets += 1
+                self.observed_volume_increment += eligible_volume_delta
+            if recoverable and not self.flow_segment_eligible:
+                if self.flow_segment_id > 1:
+                    self.segment_recovery_count += 1
+                self.flow_segment_eligible = True
             volume_consistent = not self.volume_reasons
 
             classification = "unknown"
@@ -349,18 +416,18 @@ class TradeEngine:
             # Conservative quote-aware inference: only an LTP exactly at a
             # valid BBO endpoint is assigned a side. LTP outside the quote is
             # treated as incoherent for live event generation.
-            if volume_consistent and volume_delta is not None and volume_delta > 0 and ltp is not None:
+            if recoverable and eligible_volume_delta > 0 and ltp is not None:
                 eps = 1e-6
                 if quote_integrity == "VALID":
                     at_ask = abs(ltp - best_ask) <= eps if best_ask is not None else False
                     at_bid = abs(ltp - best_bid) <= eps if best_bid is not None else False
                     if at_ask and not at_bid:
                         classification = "buy"
-                        classified_qty = volume_delta
+                        classified_qty = eligible_volume_delta
                         classification_reason = "MATCHED_FUTURES_ASK"
                     elif at_bid and not at_ask:
                         classification = "sell"
-                        classified_qty = volume_delta
+                        classified_qty = eligible_volume_delta
                         classification_reason = "MATCHED_FUTURES_BID"
                     elif at_ask and at_bid:
                         classification_reason = "LOCKED_BBO_AMBIGUOUS"
@@ -373,9 +440,9 @@ class TradeEngine:
                     classification_reason = quote_integrity
 
             quantity_class, quantity_confidence, volume_to_ltq_ratio = (
-                self._quantity_evidence(volume_delta or 0, ltq)
+                self._quantity_evidence(eligible_volume_delta, ltq)
             )
-            if not volume_consistent:
+            if flow_segment_status != 'ELIGIBLE':
                 quantity_class, quantity_confidence = "VOLUME_LINEAGE_UNKNOWN", "UNKNOWN"
 
             if classification == "buy":
@@ -384,13 +451,13 @@ class TradeEngine:
             elif classification == "sell":
                 self.estimated_sell += classified_qty
                 self.cvd -= classified_qty
-            elif volume_consistent and volume_delta:
-                self.unknown_volume += volume_delta
+            elif recoverable and eligible_volume_delta:
+                self.unknown_volume += eligible_volume_delta
 
             if ltt:
                 self.last_trade_ts = ltt
 
-            if volume is not None:
+            if volume is not None and not reversed_time:
                 self.prev_volume = volume
             self.prev_ltt = ltt
             self.prev_ltp = ltp
@@ -402,6 +469,7 @@ class TradeEngine:
             if classification in {"buy", "sell"} and classified_qty > 0 and ltp is not None:
                 self.last_flow_event = {
                     "timestamp_ms": event_ts,
+                    "flow_segment_id": self.flow_segment_id,
                     "direction": "BUY" if classification == "buy" else "SELL",
                     "price": ltp,
                     "volume": classified_qty,
@@ -423,6 +491,19 @@ class TradeEngine:
                 "ltt": ltt,
                 "volume": volume,
                 "volume_delta": volume_delta,
+                "eligible_volume_delta": eligible_volume_delta,
+                "flow_segment_status": flow_segment_status,
+                "flow_segment_id": self.flow_segment_id,
+                "flow_segment_boundary": boundary,
+                "unallocated_volume": self.unallocated_volume,
+                "volume_gap_count": self.volume_gap_count,
+                "counter_decrease_count": self.counter_decrease_count,
+                "counter_decrease_magnitude": self.counter_decrease_magnitude,
+                "counter_recovery_floor": self.counter_recovery_floor,
+                "gap_positive_counter_change": self.gap_positive_counter_change,
+                "segment_recovery_count": self.segment_recovery_count,
+                "eligible_volume_packets": self.eligible_volume_packets,
+                "observed_volume_increment": self.observed_volume_increment,
                 "volume_status": "CONSISTENT" if volume_consistent else "UNKNOWN",
                 "volume_reasons": sorted(self.volume_reasons),
                 "classification": classification,

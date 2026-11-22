@@ -250,10 +250,14 @@
   function normalizeAmtSample(source,ts,kind='OBSERVED'){
     if(!source || !(finite(ts)>0))return null;
     const sample={ts:Number(ts),source:source.source||kind,
-      session_date:source.session_date||null,session_coverage:source.session_coverage||'UNKNOWN'};
+      session_date:source.session_date||null,session_coverage:source.session_coverage||'UNKNOWN',
+      profile_quality:source.profile_quality||'UNKNOWN',unallocated_volume:finite(source.unallocated_volume)||0};
     for(const k of AMT_KEYS)sample[k]=finite(source[k]);
     if(source.ib_available===false){sample.ib_high=null;sample.ib_low=null;}
-    return AMT_KEYS.slice(0,4).some(k=>sample[k]!==null)?sample:null;
+    const recordedIb=source.ib_available===true ||
+      (source.ib_available==null&&source.source==='OBSERVED'&&!!source.session_date);
+    return AMT_KEYS.slice(0,4).some(k=>sample[k]!==null) ||
+      (recordedIb&&sample.ib_high!==null&&sample.ib_low!==null)?sample:null;
   }
   function amtSamplesToSegments(samples,key,start,end,maxGapMs=45000){
     // No future samples and NO back-paint of the current VAH/VAL/VWAP into history.
@@ -486,6 +490,8 @@
       this.clock=null;
       this.day=null;
       this.marketState=null;
+      this.researchQualityEnabled=false;
+      this.researchQuality=new Map();
       this.paperObservations=new PaperObservationHistory();
       this.health=null;
       this.bookHistory=[];
@@ -910,7 +916,8 @@
       const p=this.levelAt(target);
       const el=this.mount.querySelector('.nf-amt-readout');
       if(!el)return;
-      el.textContent=p?`${hoverTs?'HISTORICAL CURSOR':'LATEST OBSERVED'} ${timeText(p.ts)} · VWAP ${formatPrice(p.vwap)} · VAH ${formatPrice(p.vah)} · VAL ${formatPrice(p.val)} · VPOC ${formatPrice(p.vpoc)} · ${p.source==='RECOVERED_5M_CLOSE'?'5M close checkpoint':'observed trail'}${p.session_coverage==='PARTIAL'?' · PARTIAL COVERAGE':''}`
+      const stale=!hoverTs&&p&&Number(this.clock)-p.ts>45000;
+      el.textContent=p?`${hoverTs?'HISTORICAL CURSOR':stale?'HISTORICAL / STALE':'LATEST OBSERVED'} ${timeText(p.ts)} · ${p.profile_quality==='REPLAY_APPROXIMATE_PARTIAL'?'REPLAY APPROXIMATE / PROFILE INCOMPLETE':'OBSERVED PACKET PROFILE'} · VWAP ${formatPrice(p.vwap)} · VAH ${formatPrice(p.vah)} · VAL ${formatPrice(p.val)} · VPOC ${formatPrice(p.vpoc)} · IB H ${formatPrice(p.ib_high)} · IB L ${formatPrice(p.ib_low)} · ${p.source==='RECOVERED_5M_CLOSE'?'5M close checkpoint':'observed trail'}${p.session_coverage==='PARTIAL'?' · PARTIAL COVERAGE':''}`
         :'No observed AMT level history yet. Historical values are never fabricated.';
     }
     visibleAmtTrail(start,end){
@@ -941,6 +948,7 @@
       return priceResponse(e,bars,clock,1.0,e._liveGeneration);
     }
     setReplayLoaded({events,candles_1m,candles_5m,amt_levels}={}){
+      this.researchQualityEnabled=false;this.researchQuality=new Map();
       this.paperObservations=new PaperObservationHistory();this.paperObservationClock=0;
       this.closedBars[60000].clear();this.closedBars[300000].clear();
       this.currentBars={60000:null,300000:null};
@@ -955,6 +963,14 @@
       this.replaySamples.clear();this.lastReplayFrameTs=undefined;this.latestReplaySampleTs=-Infinity;this.heatCache.key=null;
       this.stableDomain=null;this.lastDomainClock=null;
       this.setFollow(true);this.renderSelection();this.requestDraw();
+    }
+    setReplayQuality(decisions=[],enabled=false){
+      if(this.mode!=='replay')return;
+      this.researchQualityEnabled=!!enabled;
+      this.researchQuality=new Map((Array.isArray(decisions)?decisions:[])
+        .filter(row=>row&&row.plan_id&&Number(row.signal_ts_ms)<=Number(this.clock||0))
+        .map(row=>[row.plan_id,row]));
+      this.renderContext();
     }
     // Convert either a full prepared frame or a compact, read-only backfill
     // response to one causal presentation observation. No future timestamp is
@@ -1156,10 +1172,16 @@
       const events=this.visibleEvents().slice(-70).reverse();
       this.mount.querySelector('.nf-journal-count').textContent=String(events.length)+(this.mode==='replay'?' visible':' recent');
       const journal=this.mount.querySelector('.nf-journal');
+      const observed=[...this.events.values()].some(e=>e.ts<=Number(this.clock||0));
+      const amt=this.marketState?.amt_5m||{};
+      const emptyReason=observed?'No candidate events pass the selected strength filter at this time.'
+        :amt.volume_status==='UNKNOWN'
+          ?`No finalized candidate events as of this time. Futures volume lineage UNKNOWN (${safeText(Array.isArray(amt.volume_reasons)?amt.volume_reasons.join(', ')||'unavailable':'unavailable')}); classified flow is unavailable.`
+          :'No finalized candidate events within the observed session.';
       journal.innerHTML=events.length?events.map(e=>{
         const type=TYPES[e.classification];const selected=this.selected===e.id?' selected':'';
         return `<button class="nf-event-row${selected}" data-nf-event="${safeText(e.id)}"><span class="nf-event-glyph ${type.css} ${String(e.direction||'').toLowerCase()}">${type.short}</span><span><b>${safeText(type.name)}</b><small>${timeText(e.ts)} · ${formatPrice(e.price)} · ${safeText(e.direction||'—')} · ${eventScore(e).toFixed(0)}/${MAX_SCORES[e.classification]||'—'} ${strengthBand(e)}</small></span></button>`;
-      }).join(''):'<div class="nf-placeholder">No finalized candidate events within the observed session.</div>';
+      }).join(''):`<div class="nf-placeholder">${emptyReason}</div>`;
       journal.querySelectorAll('[data-nf-event]').forEach(b=>b.addEventListener('click',()=>this.selectEvent(b.dataset.nfEvent)));
     }
     selectEvent(id){
@@ -1204,12 +1226,39 @@
     }
     renderContext(){
       const m=this.marketState||{},amt=m.amt_5m||{},major=m.major_liquidity||{},setup=m.setup_v1||{},signal=m.signal_v1||{};
+      const strategy=m.amt_absorption_v1||{}, plans=Array.isArray(strategy.plans)?strategy.plans:[];
+      const research=m.amt_absorption_research_v1||{}, researchPlans=Array.isArray(research.plans)?research.plans:[];
+      const latest=plans.at(-1), opt=latest?.options_plan||{};
+      const sf=(label,value)=>`<div><span>${safeText(label)}</span><b>${safeText(value??'Unavailable')}</b></div>`;
+      const qualityFacts=p=>{
+        if(!this.researchQualityEnabled)return '';
+        const q=this.researchQuality.get(p.plan_id);
+        if(!q||Number(q.signal_ts_ms)>Number(this.clock||0))return sf('Experimental quality','NOT_EVALUATED: sidecar pending');
+        return sf('Experimental gate',q.COMBINED_25_25_75_status||'NOT_EVALUATED')+
+          sf('Gate reasons',q.COMBINED_25_25_75_reasons||'None')+
+          sf('Candidate entry (not fill)',q.candidate_entry||'Unavailable')+
+          sf('Revised modeled R:R',q.modeled_revised_rr||'Unavailable')+
+          sf('Recorded spread',q.spread||'Unavailable')+
+          sf('Opportunity ID',q.opportunity_id||'Unavailable')+
+          sf('Opportunity',q.first_opportunity==='True'?'FIRST':q.repeated_opportunity==='True'?'REPEATED':'UNKNOWN')+
+          sf('First gate-passing candidate',q.combined_first_eligible==='True'?'YES':'NO');
+      };
+      const historyHtml=plans.slice(0,-1).reverse().map(p=>{const o=p.options_plan||{};
+        return `<details><summary>${safeText(p.setup_type)} · ${safeText(p.direction)} · ${safeText(timeText(p.timestamp_ms))}</summary>
+        <div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[p.entry_reference_price,p.stop_loss,p.target_1,p.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',p.gross_reward_risk_1)}${sf('Rationale',p.explanation)}${sf('Option',`${o.option_type||'—'} ${o.strike||'—'} ${o.expiry||'—'}`)}${sf('Option status',o.status)}${sf('Option limitation',(o.reasons||[]).join(', ')||'—')}</div></details>`;
+      }).join('');
+      const strategyHtml=`<div class="nf-setup-details">AMT + absorption V1: ${safeText(strategy.regime||'UNKNOWN')} · ${safeText(strategy.absorption_status||'INSUFFICIENT_EVIDENCE')} · ${safeText(strategy.reason||'')}</div>
+        <div class="nf-paper-facts">${sf('VAH / POC / VAL',[amt.vah,amt.vpoc,amt.val].map(formatPrice).join(' / '))}${sf('IB high / low',[amt.ib_high,amt.ib_low].map(formatPrice).join(' / '))}${sf('Profile quality',amt.profile_quality||'Unavailable')}${sf('Observed volume increments',amt.observed_volume_increment??'—')}${sf('Unallocated counter units',amt.unallocated_volume??0)}${sf('Segment recoveries',amt.segment_recovery_count??0)}${sf('Counter decreases',amt.counter_decrease_count??0)}${sf('Volume evidence',[amt.volume_status,...(Array.isArray(amt.volume_reasons)?amt.volume_reasons:[])].filter(Boolean).join(' · ')||'Unavailable')}${sf('Auction evidence',(strategy.evidence||[]).join(', '))}</div>
+        ${m.replay_profile_mode==='REPLAY_APPROXIMATE'?`<div class="nf-setup-details">REPLAY ONLY · approximate packet profile · verified VAH / POC / VAL ${[m.amt_5m_verified?.vah,m.amt_5m_verified?.vpoc,m.amt_5m_verified?.val].map(formatPrice).join(' / ')} · shadow regime ${safeText(research.regime||'UNKNOWN')} · ${safeText(research.reason||'')}</div>${researchPlans.map(p=>`<details><summary>RESEARCH ONLY / PROFILE INCOMPLETE · ${safeText(p.setup_type)} · ${safeText(p.direction)} · ${safeText(timeText(p.timestamp_ms))}</summary><div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[p.entry_reference_price,p.stop_loss,p.target_1,p.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',p.gross_reward_risk_1)}${qualityFacts(p)}${sf('Absorption',p.absorption_evidence?.classification||'Candidate evidence')}${sf('Rationale',p.explanation)}${sf('Options',p.options_plan?.reasons?.join(', ')||'NOT_EXECUTABLE')}</div></details>`).join('')}`:''}
+        ${latest?`<details open><summary>${safeText(latest.setup_type)} · ${safeText(latest.direction)} · ${safeText(timeText(latest.timestamp_ms))}</summary>
+        <div class="nf-paper-facts">${sf('Entry / SL / TP1 / TP2',[latest.entry_reference_price,latest.stop_loss,latest.target_1,latest.target_2].map(formatPrice).join(' / '))}${sf('Gross R:R',latest.gross_reward_risk_1)}${sf('Rationale',latest.explanation)}${sf('Option',`${opt.option_type||'—'} ${opt.strike||'—'} ${opt.expiry||'—'}`)}${sf('Option status',opt.status)}${sf('Premium / capital',`${opt.planned_entry_premium??'—'} / ₹${opt.capital_required??'—'}`)}${sf('Greeks / IV',`${opt.delta??'—'} / ${opt.gamma??'—'} / ${opt.theta??'—'} / ${opt.iv??'—'}`)}${sf('Spread / quote age',`${opt.spread_pct??'—'} / ${opt.quote_age_ms??'—'} ms`)}${sf('Paper execution',opt.execution_status||'NOT_ENTERED')}${sf('Rejection',(opt.reasons||[]).join(', ')||'—')}</div></details>`:''}`;
       const sc=setup.setup||{};
       const details=(setup.status==='WATCH'||setup.status==='SETUP_CANDIDATE')
         ?`<div class="nf-setup-details">${safeText(sc.setup_family||setup.setup_family||'Pattern candidate')} · trigger ${formatPrice(sc.trigger_level)} · invalidation ${formatPrice(sc.risk_context?.invalidation_price??sc.risk_context?.invalidation_level)} · ${safeText((setup.blocking_reasons||[]).slice(0,3).join(', ')||'Evidence gates passed')}</div>`
         :`<div class="nf-setup-details">${safeText((setup.blocking_reasons||[]).slice(0,2).join(', ')||'No completed qualifying pattern')}</div>`;
       this.mount.querySelector('.nf-context-current').innerHTML=`<div><span>5M auction</span><b>${safeText(amt.auction_state||'—')}</b></div><div><span>Major regions</span><b>${safeText(major.major_candidate_count??'—')}</b></div><div><span>Setup</span><b>${safeText(setup.status||'—')}</b></div><div><span>Paper decision</span><b>${safeText(signal.status||'NO_TRADE')}</b></div>${details}`;
       this.presentPaperObservations(this.mount.querySelector('.nf-context-paper'));
+      this.mount.querySelector('.nf-context-current').innerHTML += strategyHtml+historyHtml;
     }
     requestDraw(){this.dirty=true;if(this.raf)return;
       const cb=()=>{this.raf=null;if(!this.dirty)return;const now=typeof performance!=='undefined'?performance.now():Date.now();if(now-this.lastDraw<140){this.raf=setTimeout(cb,140);return;}this.lastDraw=now;this.dirty=false;this.draw();};
@@ -1437,7 +1486,7 @@
           ctx.strokeStyle=col;ctx.lineWidth=key==='vwap'?2.5:1.8;
           for(const seg of segments){
             const recovered=seg.every(p=>p.source==='RECOVERED_5M_CLOSE');
-            ctx.setLineDash(recovered?[5,4]:[]);
+            ctx.setLineDash(recovered?[5,4]:seg.every(p=>p.profile_quality==='REPLAY_APPROXIMATE_PARTIAL')?[3,5]:[]);
             ctx.beginPath();let moved=false;
             for(const p of seg){const x=xAt(p.ts),y=yAt(p[key]);
               if(y<top-10||y>top+ph+10)continue;
@@ -1455,7 +1504,8 @@
           if(last&&finite(last[key])!==null){
             const y=yAt(last[key]);if(y<top+11||y>top+ph-8)continue;
             ctx.font='bold 10px ui-sans-serif,system-ui';ctx.fillStyle=col;
-            ctx.fillText(`${name} ${formatPrice(last[key])}`,left+7,clamp(y-10,top+10,top+ph-10));
+            const historical=Number(this.clock||end)-last.ts>45000;
+            ctx.fillText(`${historical?'HIST ':''}${last.profile_quality==='REPLAY_APPROXIMATE_PARTIAL'?'APPROX ':''}${name} ${formatPrice(last[key])}`,left+7,clamp(y-10,top+10,top+ph-10));
           }
         }
       }
@@ -1553,6 +1603,25 @@
         }
       }
       const ltp=finite(this.marketState?.futures);
+      for(const p of this.marketState?.amt_absorption_v1?.plans||[]){
+        if(p.timestamp_ms>Number(this.clock||0)||p.timestamp_ms<start||p.timestamp_ms>end)continue;
+        const xx=xAt(p.timestamp_ms);ctx.fillStyle=p.direction==='LONG'?'#50d3a5':'#ff737c';
+        ctx.fillText(p.direction==='LONG'?'▲':'▼',xx-5,yAt(p.entry_reference_price)-10);
+        for(const [label,price,color] of [['ENTRY',p.entry_reference_price,'#50d3a5'],['SL',p.stop_loss,'#ff737c'],['TP1',p.target_1,'#72aaff'],['TP2',p.target_2,'#72aaff']]){
+          if(!Number.isFinite(price)||price<min||price>max)continue;
+          const yy=yAt(price);ctx.strokeStyle=color;ctx.setLineDash([3,3]);ctx.beginPath();ctx.moveTo(xx,yy);ctx.lineTo(Math.min(left+pw,xx+100),yy);ctx.stroke();ctx.setLineDash([]);
+          ctx.fillStyle=color;ctx.fillText(label,xx+3,yy-8);
+        }
+      }
+      for(const p of this.marketState?.amt_absorption_research_v1?.plans||[]){
+        if(p.timestamp_ms>Number(this.clock||0)||p.timestamp_ms<start||p.timestamp_ms>end)continue;
+        const xx=xAt(p.timestamp_ms);ctx.fillStyle='#f0bc73';ctx.fillText('R',xx-5,yAt(p.entry_reference_price)-10);
+        for(const [label,price] of [['R ENTRY',p.entry_reference_price],['R SL',p.stop_loss],['R TP1',p.target_1],['R TP2',p.target_2]]){
+          if(!Number.isFinite(price)||price<min||price>max)continue;
+          const yy=yAt(price);ctx.strokeStyle='#f0bc73';ctx.setLineDash([2,5]);ctx.beginPath();ctx.moveTo(xx,yy);ctx.lineTo(Math.min(left+pw,xx+100),yy);ctx.stroke();ctx.setLineDash([]);
+          ctx.fillText(label,xx+3,yy-8);
+        }
+      }
       if(ltp!==null && ltp>=min&&ltp<=max){const y=yAt(ltp);ctx.strokeStyle='rgba(227,238,249,.80)';ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(left+pw,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#dfe8f4';ctx.fillText(formatPrice(ltp),left+pw+8,y+11);}
       const empty=this.mount.querySelector('.nf-chart-empty');
       empty.style.display=(this.bookHistory.length||this.visibleCandles().length)?'none':'flex';

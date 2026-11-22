@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from datetime import datetime
 from pathlib import Path
 
 from backend.replay_api import ReplayPreparationManager
-from backend.replay_timeline import ReplayTimelineBuilderV1
+from backend.replay_timeline import ReplayTimelineBuilderV1, ReplayCache
 
 
 def main() -> int:
@@ -18,17 +19,28 @@ def main() -> int:
     p.add_argument('--end', default='15:40')
     p.add_argument('--warmup', type=int, default=5)
     p.add_argument('--frame-interval-ms', type=int, default=100)
+    p.add_argument('--mode', choices=('strict','approximate'), default='strict')
     args = p.parse_args()
 
     manager = ReplayPreparationManager(Path(__file__).resolve().parents[2])
     try:
         config = manager._config(args.date, args.start, args.end, args.warmup)
-        cache_path = manager._cache_path(args.date, args.start, args.end, args.warmup, args.frame_interval_ms)
+        cache_path = manager._cache_path(args.date, args.start, args.end, args.warmup, args.frame_interval_ms,
+                                         args.mode)
         if cache_path.exists():
             print(f'Interactive replay cache already exists: {cache_path}')
             return 0
         print(f'Preparing interactive replay cache: {cache_path}')
-        meta = ReplayTimelineBuilderV1(cache_path, frame_interval_ms=args.frame_interval_ms).build(config)
+        meta = ReplayTimelineBuilderV1(cache_path, frame_interval_ms=args.frame_interval_ms,
+                                       replay_mode=args.mode).build(config)
+        signature = manager._source_signature(args.date, args.start, args.end, args.warmup)
+        cache = ReplayCache.open(cache_path)
+        try:
+            cache.conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
+                               ('source_signature', json.dumps(signature)))
+            cache.conn.commit()
+        finally:
+            cache.close()
     except Exception as exc:
         print(f'ERROR: {exc}')
         return 2

@@ -45,6 +45,24 @@ class Tests(unittest.TestCase):
     def test_no_fabricated_or_invalid_level(self):
         self.assertIsNone(sample_from_context({'available':False},T))
         self.assertIsNone(sample_from_context({'available':True,'status':'AVAILABLE','session_date':D,'vwap':None},T))
+        ib = {'available':True,'status':'AVAILABLE','session_date':D,
+              'ib_high':22600,'ib_low':22400,'ib_available':True}
+        self.assertIsNone(sample_from_context({**ib,'ib_available':False},T))
+        self.assertIsNone(sample_from_context({**ib,'ib_low':None},T))
+        point = sample_from_context(ib,T)
+        self.assertEqual((point['ib_high'],point['ib_low']),(22600,22400))
+        self.assertIsNone(point['vah'])
+
+    def test_ib_only_observation_survives_restart(self):
+        with TemporaryDirectory() as tmp:
+            trail=AnalystLevelTrail(storage_dir=Path(tmp))
+            ib={**sample(T),'vwap':None,'vah':None,'val':None,'vpoc':None,
+                'ib_available':True,'ib_high':22600,'ib_low':22400}
+            self.assertTrue(trail.observe(ib,T))
+            recovered=AnalystLevelTrail(storage_dir=Path(tmp))
+            self.assertEqual(recovered.load_day(D),1)
+            self.assertEqual((recovered.snapshot()['points'][0]['ib_high'],
+                              recovered.snapshot()['points'][0]['ib_low']),(22600,22400))
 
     def test_restart_restores_observed_intraday_values(self):
         with TemporaryDirectory() as tmp:
@@ -71,6 +89,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual(c.amt_level_trail()[0]['vah'],22510)
             finally:
                 c.close()
-        self.assertIn('V1.10',CACHE_VERSION)
+        self.assertIn('Analyst-Trail-V1', CACHE_VERSION)
+        self.assertIn('AMTAbsorptionStrategyV1', CACHE_VERSION)
 
 if __name__=='__main__':unittest.main(verbosity=2)

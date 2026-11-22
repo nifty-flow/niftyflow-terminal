@@ -1,5 +1,9 @@
 # Current verified checkpoint
 
+## 21 November 2026: PR #70 November 20 replay, local only
+
+The recorded November 19 and 20 partitions were copied read-only to the local archive and the full November 20 replay cache was prepared. A 09:15:35.247 IST futures packet follows a 3,564 ms gap with 3,575 unallocated contracts; later counters decrease. Current volume-derived AMT levels remain unavailable, while the completed 09:15–10:15 IB is 25,522 / 25,340. The replay emitted zero finalized events and zero futures/options plans. A focused analyst-trail fix retains IB-only samples and labels stale AMT history; no engine or strategy thresholds changed. See [AMT + absorption V1](AMT_ABSORPTION_STRATEGY_V1.md#21-november-2026-recorded-20-november-replay-check). No production change, merge, or deployment occurred.
+
 ## 29 October 2026: constituent storage standardization, source only
 
 Both constituent writers now partition under `YYYY/MM/DD`, defaulting to the

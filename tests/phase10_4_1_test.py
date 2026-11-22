@@ -114,7 +114,14 @@ class Tests(unittest.TestCase):
 
     def test_prepared_cache_version_includes_receive_order_contract(self):
         # Precise reconstruction/order changes historical analytical outputs.
-        self.assertEqual(CACHE_VERSION,'NIFTYFlow-Replay-UI-V1.10-Analyst-Trail-V1-Phase10.4-ReceiveOrderV2-EventAvailabilityV1-PaperObservationsV1-AtomicPairSupportV1-VolumeLineageV1-PreviousSessionLineageV1')
+        self.assertTrue(CACHE_VERSION.startswith('NIFTYFlow-Replay-UI-V1.13-'))
+        self.assertIn('SegmentFlowV1', CACHE_VERSION)
+        self.assertIn('ReplayApproxProfileV1', CACHE_VERSION)
+        for contract in ('Analyst-Trail-V1', 'ReceiveOrderV2', 'EventAvailabilityV1',
+                         'PaperObservationsV1', 'AtomicPairSupportV1', 'VolumeLineageV1',
+                         'PreviousSessionLineageV1', 'AMTAbsorptionStrategyV1'):
+            with self.subTest(contract=contract):
+                self.assertIn(contract, CACHE_VERSION)
 
 
 if __name__=='__main__': unittest.main(verbosity=2)
