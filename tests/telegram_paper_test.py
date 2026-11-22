@@ -169,6 +169,7 @@ def test_option_quote_arrives_after_futures_alert_once(tmp_path):
         kinds=[r['kind'] for r in db.execute('SELECT kind FROM outbox ORDER BY rowid')]
         update_body=db.execute("SELECT body FROM outbox WHERE kind='OPTIONS_READY'").fetchone()[0]
     assert kinds.count('FUTURES')==1 and kinds.count('OPTIONS_READY')==1
+    assert 'NIFTYFLOW OPTIONS_READY UPDATE' in update_body
     assert 'MODELED OPTION PREMIUMS' in update_body and plan['plan_id'] in update_body
     assert json.loads(store.plan(plan['plan_id'])['option_json'])['status']=='PAPER_PLAN_READY'
     assert 'MODELED OPTION PREMIUMS' in format_plan(plan,

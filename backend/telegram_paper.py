@@ -325,7 +325,7 @@ class PaperJournal:
         return len(rows)
 
 
-def format_plan(plan, gate, option, oid, contract=None):
+def format_plan(plan, gate, option, oid, contract=None, *, notification_kind='FUTURES'):
     contract = contract or {}
     refs = plan.get('auction_references') or {}
     defended = refs.get('defended') or {}
@@ -360,7 +360,8 @@ def format_plan(plan, gate, option, oid, contract=None):
                         ', '.join(option.get('premium_estimate_reasons') or ['SCENARIO_EVIDENCE_UNAVAILABLE']))
     else:
         premium_text = ''
-    heading = ('NIFTYFLOW PAPER PLAN — NOT ENTERED' if gate.get('status')=='PASS' and option.get('status')=='PAPER_PLAN_READY'
+    heading = ('NIFTYFLOW OPTIONS_READY UPDATE — NOT ENTERED' if notification_kind=='OPTIONS_READY' else
+               'NIFTYFLOW PAPER PLAN — NOT ENTERED' if gate.get('status')=='PASS' and option.get('status')=='PAPER_PLAN_READY'
                else 'FUTURES PAPER SETUP DETECTED — OPTIONS NOT READY')
     when=datetime.fromtimestamp(plan['timestamp_ms']/1000,IST).strftime('%Y-%m-%d %H:%M:%S IST')
     body = (f"🧪 {heading} — {plan['direction']}\nEnvironment: {ENV_LABEL}\n{LABEL}\n"
@@ -596,7 +597,8 @@ class PaperCoordinator:
                     fresh.get('premium_estimate_status')=='OPTION_PLAN_READY_WITH_ESTIMATES'):
                 if option.get('status') == 'PAPER_PLAN_READY':
                     fresh['initial_option_plan'] = option
-                body = format_plan(plan, json.loads(row['gate_json']), fresh, row['opportunity_id'], contract)
+                body = format_plan(plan, json.loads(row['gate_json']), fresh, row['opportunity_id'],
+                                   contract, notification_kind='OPTIONS_READY')
                 self.journal.update(plan['plan_id'], option=fresh,
                     intent=(f"{row['opportunity_id']}:OPTIONS_READY", 'OPTIONS_READY', body))
         day = _day(now_ms)
