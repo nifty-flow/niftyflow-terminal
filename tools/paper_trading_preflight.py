@@ -130,6 +130,12 @@ def _get(url):
         return json.load(response)
 
 
+def delivered_test_exists(db, day):
+    """A channel acknowledgement is tied to the session, not one test label."""
+    return db.execute("SELECT 1 FROM outbox WHERE session_date=? AND kind='TEST' "
+                      "AND state='DELIVERED' LIMIT 1", (day,)).fetchone() is not None
+
+
 def runtime(url, calendar, db_path):
     now=datetime.now(IST)
     checks={}
@@ -163,9 +169,7 @@ def runtime(url, calendar, db_path):
         journal=PaperJournal(db_path)
         checks['journal_writable']=True
         with journal.connect() as db:
-            test=db.execute('SELECT state FROM outbox WHERE intent_id=?',
-                            (f'TEST:{now.date().isoformat()}',)).fetchone()
-        checks['telegram_test_delivered']=bool(test and test['state']=='DELIVERED')
+            checks['telegram_test_delivered']=delivered_test_exists(db, now.date().isoformat())
     except Exception:
         checks['journal_writable']=False
         checks['telegram_test_delivered']=False

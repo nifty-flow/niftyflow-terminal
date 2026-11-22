@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from backend.telegram_paper import PaperJournal
 from tools.ops import option_pipeline_validation as validation
 from tools.ops.option_pipeline_validation import assess
+from tools.paper_trading_preflight import delivered_test_exists
 
 
 def fixture():
@@ -97,3 +98,13 @@ def test_failed_terminal_endpoint_still_records_blocker_and_notice(tmp_path, mon
     with PaperJournal(tmp_path/'paper.sqlite3').connect() as db:
         assert db.execute('SELECT count(*) FROM outbox WHERE intent_id=?',
                           (f'OPTION_PIPELINE_READINESS:{day}',)).fetchone()[0] == 1
+
+
+def test_preflight_recognizes_any_acknowledged_session_test(tmp_path):
+    journal = PaperJournal(tmp_path/'paper.sqlite3')
+    journal.enqueue_notice('2026-11-23', 'TEST', 'acknowledged',
+                           intent_id='TEST:2026-11-23:OPTION_PIPELINE_8B8F1AF')
+    with journal.connect() as db:
+        db.execute("UPDATE outbox SET state='DELIVERED' WHERE kind='TEST'")
+        assert delivered_test_exists(db, '2026-11-23')
+        assert not delivered_test_exists(db, '2026-11-24')
